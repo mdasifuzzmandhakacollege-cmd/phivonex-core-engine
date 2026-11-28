@@ -138,22 +138,6 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       if (row.role !== 'ADMIN') {
         db.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [row.user_id]).catch(console.error);
       }
-    } else {
-      // Dynamic Cloud Firestore user role inspection
-      try {
-        const { adminFirestore } = await import('../../lib/firebase-admin');
-        const userDocSnap = await adminFirestore.collection('users').doc(row.user_id).get();
-        if (userDocSnap.exists) {
-          const fsData = userDocSnap.data();
-          const fsRole = (fsData?.role || '').toUpperCase().trim();
-          if (fsRole === 'ADMIN' || fsRole === 'SUPER_ADMIN' || fsData?.isAdmin === true) {
-            resolvedRole = 'ADMIN';
-            db.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [row.user_id]).catch(console.error);
-          }
-        }
-      } catch {
-        // Fallback silently if Firestore is unreachable
-      }
     }
 
     req.user = {

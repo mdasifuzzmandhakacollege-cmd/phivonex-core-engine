@@ -306,15 +306,20 @@ async function startServer() {
     startChronoVaultScheduler();
     startUnilevelRoyaltyScheduler();
 
-    // Run initial automatic daily reward catch-up immediately on startup, then every 60 seconds
-    executeDailyAutomaticRewardCheck().catch((err) =>
-      console.error('[RewardScheduler] Startup check error:', err)
-    );
-    setInterval(() => {
-      executeDailyAutomaticRewardCheck().catch((err) =>
-        console.error('[RewardScheduler] Interval error:', err)
-      );
-    }, 60000);
+    // Stagger initial automatic daily reward catch-up (20s after boot) and guard against overlapping runs
+    let rewardCheckInFlight = false;
+    const runRewardCheckSafe = () => {
+      if (rewardCheckInFlight) return;
+      rewardCheckInFlight = true;
+      executeDailyAutomaticRewardCheck()
+        .catch((err) => console.error('[RewardScheduler] Check error:', err))
+        .finally(() => {
+          rewardCheckInFlight = false;
+        });
+    };
+    setTimeout(runRewardCheckSafe, 20000).unref?.();
+    const rewardInterval = setInterval(runRewardCheckSafe, 60000);
+    rewardInterval.unref?.();
   }).catch((err) => {
     console.error('[Server] Initial database connection delay on boot:', err?.message || err);
     // Retry initialization in 3 seconds to recover if Cloud SQL socket took time to mount

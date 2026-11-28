@@ -1157,17 +1157,24 @@ export function startUnilevelRoyaltyScheduler(): void {
   if (unilevelRoyaltySchedulerStarted) return;
   unilevelRoyaltySchedulerStarted = true;
 
+  let isRunning = false;
   const runSweep = async () => {
+    if (isRunning) return;
+    isRunning = true;
     try {
       await processPendingUnilevelYieldEvents(200);
     } catch (err) {
       console.error('[UnilevelRoyaltyScheduler] Error processing pending yield events:', err);
+    } finally {
+      isRunning = false;
     }
   };
 
-  runSweep().catch((err) =>
-    console.error('[UnilevelRoyaltyScheduler] Initial sweep error:', err)
-  );
+  setTimeout(() => {
+    runSweep().catch((err) =>
+      console.error('[UnilevelRoyaltyScheduler] Initial sweep error:', err)
+    );
+  }, 15000).unref?.();
 
   unilevelRoyaltyIntervalHandle = setInterval(() => {
     runSweep().catch((err) =>

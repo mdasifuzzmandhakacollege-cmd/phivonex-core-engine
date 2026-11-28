@@ -794,19 +794,26 @@ export function startTradingYieldScheduler(): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
 
+  let isRunning = false;
   const runScheduledCheck = async () => {
+    if (isRunning) return;
+    isRunning = true;
     try {
       const latestCompletedUtcDate = getLatestCompletedUtcDateStr(new Date());
       await settleTradingYieldForDate(latestCompletedUtcDate, { catchUp: true });
     } catch (err) {
       console.error('[TradingYieldScheduler] Error during scheduled check:', err);
+    } finally {
+      isRunning = false;
     }
   };
 
-  // Initial startup catch-up
-  runScheduledCheck().catch((err) =>
-    console.error('[TradingYieldScheduler] Initial catch-up error:', err)
-  );
+  // Staggered initial startup catch-up (5s after boot)
+  setTimeout(() => {
+    runScheduledCheck().catch((err) =>
+      console.error('[TradingYieldScheduler] Initial catch-up error:', err)
+    );
+  }, 5000).unref?.();
 
   // 60-second interval check
   schedulerIntervalHandle = setInterval(() => {

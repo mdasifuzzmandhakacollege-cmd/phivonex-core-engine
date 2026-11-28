@@ -707,19 +707,26 @@ export function startChronoVaultScheduler(): void {
   if (chronoSchedulerStarted) return;
   chronoSchedulerStarted = true;
 
+  let isRunning = false;
   const runScheduledCheck = async () => {
+    if (isRunning) return;
+    isRunning = true;
     try {
       const latestCompletedUtcDate = getLatestCompletedUtcDateStr(new Date());
       await settleChronoVaultsForDate(latestCompletedUtcDate, { catchUp: true });
     } catch (err) {
       console.error('[ChronoVaultScheduler] Error during scheduled check:', err);
+    } finally {
+      isRunning = false;
     }
   };
 
-  // Initial startup catch-up
-  runScheduledCheck().catch((err) =>
-    console.error('[ChronoVaultScheduler] Initial catch-up error:', err)
-  );
+  // Staggered initial startup catch-up (10s after boot)
+  setTimeout(() => {
+    runScheduledCheck().catch((err) =>
+      console.error('[ChronoVaultScheduler] Initial catch-up error:', err)
+    );
+  }, 10000).unref?.();
 
   // 60-second interval check
   chronoSchedulerIntervalHandle = setInterval(() => {

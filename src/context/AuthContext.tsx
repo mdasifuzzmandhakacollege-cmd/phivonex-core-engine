@@ -78,14 +78,18 @@ interface SafeJsonResponse {
 export async function fetchJsonWithRetry(
   url: string,
   init: RequestInit,
-  maxRetries = 2
+  maxRetries = 1,
+  timeoutMs = 12000
 ): Promise<SafeJsonResponse> {
   let lastError: any = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(url, init);
+      const res = await fetch(url, { ...init, signal: controller.signal });
       const rawText = await res.text();
+      clearTimeout(timer);
       let parsed: any = null;
       let isJson = false;
 
@@ -129,12 +133,17 @@ export async function fetchJsonWithRetry(
 
       return { res, data: parsed ?? {}, isGatewayError: false };
     } catch (networkErr: any) {
+      clearTimeout(timer);
       lastError = networkErr;
       if (attempt < maxRetries) {
         await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
         continue;
       }
     }
+  }
+
+  if (lastError?.name === 'AbortError') {
+    throw new Error('Request timed out while contacting the server. Please try signing in again.');
   }
 
   throw new Error(
@@ -160,7 +169,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
         },
-        1
+        1,
+        8000
       );
 
       if (res.ok && !isGatewayError) {

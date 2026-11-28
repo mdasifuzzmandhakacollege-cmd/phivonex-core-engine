@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { getDb } from '../db/db';
+import { getDb, getDbPoolStats } from '../db/db';
 import { checkEpochFreshness } from '../services/observabilityService';
 
 export const healthRouter = Router();
@@ -7,39 +7,54 @@ export const healthRouter = Router();
 /**
  * GET /api/health (and GET /health)
  * Cloud Run production health probe verifying PostgreSQL connectivity (SELECT 1),
- * core schema readiness, and process uptime status (HTTP 200 healthy / HTTP 503 degraded).
+ * core schema readiness, pool telemetry, and process uptime status (HTTP 200 healthy / HTTP 503 degraded).
  */
 healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
   const startedAt = Date.now();
   try {
-    const db = await getDb();
-    const pingRes = await db.query<{ healthy: number }>('SELECT 1 AS healthy');
-    const dbConnected = Number(pingRes.rows[0]?.healthy) === 1;
+    const checkPromise = (async () => {
+      const db = await getDb();
+      const pingRes = await db.query<{ healthy: number }>('SELECT 1 AS healthy');
+      const dbConnected = Number(pingRes.rows[0]?.healthy) === 1;
+      if (!dbConnected) {
+        return { dbConnected: false, missingTables: [] as string[] };
+      }
+
+      const requiredTables = [
+        'users',
+        'financial_ledger_entries',
+        'user_trading_positions',
+        'user_vault_positions',
+        'email_delivery_logs',
+      ];
+      const tableCheckRes = await db.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+        [requiredTables]
+      );
+      const presentTables = new Set(tableCheckRes.rows.map((r) => r.table_name));
+      const missingTables = requiredTables.filter((t) => !presentTables.has(t));
+      return { dbConnected: true, missingTables };
+    })();
+
+    const { dbConnected, missingTables } = await Promise.race([
+      checkPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Health check timed out after 10000ms')), 10000)
+      ),
+    ]);
 
     if (!dbConnected) {
       res.status(503).json({
         status: 'degraded',
         database: 'disconnected',
         schemaReady: false,
+        pool: getDbPoolStats(),
         uptimeSeconds: Math.floor(process.uptime()),
         timestamp: new Date().toISOString(),
       });
       return;
     }
 
-    const requiredTables = [
-      'users',
-      'financial_ledger_entries',
-      'user_trading_positions',
-      'user_vault_positions',
-      'email_delivery_logs',
-    ];
-    const tableCheckRes = await db.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
-      [requiredTables]
-    );
-    const presentTables = new Set(tableCheckRes.rows.map((r) => r.table_name));
-    const missingTables = requiredTables.filter((t) => !presentTables.has(t));
     const schemaReady = missingTables.length === 0;
 
     res.status(schemaReady ? 200 : 503).json({
@@ -48,6 +63,7 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
       database: 'connected',
       schemaReady,
       ...(missingTables.length > 0 ? { missingTables } : {}),
+      pool: getDbPoolStats(),
       latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
@@ -57,7 +73,9 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
       status: 'degraded',
       database: 'unavailable',
       schemaReady: false,
+      pool: getDbPoolStats(),
       error: err?.message || 'HEALTH_CHECK_FAILED',
+      latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     });
