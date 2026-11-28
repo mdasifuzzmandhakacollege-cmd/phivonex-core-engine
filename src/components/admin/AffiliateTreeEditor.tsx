@@ -61,7 +61,11 @@ interface UserTreeRecord {
   };
 }
 
-export const AffiliateTreeEditor: React.FC = () => {
+interface AffiliateTreeEditorProps {
+  isReadOnlyAdmin?: boolean;
+}
+
+export const AffiliateTreeEditor: React.FC<AffiliateTreeEditorProps> = ({ isReadOnlyAdmin = false }) => {
   // Master Affiliate Map state
   const [masterMapRows, setMasterMapRows] = useState<EnrichedMasterMapRow[]>(
     DEFAULT_AFFILIATE_MASTER_MAP
@@ -173,6 +177,7 @@ export const AffiliateTreeEditor: React.FC = () => {
     field: keyof AffiliateMasterNodeSpec,
     value: any
   ) => {
+    if (isReadOnlyAdmin) return;
     setMasterMapRows((prev) => {
       const updated = [...prev];
       updated[index] = {
@@ -185,6 +190,7 @@ export const AffiliateTreeEditor: React.FC = () => {
 
   // Reset Master Map to canonical defaults from src/config/affiliateMasterMap.ts
   const handleResetToDefaultMap = () => {
+    if (isReadOnlyAdmin) return;
     setMasterMapRows(DEFAULT_AFFILIATE_MASTER_MAP);
     setFeedback({
       type: 'info',
@@ -195,6 +201,7 @@ export const AffiliateTreeEditor: React.FC = () => {
 
   // 1-Click Save & Activate Master Affiliate Map
   const handleSaveAndActivateMasterMap = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setSavingMasterMap(true);
       setFeedback(null);
@@ -302,7 +309,7 @@ export const AffiliateTreeEditor: React.FC = () => {
 
   // 1. Re-assign Team Sponsor Leader
   const handleSaveSponsor = async () => {
-    if (!selectedUser) return;
+    if (isReadOnlyAdmin || !selectedUser) return;
     if (!newSponsorInput.trim()) {
       setFeedback({
         type: 'error',
@@ -352,7 +359,7 @@ export const AffiliateTreeEditor: React.FC = () => {
 
   // 2. Force or Update Binary Placement
   const handleSavePlacement = async () => {
-    if (!selectedUser) return;
+    if (isReadOnlyAdmin || !selectedUser) return;
     if (!targetParentInput.trim()) {
       setFeedback({
         type: 'error',
@@ -407,6 +414,7 @@ export const AffiliateTreeEditor: React.FC = () => {
 
   // 3. Trigger 1-Click Tree Repair & Firestore Backup Sync
   const handleRepairTree = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setRepairing(true);
       setFeedback(null);
@@ -469,8 +477,9 @@ export const AffiliateTreeEditor: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={handleRepairTree}
-            disabled={repairing}
-            className="px-3.5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-white font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+            disabled={isReadOnlyAdmin || repairing}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="px-3.5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-white font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {repairing ? (
               <Loader2 className="w-4 h-4 animate-spin text-[#00CFFF]" />
@@ -482,8 +491,9 @@ export const AffiliateTreeEditor: React.FC = () => {
 
           <button
             onClick={handleSaveAndActivateMasterMap}
-            disabled={savingMasterMap}
-            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#32D583] to-[#00CFFF] hover:opacity-95 text-[#05070B] font-extrabold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap shadow-lg shadow-[#32D583]/20"
+            disabled={isReadOnlyAdmin || savingMasterMap}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#32D583] to-[#00CFFF] hover:opacity-95 text-[#05070B] font-extrabold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap shadow-lg shadow-[#32D583]/20 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {savingMasterMap ? (
               <Loader2 className="w-4 h-4 animate-spin text-[#05070B]" />
@@ -562,7 +572,9 @@ export const AffiliateTreeEditor: React.FC = () => {
             <button
               type="button"
               onClick={handleResetToDefaultMap}
-              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-mono text-[#98A2B3] hover:text-white flex items-center gap-1.5 cursor-pointer"
+              disabled={isReadOnlyAdmin}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-mono text-[#98A2B3] hover:text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Reset Defaults</span>
@@ -691,8 +703,9 @@ export const AffiliateTreeEditor: React.FC = () => {
                     <input
                       type="text"
                       value={row.fullName}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => handleUpdateMasterRow(idx, 'fullName', e.target.value)}
-                      className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-lg px-2.5 py-1 text-xs text-white font-sans font-bold w-44 outline-none"
+                      className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-lg px-2.5 py-1 text-xs text-white font-sans font-bold w-44 outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                     <div className="text-[11px] text-[#98A2B3] mt-1 flex items-center gap-1.5">
                       <span>{row.email}</span>
@@ -715,16 +728,18 @@ export const AffiliateTreeEditor: React.FC = () => {
                           <input
                             type="text"
                             value={row.sponsorEmail || ''}
+                            disabled={isReadOnlyAdmin}
                             onChange={(e) =>
                               handleUpdateMasterRow(idx, 'sponsorEmail', e.target.value)
                             }
-                            className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded px-2 py-0.5 text-[11px] text-white w-48 outline-none"
+                            className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded px-2 py-0.5 text-[11px] text-white w-48 outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                           />
                         </div>
                         <div className="flex items-center gap-1.5">
                           <span className="text-[10px] text-[#98A2B3] w-14">Leg Side:</span>
                           <select
                             value={row.side || 'LEFT'}
+                            disabled={isReadOnlyAdmin}
                             onChange={(e) =>
                               handleUpdateMasterRow(
                                 idx,
@@ -732,7 +747,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                                 e.target.value as 'LEFT' | 'RIGHT'
                               )
                             }
-                            className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded px-2 py-0.5 text-[11px] text-[#00CFFF] font-bold outline-none cursor-pointer"
+                            className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded px-2 py-0.5 text-[11px] text-[#00CFFF] font-bold outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             <option value="LEFT">LEFT LEG</option>
                             <option value="RIGHT">RIGHT LEG</option>
@@ -746,6 +761,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                   <td className="py-2.5 px-3">
                     <select
                       value={row.nodeStatus}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) =>
                         handleUpdateMasterRow(
                           idx,
@@ -753,7 +769,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                           e.target.value as 'ACTIVE' | 'PENDING'
                         )
                       }
-                      className={`rounded-lg px-2.5 py-1.5 text-xs font-bold border outline-none cursor-pointer ${
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-bold border outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                         row.nodeStatus === 'ACTIVE'
                           ? 'bg-[#32D583]/15 text-[#32D583] border-[#32D583]/30'
                           : 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/30'
@@ -782,6 +798,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                         min={0}
                         step={5}
                         value={row.spotCommissionUsd}
+                        disabled={isReadOnlyAdmin}
                         onChange={(e) =>
                           handleUpdateMasterRow(
                             idx,
@@ -789,7 +806,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                             parseFloat(e.target.value) || 0
                           )
                         }
-                        className="bg-[#05070B] border border-white/[0.1] focus:border-[#32D583] rounded-lg px-2.5 py-1 text-xs text-[#32D583] font-bold w-20 outline-none"
+                        className="bg-[#05070B] border border-white/[0.1] focus:border-[#32D583] rounded-lg px-2.5 py-1 text-xs text-[#32D583] font-bold w-20 outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                       />
                     </div>
                   </td>
@@ -803,6 +820,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                         min={0}
                         step={10}
                         value={row.extraWalletBalanceUsd || 0}
+                        disabled={isReadOnlyAdmin}
                         onChange={(e) =>
                           handleUpdateMasterRow(
                             idx,
@@ -810,7 +828,7 @@ export const AffiliateTreeEditor: React.FC = () => {
                             parseFloat(e.target.value) || 0
                           )
                         }
-                        className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-lg px-2.5 py-1 text-xs text-white w-20 outline-none"
+                        className="bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-lg px-2.5 py-1 text-xs text-white w-20 outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                       />
                     </div>
                   </td>
@@ -841,8 +859,9 @@ export const AffiliateTreeEditor: React.FC = () => {
 
           <button
             onClick={handleSaveAndActivateMasterMap}
-            disabled={savingMasterMap}
-            className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#32D583] to-[#00CFFF] hover:opacity-95 text-[#05070B] font-extrabold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap shadow-lg shadow-[#32D583]/25"
+            disabled={isReadOnlyAdmin || savingMasterMap}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#32D583] to-[#00CFFF] hover:opacity-95 text-[#05070B] font-extrabold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap shadow-lg shadow-[#32D583]/25 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {savingMasterMap ? (
               <Loader2 className="w-4 h-4 animate-spin text-[#05070B]" />
@@ -1013,9 +1032,10 @@ export const AffiliateTreeEditor: React.FC = () => {
                     <input
                       type="text"
                       value={newSponsorInput}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setNewSponsorInput(e.target.value)}
                       placeholder="e.g. PHX-100802 or plcshahjalal@gmail.com"
-                      className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#32D583] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none"
+                      className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#32D583] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
 
@@ -1026,16 +1046,18 @@ export const AffiliateTreeEditor: React.FC = () => {
                     <input
                       type="text"
                       value={sponsorEditReason}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setSponsorEditReason(e.target.value)}
                       placeholder="Reason for changing sponsor linkage..."
-                      className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#32D583] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none"
+                      className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#32D583] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
 
                   <button
                     onClick={handleSaveSponsor}
-                    disabled={savingSponsor}
-                    className="w-full py-2.5 px-4 rounded-xl bg-[#32D583]/15 hover:bg-[#32D583]/25 text-[#32D583] border border-[#32D583]/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    disabled={isReadOnlyAdmin || savingSponsor}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#32D583]/15 hover:bg-[#32D583]/25 text-[#32D583] border border-[#32D583]/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     {savingSponsor ? (
                       <Loader2 className="w-4 h-4 animate-spin text-[#32D583]" />
@@ -1068,9 +1090,10 @@ export const AffiliateTreeEditor: React.FC = () => {
                       <input
                         type="text"
                         value={targetParentInput}
+                        disabled={isReadOnlyAdmin}
                         onChange={(e) => setTargetParentInput(e.target.value)}
                         placeholder="e.g. PHX-100805"
-                        className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none"
+                        className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                       />
                     </div>
 
@@ -1080,10 +1103,11 @@ export const AffiliateTreeEditor: React.FC = () => {
                       </label>
                       <select
                         value={targetSide}
+                        disabled={isReadOnlyAdmin}
                         onChange={(e) =>
                           setTargetSide(e.target.value as 'LEFT' | 'RIGHT')
                         }
-                        className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-xl px-3 py-2 text-xs text-white outline-none cursor-pointer"
+                        className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-xl px-3 py-2 text-xs text-white outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <option value="LEFT">LEFT Leg Position</option>
                         <option value="RIGHT">RIGHT Leg Position</option>
@@ -1098,16 +1122,18 @@ export const AffiliateTreeEditor: React.FC = () => {
                     <input
                       type="text"
                       value={placementEditReason}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setPlacementEditReason(e.target.value)}
                       placeholder="Reason for placing or adjusting binary tree location..."
-                      className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none"
+                      className="w-full bg-[#05070B] border border-white/[0.1] focus:border-[#00CFFF] rounded-xl px-3 py-2 text-xs text-white placeholder-[#98A2B3] outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
 
                   <button
                     onClick={handleSavePlacement}
-                    disabled={savingPlacement}
-                    className="w-full py-2.5 px-4 rounded-xl bg-[#00CFFF]/15 hover:bg-[#00CFFF]/25 text-[#00CFFF] border border-[#00CFFF]/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    disabled={isReadOnlyAdmin || savingPlacement}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#00CFFF]/15 hover:bg-[#00CFFF]/25 text-[#00CFFF] border border-[#00CFFF]/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     {savingPlacement ? (
                       <Loader2 className="w-4 h-4 animate-spin text-[#00CFFF]" />

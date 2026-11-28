@@ -3,43 +3,20 @@ import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../db/db';
 import { hashPassword, verifyPassword, generateRandomToken, hashToken } from '../utils/crypto';
 import { generatePublicId, generateReferralCode, normalizeReferralCode, resolveSponsorUserId } from '../utils/idGenerator';
-import { requireAuth, AuthRequest, isUserAdmin } from '../middleware/authMiddleware';
+import {
+  requireAuth,
+  AuthRequest,
+  isUserAdmin,
+  resolveAdminAccessLevel,
+  ADMIN_EMAILS,
+  SESSION_DURATION_DAYS,
+  setSessionCookie,
+  clearSessionCookie,
+} from '../middleware/authMiddleware';
 import { authLimiter, loginLimiter, registrationLimiter, passwordResetLimiter } from '../middleware/rateLimiter';
 import { logSecurityEvent, parseUserAgentSummary } from '../utils/securityLogger';
 
 const router = Router();
-
-const SESSION_COOKIE_NAME = 'phx_session';
-const SESSION_DURATION_DAYS = 30;
-
-function isHttpsRequest(req: Request): boolean {
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return req.secure || proto === 'https';
-}
-
-function setSessionCookie(req: Request, res: Response, rawToken: string, rememberMe = true) {
-  const maxAge = rememberMe ? SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000 : undefined;
-  const secure = isHttpsRequest(req);
-  res.cookie(SESSION_COOKIE_NAME, rawToken, {
-    httpOnly: true,
-    secure,
-    sameSite: secure ? 'none' : 'lax',
-    ...(secure ? { partitioned: true } : {}),
-    maxAge,
-    path: '/',
-  } as any);
-}
-
-function clearSessionCookie(req: Request, res: Response) {
-  const secure = isHttpsRequest(req);
-  res.clearCookie(SESSION_COOKIE_NAME, {
-    httpOnly: true,
-    secure,
-    sameSite: secure ? 'none' : 'lax',
-    ...(secure ? { partitioned: true } : {}),
-    path: '/',
-  } as any);
-}
 
 /**
  * Helper to generate a collision-free public_id
@@ -124,7 +101,7 @@ async function syncUserToFirebase(userData: {
 
     // 2. Firestore sync (Authoritative cloud backup across all container rollouts)
     try {
-      const isSuperAdmin = userData.email.toLowerCase() === 'md.asifuzzman.dhakacollege@gmail.com' || userData.email.toLowerCase() === 'mdasifuzzman.official@gmail.com' || userData.email.toLowerCase() === 'admin@phivonex.com';
+      const isSuperAdmin = ADMIN_EMAILS.includes(userData.email.toLowerCase().trim());
       await adminFirestore.collection('users').doc(userData.id).set({
         id: userData.id,
         uid: userData.id,
@@ -515,6 +492,10 @@ router.post('/register/complete', registrationLimiter, async (req: Request, res:
       console.error('[Auth API] Failed to queue welcome/sponsor emails:', emailErr);
     }
 
+    const assignedRole = ADMIN_EMAILS.includes(normalizedEmail) ? 'ADMIN' : 'USER';
+    const userIsAdmin = assignedRole === 'ADMIN';
+    const adminAccessLevel = resolveAdminAccessLevel({ email: normalizedEmail, role: assignedRole, isAdmin: userIsAdmin });
+
     // Sync user to Firebase Authentication & Firestore (Persistent Cloud Storage)
     syncUserToFirebase({
       id: userId,
@@ -526,7 +507,7 @@ router.post('/register/complete', registrationLimiter, async (req: Request, res:
       status: 'ACTIVE',
       passwordHash: data.passwordHash,
       referralCode: newReferralCode,
-      role: (normalizedEmail === 'md.asifuzzman.dhakacollege@gmail.com' || normalizedEmail === 'mdasifuzzman.official@gmail.com' || normalizedEmail === 'admin@phivonex.com') ? 'ADMIN' : 'USER',
+      role: assignedRole,
     }).catch(() => {});
 
     setSessionCookie(req, res, rawSessionToken, true);
@@ -542,6 +523,9 @@ router.post('/register/complete', registrationLimiter, async (req: Request, res:
         phone: data.phone,
         country: data.country,
         status: 'ACTIVE',
+        role: assignedRole,
+        isAdmin: userIsAdmin,
+        adminAccessLevel,
         emailVerified: true,
       },
     });
@@ -674,6 +658,10 @@ router.post('/register', registrationLimiter, async (req: Request, res: Response
       userAgent,
     });
 
+    const assignedRole = ADMIN_EMAILS.includes(normalizedEmail) ? 'ADMIN' : 'USER';
+    const userIsAdmin = assignedRole === 'ADMIN';
+    const adminAccessLevel = resolveAdminAccessLevel({ email: normalizedEmail, role: assignedRole, isAdmin: userIsAdmin });
+
     // Sync to Firebase Authentication & Firestore (Persistent Cloud Storage)
     syncUserToFirebase({
       id: userId,
@@ -686,7 +674,7 @@ router.post('/register', registrationLimiter, async (req: Request, res: Response
       password,
       passwordHash,
       referralCode: newReferralCode,
-      role: (normalizedEmail === 'md.asifuzzman.dhakacollege@gmail.com' || normalizedEmail === 'mdasifuzzman.official@gmail.com' || normalizedEmail === 'admin@phivonex.com') ? 'ADMIN' : 'USER',
+      role: assignedRole,
     }).catch(() => {});
 
     setSessionCookie(req, res, rawSessionToken, true);
@@ -702,6 +690,9 @@ router.post('/register', registrationLimiter, async (req: Request, res: Response
         phone: cleanPhone,
         country: country.trim(),
         status: 'ACTIVE',
+        role: assignedRole,
+        isAdmin: userIsAdmin,
+        adminAccessLevel,
         emailVerified: false,
       },
     });
@@ -734,7 +725,7 @@ router.post('/google', authLimiter, async (req: Request, res: Response): Promise
 
     // Check if user already exists in PostgreSQL
     const existing = await db.query(
-      `SELECT id, public_id, full_name, email, phone, country, status, email_verified_at 
+      `SELECT id, public_id, full_name, email, phone, country, status, COALESCE(role, 'USER') AS role, email_verified_at 
        FROM users WHERE LOWER(TRIM(email)) = $1`,
       [normalizedEmail]
     );
@@ -804,6 +795,7 @@ router.post('/google', authLimiter, async (req: Request, res: Response): Promise
         phone: null,
         country: 'Global',
         status: 'ACTIVE',
+        role: ADMIN_EMAILS.includes(normalizedEmail) ? 'ADMIN' : 'USER',
         email_verified_at: new Date(),
       };
     }
@@ -832,6 +824,14 @@ router.post('/google', authLimiter, async (req: Request, res: Response): Promise
 
     setSessionCookie(req, res, rawSessionToken, true);
 
+    const googleUserIsAdmin = isUserAdmin({ email: userRecord.email, role: userRecord.role });
+    const googleResolvedRole = googleUserIsAdmin ? 'ADMIN' : (userRecord.role || 'USER');
+    const googleAdminAccessLevel = resolveAdminAccessLevel({
+      email: userRecord.email,
+      role: googleResolvedRole,
+      isAdmin: googleUserIsAdmin,
+    });
+
     res.status(200).json({
       message: 'Authenticated successfully with Google',
       user: {
@@ -842,6 +842,9 @@ router.post('/google', authLimiter, async (req: Request, res: Response): Promise
         phone: userRecord.phone,
         country: userRecord.country,
         status: userRecord.status,
+        role: googleResolvedRole,
+        isAdmin: googleUserIsAdmin,
+        adminAccessLevel: googleAdminAccessLevel,
         emailVerified: true,
       },
     });
@@ -882,10 +885,11 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
       country: string;
       password_hash: string;
       status: string;
+      role: string;
       email_verified_at: Date | null;
       referral_code: string | null;
     }>(
-      `SELECT u.id, u.public_id, u.full_name, u.email, u.phone, u.country, u.password_hash, u.status, u.email_verified_at, r.referral_code
+      `SELECT u.id, u.public_id, u.full_name, u.email, u.phone, u.country, u.password_hash, u.status, COALESCE(u.role, 'USER') AS role, u.email_verified_at, r.referral_code
        FROM users u
        LEFT JOIN user_referrals r ON u.id = r.user_id
        WHERE LOWER(TRIM(u.email)) = $1 OR TRIM(COALESCE(u.phone, '')) = $2
@@ -914,7 +918,7 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
           const restoredPasswordHash = docData.passwordHash;
           const restoredPublicId = docData.publicId || `PHX-${Math.floor(100000 + Math.random() * 900000)}`;
           const restoredReferralCode = docData.referralCode || `PHX${Math.floor(10000 + Math.random() * 90000)}`;
-          const isSuperAdmin = cleanIdentifier === 'md.asifuzzman.dhakacollege@gmail.com' || cleanIdentifier === 'mdasifuzzman.official@gmail.com' || cleanIdentifier === 'admin@phivonex.com';
+          const isSuperAdmin = ADMIN_EMAILS.includes(cleanIdentifier);
           const restoredRole = isSuperAdmin ? 'ADMIN' : (docData.role || 'USER');
 
           // Security invariant: never accept a Firestore restore without a valid passwordHash match
@@ -961,6 +965,7 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
               country: docData.country || 'Global',
               password_hash: freshHash,
               status: docData.status || 'ACTIVE',
+              role: restoredRole,
               email_verified_at: new Date(),
               referral_code: restoredReferralCode,
             };
@@ -972,6 +977,9 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
     }
 
     if (!user) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       logSecurityEvent(db, {
         userId: null,
         eventType: 'FAILED_LOGIN',
@@ -988,6 +996,9 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
 
     // Check account status
     if (user.status === 'SUSPENDED' || user.status === 'LOCKED') {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       res.status(403).json({
         error: 'ACCOUNT_SUSPENDED',
         message: 'This account has been suspended or locked. Please contact security support.',
@@ -997,6 +1008,9 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
 
     // Check if user account was created via Google Sign-In without password
     if (!user.password_hash) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       res.status(401).json({
         error: 'GOOGLE_AUTH_ACCOUNT',
         message: 'This account was registered using Google Sign-In. Please click "Continue with Google" below to sign in.',
@@ -1007,6 +1021,9 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
     // Verify Argon2id password hash
     const isValid = await verifyPassword(user.password_hash, password);
     if (!isValid) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       logSecurityEvent(db, {
         userId: user.id,
         eventType: 'FAILED_LOGIN',
@@ -1022,8 +1039,8 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
     }
 
     try {
-      // Update last_login_at
-      await db.query(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1`, [user.id]);
+      // Update last_login_at asynchronously so login never blocks on concurrent user-row updates
+      db.query(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1`, [user.id]).catch(() => {});
 
       // Create session
       const durationDays = rememberMe ? SESSION_DURATION_DAYS : 1;
@@ -1048,6 +1065,14 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
 
       setSessionCookie(req, res, rawSessionToken, rememberMe);
 
+      const loginUserIsAdmin = isUserAdmin({ email: user.email, role: user.role });
+      const loginResolvedRole = loginUserIsAdmin ? 'ADMIN' : (user.role || 'USER');
+      const loginAdminAccessLevel = resolveAdminAccessLevel({
+        email: user.email,
+        role: loginResolvedRole,
+        isAdmin: loginUserIsAdmin,
+      });
+
       res.status(200).json({
         message: 'Logged in successfully',
         user: {
@@ -1059,6 +1084,9 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
           phone: user.phone,
           country: user.country,
           status: user.status,
+          role: loginResolvedRole,
+          isAdmin: loginUserIsAdmin,
+          adminAccessLevel: loginAdminAccessLevel,
           emailVerified: Boolean(user.email_verified_at),
         },
       });
@@ -1095,6 +1123,8 @@ router.get('/me', requireAuth, async (req: AuthRequest, res: Response): Promise<
 
     const referralCode = refRes.rowCount > 0 ? refRes.rows[0].referral_code : null;
 
+    const resolvedAdminAccessLevel = req.adminAccessLevel ?? resolveAdminAccessLevel(user);
+
     res.status(200).json({
       user: {
         id: user.id,
@@ -1107,6 +1137,7 @@ router.get('/me', requireAuth, async (req: AuthRequest, res: Response): Promise<
         status: user.status,
         role: user.role,
         isAdmin: isUserAdmin(user),
+        adminAccessLevel: resolvedAdminAccessLevel,
         emailVerified: user.emailVerified,
         kycStatus: user.kycStatus || 'UNVERIFIED',
         kycRejectReason: user.kycRejectReason || null,

@@ -327,12 +327,14 @@ export async function closeAndSettleEpoch(
   const dedupeByBusinessDate = options?.dedupeByBusinessDate === true;
   const excludeLumpSumRange = options?.excludeLumpSumRange === true;
 
-  // Snapshot active config version and rate onto the epoch record immediately before node loop
+  // Snapshot active config version and rate onto the OPEN epoch record before node loop;
+  // status transitions to 'COMPLETED' strictly AFTER the node loop finishes so a mid-epoch
+  // restart/rollout can safely resume without stranding unsettled nodes.
   await db.query(
     `UPDATE reward_epochs 
-     SET status = 'COMPLETED', reward_per_node = $1, reward_rate_used = $1, economic_config_version = $2, settled_at = $3 
-     WHERE id = $4`,
-    [effectiveRate, configVersion, settleTime, epochId]
+     SET reward_per_node = $1, reward_rate_used = $1, economic_config_version = $2 
+     WHERE id = $3`,
+    [effectiveRate, configVersion, epochId]
   );
 
   // 4. Query all ACTIVE or EMITTING nodes activated on or before this epoch with valid owners that haven't reached lifetime cap
@@ -540,6 +542,19 @@ export async function closeAndSettleEpoch(
           ]
         );
 
+        // Atomically post PHIVO credit to financial_ledger_entries inside the same ACID transaction
+        await postLedgerCredit({
+          userId: lockedNode.owner_user_id,
+          sourceType: 'NODE_REWARD',
+          sourceId: createdRewardId,
+          sourceRef: createdPublicRewardId,
+          amount: createdAmountNum,
+          currency: 'PHIVO',
+          description: `Genesis Node Mining Reward (Epoch #${epochNumber}, Node ${lockedNode.public_node_id})`,
+          createdAt: settleTime,
+          dbClient: trx,
+        });
+
         // Convert emitted PHIVO into USD equivalent and enqueue Unified Unilevel Yield Event (Task 06 -> Task 07 outbox)
         const roiCalc = calculateTokenRoiUsdExact(actualEmissionStr, currentPhivoUsdPrice);
         await enqueueUnilevelYieldEvent(trx, {
@@ -571,6 +586,18 @@ export async function closeAndSettleEpoch(
         const exPubId = existing.rows[0].public_reward_id as string;
         const exAmountStr = existing.rows[0].amount as string;
 
+        await postLedgerCredit({
+          userId: lockedNode.owner_user_id,
+          sourceType: 'NODE_REWARD',
+          sourceId: exId,
+          sourceRef: exPubId,
+          amount: Number(exAmountStr),
+          currency: 'PHIVO',
+          description: `Genesis Node Mining Reward (Epoch #${epochNumber}, Node ${lockedNode.public_node_id})`,
+          createdAt: settleTime,
+          dbClient: trx,
+        });
+
         const roiCalc = calculateTokenRoiUsdExact(exAmountStr, currentPhivoUsdPrice);
         await enqueueUnilevelYieldEvent(trx, {
           sourceProductType: 'GENESIS_NODE',
@@ -600,7 +627,6 @@ export async function closeAndSettleEpoch(
     }
 
     const actualRewardId = txResult.actualRewardId;
-    const actualPublicRewardId = txResult.actualPublicRewardId;
     const actualAmount = txResult.actualAmount;
 
     if (txResult.outcome === 'CREATED') {
@@ -609,21 +635,7 @@ export async function closeAndSettleEpoch(
       totalUsdEquivalentScaled += txResult.usdEquivalentScaled;
     }
 
-    // 5. Post credit to financial ledger for node reward
-    await postLedgerCredit({
-      userId: node.owner_user_id,
-      sourceType: 'NODE_REWARD',
-      sourceId: actualRewardId,
-      sourceRef: actualPublicRewardId,
-      amount: actualAmount,
-      currency: 'PHIVO',
-      description: `Genesis Node Mining Reward (Epoch #${epochNumber}, Node ${node.public_node_id})`,
-      createdAt: settleTime,
-    }).catch((ledgerErr) => {
-      console.warn('[NodeReward] Error posting ledger credit:', ledgerErr);
-    });
-
-    // Task #20: Trigger in-app notification for node mining reward (idempotent via sourceId)
+    // Task #20: Trigger in-app notification for node mining reward (post-commit, idempotent via sourceId)
     try {
       await notifyPhivoReward({
         userId: node.owner_user_id,
@@ -657,6 +669,14 @@ export async function closeAndSettleEpoch(
       }).catch(() => {});
     }
   }
+
+  // Mark reward epoch COMPLETED strictly after all eligible nodes have settled atomically
+  await db.query(
+    `UPDATE reward_epochs
+     SET status = 'COMPLETED', reward_per_node = $1, reward_rate_used = $1, economic_config_version = $2, settled_at = $3
+     WHERE id = $4`,
+    [effectiveRate, configVersion, settleTime, epochId]
+  );
 
   // Record / update ecosystem_yield_settlement_cycles for GENESIS_NODE on businessDate
   try {
@@ -1436,11 +1456,15 @@ export async function reconcileNodeRewardsConsistency(): Promise<{
     if (res) syncedLedgerCredits++;
   }
 
-  // Sync nodes.distributed_phivo and nodes.remaining_phivo if any differ from node_rewards sum
+  // Sync nodes.distributed_phivo, remaining_phivo, accrued_phivo, and claimed_phivo strictly from cumulative node_rewards sum
   await db.query(
     `
     WITH agg AS (
-      SELECT node_id, COALESCE(SUM(amount), 0) AS total_amt
+      SELECT
+        node_id,
+        COALESCE(SUM(amount), 0) AS total_amt,
+        COALESCE(SUM(CASE WHEN status = 'ACCRUED' THEN amount ELSE 0 END), 0) AS accrued_amt,
+        COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN amount ELSE 0 END), 0) AS claimed_amt
       FROM node_rewards
       WHERE status != 'REVERSED'
       GROUP BY node_id
@@ -1449,12 +1473,16 @@ export async function reconcileNodeRewardsConsistency(): Promise<{
     SET
       distributed_phivo = COALESCE(agg.total_amt, 0),
       remaining_phivo = GREATEST(0, COALESCE(n.lifetime_phivo_allocation, 10000) - COALESCE(agg.total_amt, 0)),
+      accrued_phivo = COALESCE(agg.accrued_amt, 0),
+      claimed_phivo = COALESCE(agg.claimed_amt, 0),
       updated_at = CURRENT_TIMESTAMP
     FROM agg
     WHERE n.id = agg.node_id
       AND (
         COALESCE(n.distributed_phivo, 0) <> COALESCE(agg.total_amt, 0)
         OR COALESCE(n.remaining_phivo, 0) <> GREATEST(0, COALESCE(n.lifetime_phivo_allocation, 10000) - COALESCE(agg.total_amt, 0))
+        OR COALESCE(n.accrued_phivo, 0) <> COALESCE(agg.accrued_amt, 0)
+        OR COALESCE(n.claimed_phivo, 0) <> COALESCE(agg.claimed_amt, 0)
       )
     `
   );

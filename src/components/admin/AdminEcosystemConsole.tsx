@@ -155,9 +155,10 @@ interface PendingConfirmation {
 export interface AdminEcosystemConsoleProps {
   user?: any;
   onNavigateTab?: (tab: string) => void;
+  isReadOnlyAdmin?: boolean;
 }
 
-export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () => {
+export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = ({ isReadOnlyAdmin = false }) => {
   const [config, setConfig] = useState<MasterConfigPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -288,11 +289,44 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
     }
   };
 
+  const adminFetchJson = useCallback(async (url: string, init: RequestInit = {}, timeoutMs = 15000): Promise<{ res: Response; data: any }> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      let data: any = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = {
+            success: false,
+            message: res.ok
+              ? 'Unexpected non-JSON response received from server.'
+              : `Server returned HTTP ${res.status}. Please retry in a moment.`,
+          };
+        }
+      }
+      return { res, data };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('Request timed out after 15 seconds. Please verify your connection and try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }, []);
+
   const fetchMasterConfig = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
     try {
-      const res = await fetch('/api/admin/ecosystem-config', { credentials: 'include' });
-      const data = await res.json();
+      const { res, data } = await adminFetchJson('/api/admin/ecosystem-config', { method: 'GET' });
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Failed to load ecosystem master configuration.');
       }
@@ -304,7 +338,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [adminFetchJson]);
 
   useEffect(() => {
     fetchMasterConfig(false);
@@ -312,23 +346,21 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
   // Execute Confirmed Master Switch / Withdrawal Mode Mutation
   const handleConfirmSwitchMutation = async () => {
-    if (!pendingConfirm) return;
+    if (isReadOnlyAdmin || !pendingConfirm) return;
     setConfirmSubmitting(true);
     try {
       if (pendingConfirm.type === 'feature_switch') {
-        const res = await fetch(
+        const { res, data } = await adminFetchJson(
           `/api/admin/ecosystem-config/feature-switches/${encodeURIComponent(pendingConfirm.key)}`,
           {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
             body: JSON.stringify({
               isEnabled: Boolean(pendingConfirm.nextValue),
               reason: confirmReason.trim() || undefined,
             }),
           }
         );
-        const data = await res.json();
         if (!res.ok || !data.success) {
           throw new Error(data.message || 'Failed to toggle master switch.');
         }
@@ -337,10 +369,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
         );
       } else if (pendingConfirm.type === 'withdrawal_mode') {
         const nextMode = pendingConfirm.nextValue as 'AUTO' | 'MANUAL_REVIEW' | 'PAUSED_OFF';
-        const res = await fetch('/api/admin/ecosystem-config/circuit-breaker', {
+        const { res, data } = await adminFetchJson('/api/admin/ecosystem-config/circuit-breaker', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({
             withdrawalMode: nextMode,
             tripReason:
@@ -350,7 +381,6 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
             resetTrip: nextMode === 'AUTO',
           }),
         });
-        const data = await res.json();
         if (!res.ok || !data.success) {
           throw new Error(data.message || 'Failed to update withdrawal settlement mode.');
         }
@@ -370,6 +400,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
   // Publish Daily Trading Yield Rates for All 3 Tiers
   const handlePublishDailyRates = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     setPublishingRates(true);
     setToastError(null);
     setToastSuccess(null);
@@ -378,10 +409,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
       const tiers = ['ALPHA_CORE', 'ALPHA_PRIME', 'ALPHA_SOVEREIGN'];
       for (const tierCode of tiers) {
         const rateStr = dailyRatesDraft[tierCode];
-        const res = await fetch('/api/admin/ecosystem-config/trading-yield-rate', {
+        const { res, data } = await adminFetchJson('/api/admin/ecosystem-config/trading-yield-rate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({
             tradingDate: yieldDate,
             tierCode,
@@ -390,7 +420,6 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
             allowOverride: allowRateOverride,
           }),
         });
-        const data = await res.json();
         if (!res.ok || !data.success) {
           throw new Error(`${tierCode}: ${data.message || 'Failed to publish rate.'}`);
         }
@@ -406,14 +435,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
   };
 
   const handleSaveTradingTier = async (tierCode: string) => {
+    if (isReadOnlyAdmin) return;
     const d = tierDrafts[tierCode];
     if (!d) return;
     setSavingKey(`tier_${tierCode}`);
     try {
-      const res = await fetch(`/api/admin/ecosystem-config/trading-tier/${tierCode}`, {
+      const { res, data } = await adminFetchJson(`/api/admin/ecosystem-config/trading-tier/${tierCode}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           minAmount: parseFloat(d.minAmount),
           maxAmount: d.maxAmount === '' ? null : parseFloat(d.maxAmount),
@@ -422,7 +451,6 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
           isActive: Boolean(d.isActive),
         }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to update trading tier.');
       showSuccess(`Updated Quantum Alpha™ tier ${tierCode} successfully.`);
       await fetchMasterConfig(false);
@@ -435,6 +463,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
   const handleSaveAlphaRedemptionFee = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     const numericFee = parseFloat(alphaRedemptionFeeDraft);
     if (!Number.isFinite(numericFee) || numericFee < 0 || numericFee > 50) {
       showError('Principal redemption settlement fee must be between 0.00% and 50.00%.');
@@ -442,13 +471,11 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
     }
     setSavingKey('alpha_redemption_fee_pct');
     try {
-      const res = await fetch('/api/admin/ecosystem-config/master-config/alpha_redemption_fee_pct', {
+      const { res, data } = await adminFetchJson('/api/admin/ecosystem-config/master-config/alpha_redemption_fee_pct', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ configValue: numericFee }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Failed to update principal redemption settlement fee.');
       }
@@ -464,21 +491,20 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
   };
 
   const handleSaveVaultPlan = async (planCode: string) => {
+    if (isReadOnlyAdmin) return;
     const d = vaultDrafts[planCode];
     if (!d) return;
     setSavingKey(`vault_${planCode}`);
     try {
-      const res = await fetch(`/api/admin/ecosystem-config/chrono-vault/${planCode}`, {
+      const { res, data } = await adminFetchJson(`/api/admin/ecosystem-config/chrono-vault/${planCode}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           dailyRatePct: parseFloat(d.dailyRatePct),
           minAmount: parseFloat(d.minAmount),
           isActive: Boolean(d.isActive),
         }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to update Chrono Vault plan.');
       showSuccess(`Updated Chrono Vault plan ${planCode} (${d.isActive ? 'ACTIVE' : 'PAUSED'}).`);
       await fetchMasterConfig(false);
@@ -491,6 +517,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
   const handleSaveGenesisEconomics = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     setSavingKey('genesis_econ');
     try {
       const emissionRate = parseFloat(genesisDraft.nodeDailyEmissionPhivo);
@@ -520,13 +547,11 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
       ];
 
       for (const u of updates) {
-        const res = await fetch(`/api/admin/economics/configs/${u.key}`, {
+        const { res, data } = await adminFetchJson(`/api/admin/economics/configs/${u.key}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({ value: u.value, status: 'ACTIVE', reason: u.reason }),
         });
-        const data = await res.json();
         if (!res.ok || !data.success) {
           throw new Error(`${u.key}: ${data.message || 'Failed to update parameter.'}`);
         }
@@ -544,14 +569,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
   };
 
   const handleSaveGeneration = async (level: number) => {
+    if (isReadOnlyAdmin) return;
     const d = genDrafts[level];
     if (!d) return;
     setSavingKey(`gen_${level}`);
     try {
-      const res = await fetch(`/api/admin/ecosystem-config/unilevel-generation/${level}`, {
+      const { res, data } = await adminFetchJson(`/api/admin/ecosystem-config/unilevel-generation/${level}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           commissionPct: parseFloat(d.commissionPct),
           minPersonalActiveUsd: parseFloat(d.requiredPersonalActiveUsd),
@@ -559,7 +584,6 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
           isActive: Boolean(d.isActive),
         }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || `Failed to update Generation ${level}.`);
       showSuccess(`Saved Generation ${level} configuration (${d.isActive ? 'ACTIVE' : 'PAUSED'}).`);
       await fetchMasterConfig(false);
@@ -571,14 +595,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
   };
 
   const handleSaveRank = async (rankLevel: number) => {
+    if (isReadOnlyAdmin) return;
     const d = rankDrafts[rankLevel];
     if (!d) return;
     setSavingKey(`rank_${rankLevel}`);
     try {
-      const res = await fetch(`/api/admin/ecosystem-config/leadership-rank/${rankLevel}`, {
+      const { res, data } = await adminFetchJson(`/api/admin/ecosystem-config/leadership-rank/${rankLevel}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           requiredPersonalVolumeUsd: parseFloat(d.requiredPersonalVolumeUsd),
           requiredTeamVolumeUsd: parseFloat(d.requiredTeamVolumeUsd),
@@ -589,7 +613,6 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
           isActive: Boolean(d.isActive),
         }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || `Failed to update Rank ${rankLevel}.`);
       showSuccess(`Saved Leadership Rank #${rankLevel} configuration (${d.isActive ? 'ACTIVE' : 'PAUSED'}).`);
       await fetchMasterConfig(false);
@@ -602,19 +625,18 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
   const handleSaveCircuitBreaker = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     setSavingKey('circuit_breaker');
     try {
-      const res = await fetch('/api/admin/ecosystem-config/circuit-breaker', {
+      const { res, data } = await adminFetchJson('/api/admin/ecosystem-config/circuit-breaker', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           minReserveRatio: parseFloat(cbDraft.minReserveRatio),
           maxHourlyOutflowUsd: parseFloat(cbDraft.maxHourlyOutflowUsd),
           maxUserDailyWithdrawalUsd: parseFloat(cbDraft.maxUserDailyWithdrawalUsd),
         }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to save circuit breaker limits.');
       showSuccess('Liquidity Circuit Breaker safety thresholds updated and audited.');
       await fetchMasterConfig(false);
@@ -627,19 +649,18 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
   const handleSaveP2pTransferFee = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     setSavingKey('p2p_transfer_fee_pct');
     try {
       const parsed = parseFloat(p2pTransferFeeDraft);
       if (isNaN(parsed) || parsed < 0 || parsed > 25) {
         throw new Error('P2P internal transfer fee must be between 0.00% and 25.00%.');
       }
-      const res = await fetch('/api/admin/ecosystem-config/master-config/p2p_transfer_fee_pct', {
+      const { res, data } = await adminFetchJson('/api/admin/ecosystem-config/master-config/p2p_transfer_fee_pct', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ configValue: parsed }),
       });
-      const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to update P2P transfer fee.');
       showSuccess(`P2P Internal Transfer Fee updated to ${parsed.toFixed(2)}%.`);
       await fetchMasterConfig(false);
@@ -651,14 +672,13 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
   };
 
   const handleRunReconciliation = async () => {
+    if (isReadOnlyAdmin) return;
     setReconciling(true);
     setReconciliationResult(null);
     try {
-      const res = await fetch('/api/admin/reconciliation/run', {
+      const { data } = await adminFetchJson('/api/admin/reconciliation/run', {
         method: 'POST',
-        credentials: 'include',
       });
-      const data = await res.json();
       if (data.success || data.reconciliation || data.summary) {
         setReconciliationResult(data.reconciliation || data.summary || data);
         showSuccess('Double-entry financial ledger reconciliation completed.');
@@ -782,8 +802,10 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                   <button
                     key={mode}
                     type="button"
+                    disabled={isReadOnlyAdmin}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
                     onClick={() => {
-                      if (isSelected) return;
+                      if (isReadOnlyAdmin || isSelected) return;
                       setPendingConfirm({
                         type: 'withdrawal_mode',
                         key: 'withdrawal_mode',
@@ -793,7 +815,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         isDanger: mode === 'PAUSED_OFF',
                       });
                     }}
-                    className={`px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold border transition-all cursor-pointer ${
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold border transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       isSelected
                         ? activeCls
                         : 'bg-white/[0.03] text-slate-400 border-white/10 hover:text-white hover:border-white/25'
@@ -848,7 +870,10 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                   {/* Interactive ON / OFF Toggle */}
                   <button
                     type="button"
-                    onClick={() =>
+                    disabled={isReadOnlyAdmin}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    onClick={() => {
+                      if (isReadOnlyAdmin) return;
                       setPendingConfirm({
                         type: 'feature_switch',
                         key: sw.switchKey,
@@ -856,9 +881,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         targetLabel: sw.isEnabled ? 'PAUSED (OFF)' : 'LIVE (ON)',
                         nextValue: !sw.isEnabled,
                         isDanger: sw.isEnabled,
-                      })
-                    }
-                    className={`relative inline-flex h-7 w-14 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                      });
+                    }}
+                    className={`relative inline-flex h-7 w-14 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       sw.isEnabled
                         ? 'bg-[#00E676]/25 border-[#00E676]/60'
                         : 'bg-[#F04438]/25 border-[#F04438]/60'
@@ -948,8 +973,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                   <input
                     type="date"
                     value={yieldDate}
+                    disabled={isReadOnlyAdmin}
                     onChange={(e) => setYieldDate(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                     required
                   />
                 </div>
@@ -970,10 +996,11 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         min="0"
                         max="10"
                         value={dailyRatesDraft[item.code] || ''}
+                        disabled={isReadOnlyAdmin}
                         onChange={(e) =>
                           setDailyRatesDraft((prev) => ({ ...prev, [item.code]: e.target.value }))
                         }
-                        className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none"
+                        className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                         required
                       />
                     </div>
@@ -987,9 +1014,10 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                   <input
                     type="text"
                     value={yieldNotes}
+                    disabled={isReadOnlyAdmin}
                     onChange={(e) => setYieldNotes(e.target.value)}
                     placeholder="e.g., Normal Mon–Fri multi-venue spot liquidity session"
-                    className="w-full px-3.5 py-2 rounded-xl bg-[#050807] border border-white/15 text-white text-xs focus:border-[#00E5FF] focus:outline-none"
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#050807] border border-white/15 text-white text-xs focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                   />
                 </div>
 
@@ -997,6 +1025,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                   <input
                     type="checkbox"
                     checked={allowRateOverride}
+                    disabled={isReadOnlyAdmin}
                     onChange={(e) => setAllowRateOverride(e.target.checked)}
                     className="rounded border-white/20 bg-[#050807]"
                   />
@@ -1005,8 +1034,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
                 <button
                   type="submit"
-                  disabled={publishingRates}
-                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#168BFF] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  disabled={isReadOnlyAdmin || publishingRates}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#168BFF] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {publishingRates ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                   <span>Publish Daily Rates to Ledger Engine</span>
@@ -1041,13 +1071,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
+                            disabled={isReadOnlyAdmin}
                             onClick={() =>
                               setTierDrafts((prev) => ({
                                 ...prev,
                                 [tier.tierCode]: { ...prev[tier.tierCode], isActive: !d.isActive },
                               }))
                             }
-                            className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer ${
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                               d.isActive
                                 ? 'bg-[#00E676]/15 text-[#00E676] border-[#00E676]/40'
                                 : 'bg-[#F04438]/15 text-[#F04438] border-[#F04438]/40'
@@ -1058,8 +1089,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           <button
                             type="button"
                             onClick={() => handleSaveTradingTier(tier.tierCode)}
-                            disabled={savingKey === `tier_${tier.tierCode}`}
-                            className="px-3 py-1 rounded-lg bg-[#F5B800] text-[#050807] font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            disabled={isReadOnlyAdmin || savingKey === `tier_${tier.tierCode}`}
+                            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                            className="px-3 py-1 rounded-lg bg-[#F5B800] text-[#050807] font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             {savingKey === `tier_${tier.tierCode}` ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1078,13 +1110,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                             type="number"
                             step="0.01"
                             value={d.minAmount ?? ''}
+                            disabled={isReadOnlyAdmin}
                             onChange={(e) =>
                               setTierDrafts((prev) => ({
                                 ...prev,
                                 [tier.tierCode]: { ...prev[tier.tierCode], minAmount: e.target.value },
                               }))
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                           />
                         </div>
                         <div>
@@ -1094,13 +1127,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                             step="0.01"
                             placeholder="Unlimited"
                             value={d.maxAmount ?? ''}
+                            disabled={isReadOnlyAdmin}
                             onChange={(e) =>
                               setTierDrafts((prev) => ({
                                 ...prev,
                                 [tier.tierCode]: { ...prev[tier.tierCode], maxAmount: e.target.value },
                               }))
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                           />
                         </div>
                         <div>
@@ -1109,13 +1143,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                             type="number"
                             step="0.01"
                             value={d.minDailyRatePct ?? ''}
+                            disabled={isReadOnlyAdmin}
                             onChange={(e) =>
                               setTierDrafts((prev) => ({
                                 ...prev,
                                 [tier.tierCode]: { ...prev[tier.tierCode], minDailyRatePct: e.target.value },
                               }))
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                           />
                         </div>
                         <div>
@@ -1124,13 +1159,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                             type="number"
                             step="0.01"
                             value={d.maxDailyRatePct ?? ''}
+                            disabled={isReadOnlyAdmin}
                             onChange={(e) =>
                               setTierDrafts((prev) => ({
                                 ...prev,
                                 [tier.tierCode]: { ...prev[tier.tierCode], maxDailyRatePct: e.target.value },
                               }))
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A131A] border border-white/10 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                           />
                         </div>
                       </div>
@@ -1155,8 +1191,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                   </div>
                   <button
                     type="submit"
-                    disabled={savingKey === 'alpha_redemption_fee_pct'}
-                    className="self-start sm:self-auto px-4 py-2 rounded-xl bg-[#00E5FF] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    disabled={isReadOnlyAdmin || savingKey === 'alpha_redemption_fee_pct'}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className="self-start sm:self-auto px-4 py-2 rounded-xl bg-[#00E5FF] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     {savingKey === 'alpha_redemption_fee_pct' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1178,8 +1215,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                       min="0"
                       max="50"
                       value={alphaRedemptionFeeDraft}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setAlphaRedemptionFeeDraft(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm font-bold focus:border-[#00E5FF] focus:outline-none"
+                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm font-bold focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                       required
                     />
                   </div>
@@ -1252,13 +1290,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="0.01"
                           value={d.dailyRatePct ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setVaultDrafts((prev) => ({
                               ...prev,
                               [plan.planCode]: { ...prev[plan.planCode], dailyRatePct: e.target.value },
                             }))
                           }
-                          className="w-24 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-24 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-3 px-3">
@@ -1266,13 +1305,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="1"
                           value={d.minAmount ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setVaultDrafts((prev) => ({
                               ...prev,
                               [plan.planCode]: { ...prev[plan.planCode], minAmount: e.target.value },
                             }))
                           }
-                          className="w-28 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-28 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-3 px-3 font-mono text-[#00E676]">
@@ -1281,13 +1321,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                       <td className="py-3 px-3">
                         <button
                           type="button"
+                          disabled={isReadOnlyAdmin}
                           onClick={() =>
                             setVaultDrafts((prev) => ({
                               ...prev,
                               [plan.planCode]: { ...prev[plan.planCode], isActive: !d.isActive },
                             }))
                           }
-                          className={`px-3 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer ${
+                          className={`px-3 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                             d.isActive
                               ? 'bg-[#00E676]/15 text-[#00E676] border-[#00E676]/40'
                               : 'bg-[#F04438]/15 text-[#F04438] border-[#F04438]/40'
@@ -1300,8 +1341,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         <button
                           type="button"
                           onClick={() => handleSaveVaultPlan(plan.planCode)}
-                          disabled={savingKey === `vault_${plan.planCode}`}
-                          className="px-3.5 py-1.5 rounded-lg bg-[#F5B800] text-[#050807] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          disabled={isReadOnlyAdmin || savingKey === `vault_${plan.planCode}`}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-3.5 py-1.5 rounded-lg bg-[#F5B800] text-[#050807] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {savingKey === `vault_${plan.planCode}` ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1353,8 +1395,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                 step="0.01"
                 min="0.01"
                 value={genesisDraft.nodeDailyEmissionPhivo}
+                disabled={isReadOnlyAdmin}
                 onChange={(e) => setGenesisDraft((p) => ({ ...p, nodeDailyEmissionPhivo: e.target.value }))}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                 required
               />
             </div>
@@ -1368,8 +1411,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                 step="0.0001"
                 min="0.0001"
                 value={genesisDraft.phivoReferencePriceUsd}
+                disabled={isReadOnlyAdmin}
                 onChange={(e) => setGenesisDraft((p) => ({ ...p, phivoReferencePriceUsd: e.target.value }))}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                 required
               />
             </div>
@@ -1383,8 +1427,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                 step="1"
                 min="1"
                 value={genesisDraft.nodeBasePriceUsd}
+                disabled={isReadOnlyAdmin}
                 onChange={(e) => setGenesisDraft((p) => ({ ...p, nodeBasePriceUsd: e.target.value }))}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm focus:border-[#00E5FF] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                 required
               />
             </div>
@@ -1392,8 +1437,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
             <div className="md:col-span-4 flex justify-end pt-2">
               <button
                 type="submit"
-                disabled={savingKey === 'genesis_econ'}
-                className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#168BFF] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                disabled={isReadOnlyAdmin || savingKey === 'genesis_econ'}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#168BFF] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {savingKey === 'genesis_econ' ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -1461,13 +1507,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           min="0"
                           max="40"
                           value={d.commissionPct ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setGenDrafts((prev) => ({
                               ...prev,
                               [g.generationLevel]: { ...prev[g.generationLevel], commissionPct: e.target.value },
                             }))
                           }
-                          className="w-24 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-24 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-3">
@@ -1476,6 +1523,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           step="50"
                           min="0"
                           value={d.requiredPersonalActiveUsd ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setGenDrafts((prev) => ({
                               ...prev,
@@ -1485,7 +1533,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                               },
                             }))
                           }
-                          className="w-28 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-28 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-3">
@@ -1494,6 +1542,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           step="1"
                           min="0"
                           value={d.requiredDirectActiveReferrals ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setGenDrafts((prev) => ({
                               ...prev,
@@ -1503,19 +1552,20 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                               },
                             }))
                           }
-                          className="w-20 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-20 px-2.5 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-3">
                         <button
                           type="button"
+                          disabled={isReadOnlyAdmin}
                           onClick={() =>
                             setGenDrafts((prev) => ({
                               ...prev,
                               [g.generationLevel]: { ...prev[g.generationLevel], isActive: !d.isActive },
                             }))
                           }
-                          className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer ${
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                             d.isActive
                               ? 'bg-[#00E676]/15 text-[#00E676] border-[#00E676]/40'
                               : 'bg-[#F04438]/15 text-[#F04438] border-[#F04438]/40'
@@ -1528,8 +1578,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         <button
                           type="button"
                           onClick={() => handleSaveGeneration(g.generationLevel)}
-                          disabled={savingKey === `gen_${g.generationLevel}`}
-                          className="px-3 py-1 rounded-lg bg-[#00E5FF] text-[#050807] font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          disabled={isReadOnlyAdmin || savingKey === `gen_${g.generationLevel}`}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-3 py-1 rounded-lg bg-[#00E5FF] text-[#050807] font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {savingKey === `gen_${g.generationLevel}` ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1597,13 +1648,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="100"
                           value={d.requiredPersonalVolumeUsd ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setRankDrafts((prev) => ({
                               ...prev,
                               [r.rankLevel]: { ...prev[r.rankLevel], requiredPersonalVolumeUsd: e.target.value },
                             }))
                           }
-                          className="w-24 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-24 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-2">
@@ -1611,13 +1663,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="1000"
                           value={d.requiredTeamVolumeUsd ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setRankDrafts((prev) => ({
                               ...prev,
                               [r.rankLevel]: { ...prev[r.rankLevel], requiredTeamVolumeUsd: e.target.value },
                             }))
                           }
-                          className="w-28 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-28 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-2">
@@ -1625,13 +1678,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="1"
                           value={d.maxSingleLegCapPct ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setRankDrafts((prev) => ({
                               ...prev,
                               [r.rankLevel]: { ...prev[r.rankLevel], maxSingleLegCapPct: e.target.value },
                             }))
                           }
-                          className="w-16 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-16 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-2">
@@ -1639,13 +1693,14 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="100"
                           value={d.milestoneBonusUsd ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setRankDrafts((prev) => ({
                               ...prev,
                               [r.rankLevel]: { ...prev[r.rankLevel], milestoneBonusUsd: e.target.value },
                             }))
                           }
-                          className="w-28 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-28 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-2">
@@ -1653,25 +1708,27 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                           type="number"
                           step="0.1"
                           value={d.globalPoolSharePct ?? ''}
+                          disabled={isReadOnlyAdmin}
                           onChange={(e) =>
                             setRankDrafts((prev) => ({
                               ...prev,
                               [r.rankLevel]: { ...prev[r.rankLevel], globalPoolSharePct: e.target.value },
                             }))
                           }
-                          className="w-16 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs"
+                          className="w-16 px-2 py-1.5 rounded-lg bg-[#050807] border border-white/15 text-white font-mono text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 px-2">
                         <button
                           type="button"
+                          disabled={isReadOnlyAdmin}
                           onClick={() =>
                             setRankDrafts((prev) => ({
                               ...prev,
                               [r.rankLevel]: { ...prev[r.rankLevel], isActive: !d.isActive },
                             }))
                           }
-                          className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer ${
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                             d.isActive
                               ? 'bg-[#00E676]/15 text-[#00E676] border-[#00E676]/40'
                               : 'bg-[#F04438]/15 text-[#F04438] border-[#F04438]/40'
@@ -1684,8 +1741,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                         <button
                           type="button"
                           onClick={() => handleSaveRank(r.rankLevel)}
-                          disabled={savingKey === `rank_${r.rankLevel}`}
-                          className="px-3 py-1 rounded-lg bg-[#F5B800] text-[#050807] font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          disabled={isReadOnlyAdmin || savingKey === `rank_${r.rankLevel}`}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-3 py-1 rounded-lg bg-[#F5B800] text-[#050807] font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {savingKey === `rank_${r.rankLevel}` ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1731,8 +1789,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                       step="0.05"
                       min="0.1"
                       value={cbDraft.minReserveRatio}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setCbDraft((p) => ({ ...p, minReserveRatio: e.target.value }))}
-                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm"
+                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
                   <div>
@@ -1744,8 +1803,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                       step="100"
                       min="100"
                       value={cbDraft.maxHourlyOutflowUsd}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setCbDraft((p) => ({ ...p, maxHourlyOutflowUsd: e.target.value }))}
-                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm"
+                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
                   <div>
@@ -1757,8 +1817,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                       step="100"
                       min="100"
                       value={cbDraft.maxUserDailyWithdrawalUsd}
+                      disabled={isReadOnlyAdmin}
                       onChange={(e) => setCbDraft((p) => ({ ...p, maxUserDailyWithdrawalUsd: e.target.value }))}
-                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm"
+                      className="w-full px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -1772,8 +1833,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
 
                 <button
                   type="submit"
-                  disabled={savingKey === 'circuit_breaker'}
-                  className="w-full py-3 rounded-xl bg-[#F5B800] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  disabled={isReadOnlyAdmin || savingKey === 'circuit_breaker'}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                  className="w-full py-3 rounded-xl bg-[#F5B800] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {savingKey === 'circuit_breaker' ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -1798,8 +1860,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
               <button
                 type="button"
                 onClick={handleRunReconciliation}
-                disabled={reconciling}
-                className="w-full py-3 rounded-xl bg-[#00E676]/15 hover:bg-[#00E676]/25 border border-[#00E676]/40 text-[#00E676] font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                disabled={isReadOnlyAdmin || reconciling}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="w-full py-3 rounded-xl bg-[#00E676]/15 hover:bg-[#00E676]/25 border border-[#00E676]/40 text-[#00E676] font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {reconciling ? (
                   <>
@@ -1860,13 +1923,15 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
                     min="0"
                     max="25"
                     value={p2pTransferFeeDraft}
+                    disabled={isReadOnlyAdmin}
                     onChange={(e) => setP2pTransferFeeDraft(e.target.value)}
-                    className="w-32 px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm"
+                    className="w-32 px-3 py-2 rounded-xl bg-[#050807] border border-white/15 text-white font-mono text-sm disabled:opacity-45 disabled:cursor-not-allowed"
                   />
                   <button
                     type="submit"
-                    disabled={savingKey === 'p2p_transfer_fee_pct'}
-                    className="px-4 py-2 rounded-xl bg-[#F5B800] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    disabled={isReadOnlyAdmin || savingKey === 'p2p_transfer_fee_pct'}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className="px-4 py-2 rounded-xl bg-[#F5B800] text-[#050807] font-extrabold text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     {savingKey === 'p2p_transfer_fee_pct' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1944,7 +2009,7 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
       {/* ===================================================================== */}
       {/* TAB 7: OVERVIEW PROMO & SUPPLY SPOTLIGHT MANAGER                      */}
       {/* ===================================================================== */}
-      {activeTab === 'promo_spotlights' && <AdminPromoManager />}
+      {activeTab === 'promo_spotlights' && <AdminPromoManager isReadOnlyAdmin={isReadOnlyAdmin} />}
 
       {/* ===================================================================== */}
       {/* GOVERNANCE CONFIRMATION MODAL FOR LIVE MASTER SWITCH TOGGLES          */}
@@ -2022,8 +2087,8 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = () =>
               <button
                 type="button"
                 onClick={handleConfirmSwitchMutation}
-                disabled={confirmSubmitting}
-                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                disabled={isReadOnlyAdmin || confirmSubmitting}
+                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   pendingConfirm.isDanger
                     ? 'bg-[#F04438] hover:bg-[#d93a2f] text-white'
                     : 'bg-[#00E676] hover:bg-[#00c865] text-[#050807]'

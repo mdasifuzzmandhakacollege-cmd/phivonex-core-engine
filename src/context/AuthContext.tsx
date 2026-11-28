@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { auth, db, googleAuthProvider } from '../lib/firebase';
 import {
   signInWithPopup,
@@ -17,6 +17,7 @@ export interface UserProfile {
   status: string;
   role?: string;
   isAdmin?: boolean;
+  adminAccessLevel?: 'SUPER_ADMIN' | 'VIEW_ONLY' | null;
   emailVerified: boolean;
   kycStatus?: 'UNVERIFIED' | 'PENDING' | 'VERIFIED' | 'REJECTED';
   kycRejectReason?: string | null;
@@ -158,9 +159,12 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const refreshInFlightRef = useRef(false);
 
   // Fetch current authenticated user from session (/api/auth/me)
   const refreshUser = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     try {
       const { res, data, isGatewayError } = await fetchJsonWithRetry(
         '/api/auth/me',
@@ -169,12 +173,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
         },
-        1,
+        0,
         8000
       );
 
       if (res.ok && !isGatewayError) {
         setUser(data.user || data);
+      } else if (res.status === 401 || res.status === 403) {
+        setUser(null);
       } else if (!isGatewayError) {
         setUser(null);
       }
@@ -182,6 +188,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.warn('[AuthContext] /api/auth/me check failed:', err);
       setUser(null);
     } finally {
+      refreshInFlightRef.current = false;
       setLoading(false);
     }
   }, []);
@@ -338,6 +345,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     setUser(result.user);
+    setLoading(false);
     return result.user;
   };
 

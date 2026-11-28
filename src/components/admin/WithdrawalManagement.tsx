@@ -55,6 +55,7 @@ export interface AdminWithdrawalRecord {
 interface WithdrawalManagementProps {
   summaryMetrics?: any;
   onRefreshSummary?: () => void;
+  isReadOnlyAdmin?: boolean;
 }
 
 const REJECTION_PRESETS = [
@@ -69,6 +70,7 @@ const REJECTION_PRESETS = [
 export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
   summaryMetrics,
   onRefreshSummary,
+  isReadOnlyAdmin = false,
 }) => {
   const [withdrawals, setWithdrawals] = useState<AdminWithdrawalRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -116,6 +118,7 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
   }, []);
 
   const handleSaveMinAmount = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setSavingMinAmount(true);
       const num = parseFloat(minWithdrawalInput);
@@ -148,6 +151,7 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
   };
 
   const handleToggleMode = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setTogglingMode(true);
       const nextState = !autoWithdrawalEnabled;
@@ -177,6 +181,7 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
   };
 
   const handleInstantPayout = async (publicId: string) => {
+    if (isReadOnlyAdmin) return;
     try {
       setInstantPayoutLoadingId(publicId);
       const res = await fetch('/api/withdrawals/admin/instant-payout', {
@@ -248,7 +253,7 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
 
   // Handle action submission
   const handleExecuteStateTransition = async () => {
-    if (!selectedTarget) return;
+    if (isReadOnlyAdmin || !selectedTarget) return;
 
     const { item, action } = selectedTarget;
     if ((action === 'REJECT' || action === 'FAIL') && !reasonInput.trim()) {
@@ -459,8 +464,9 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
           <div className="flex items-center gap-3 shrink-0">
             <button
               onClick={handleToggleMode}
-              disabled={togglingMode}
-              className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 whitespace-nowrap ${
+              disabled={isReadOnlyAdmin || togglingMode}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
                 autoWithdrawalEnabled
                   ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40'
                   : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'
@@ -530,8 +536,9 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
               min="0"
               placeholder="0.10"
               value={minWithdrawalInput}
+              disabled={isReadOnlyAdmin}
               onChange={(e) => setMinWithdrawalInput(e.target.value)}
-              className="w-28 bg-transparent text-white font-mono font-bold text-sm outline-none"
+              className="w-28 bg-transparent text-white font-mono font-bold text-sm outline-none disabled:opacity-45 disabled:cursor-not-allowed"
             />
             <span className="text-xs font-mono text-cyan-400 pr-2">USDT</span>
           </div>
@@ -541,8 +548,10 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
               <button
                 key={val}
                 type="button"
+                disabled={isReadOnlyAdmin}
                 onClick={() => setMinWithdrawalInput(val)}
-                className="px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-white/80 hover:text-white text-[11px] font-mono font-bold border border-white/[0.08] transition-colors cursor-pointer"
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-white/80 hover:text-white text-[11px] font-mono font-bold border border-white/[0.08] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 ${val}
               </button>
@@ -551,8 +560,9 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
 
           <button
             onClick={handleSaveMinAmount}
-            disabled={savingMinAmount}
-            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-white font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 whitespace-nowrap"
+            disabled={isReadOnlyAdmin || savingMinAmount}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-white font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {savingMinAmount ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -909,17 +919,18 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
                         {w.status === 'PENDING' && (
                           <>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'APPROVE' })}
-                              className="px-2.5 py-1.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 cursor-pointer"
-                              title="Approve withdrawal request (Transitions to Approved - Awaiting Payout)"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'APPROVE' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2.5 py-1.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Approve withdrawal request (Transitions to Approved - Awaiting Payout)'}
                             >
                               Approve
                             </button>
                             <button
                               onClick={() => handleInstantPayout(w.publicWithdrawalId)}
-                              disabled={instantPayoutLoadingId === w.publicWithdrawalId}
-                              className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/30 via-teal-500/30 to-emerald-500/30 hover:from-emerald-500/40 hover:to-teal-500/40 text-emerald-300 border border-emerald-500/50 text-[11px] font-extrabold transition-all shadow-md active:scale-95 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                              title="1-Click Approve and Disburse to User Wallet"
+                              disabled={isReadOnlyAdmin || instantPayoutLoadingId === w.publicWithdrawalId}
+                              className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/30 via-teal-500/30 to-emerald-500/30 hover:from-emerald-500/40 hover:to-teal-500/40 text-emerald-300 border border-emerald-500/50 text-[11px] font-extrabold transition-all shadow-md active:scale-95 flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : '1-Click Approve and Disburse to User Wallet'}
                             >
                               {instantPayoutLoadingId === w.publicWithdrawalId ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
@@ -929,9 +940,10 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
                               <span>⚡ Instant Payout</span>
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'REJECT' })}
-                              className="px-2.5 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 cursor-pointer"
-                              title="Reject withdrawal and refund balance"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'REJECT' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2.5 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Reject withdrawal and refund balance'}
                             >
                               Reject &amp; Refund
                             </button>
@@ -943,9 +955,9 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
                           <>
                             <button
                               onClick={() => handleInstantPayout(w.publicWithdrawalId)}
-                              disabled={instantPayoutLoadingId === w.publicWithdrawalId}
-                              className="px-3 py-1 rounded-lg bg-gradient-to-r from-amber-500/25 to-emerald-500/25 hover:from-amber-500/35 hover:to-emerald-500/35 text-emerald-300 border border-emerald-500/40 text-[11px] font-extrabold transition-all shadow-sm active:scale-95 flex items-center gap-1.5 cursor-pointer"
-                              title="Broadcast On-Chain Payout via PAYOUT_PRIVATE_KEY"
+                              disabled={isReadOnlyAdmin || instantPayoutLoadingId === w.publicWithdrawalId}
+                              className="px-3 py-1 rounded-lg bg-gradient-to-r from-amber-500/25 to-emerald-500/25 hover:from-amber-500/35 hover:to-emerald-500/35 text-emerald-300 border border-emerald-500/40 text-[11px] font-extrabold transition-all shadow-sm active:scale-95 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Broadcast On-Chain Payout via PAYOUT_PRIVATE_KEY'}
                             >
                               {instantPayoutLoadingId === w.publicWithdrawalId ? (
                                 <Loader2 className="w-3 h-3 animate-spin text-emerald-400" />
@@ -955,30 +967,34 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
                               <span>⚡ Broadcast Payout</span>
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'MARK_PROCESSING' })}
-                              className="px-2.5 py-1 rounded-lg bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95"
-                              title="Mark as processing / in broadcast"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'MARK_PROCESSING' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2.5 py-1 rounded-lg bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Mark as processing / in broadcast'}
                             >
                               Mark Processing
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'COMPLETE' })}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95"
-                              title="Mark payout transfer complete"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'COMPLETE' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Mark payout transfer complete'}
                             >
                               Complete
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'FAIL' })}
-                              className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95"
-                              title="Mark transfer failed and refund"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'FAIL' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Mark transfer failed and refund'}
                             >
                               Fail
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'REJECT' })}
-                              className="px-2 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95"
-                              title="Reject and refund"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'REJECT' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Reject and refund'}
                             >
                               Reject
                             </button>
@@ -989,23 +1005,26 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
                         {w.status === 'PROCESSING' && (
                           <>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'COMPLETE' })}
-                              className="px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-[11px] font-extrabold transition-all shadow-sm active:scale-95"
-                              title="Complete and seal settlement"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'COMPLETE' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-[11px] font-extrabold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Complete and seal settlement'}
                             >
                               Complete
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'FAIL' })}
-                              className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95"
-                              title="Fail payout transfer and refund"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'FAIL' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Fail payout transfer and refund'}
                             >
                               Fail
                             </button>
                             <button
-                              onClick={() => setSelectedTarget({ item: w, action: 'REJECT' })}
-                              className="px-2 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95"
-                              title="Reject and refund"
+                              onClick={() => { if (!isReadOnlyAdmin) setSelectedTarget({ item: w, action: 'REJECT' }); }}
+                              disabled={isReadOnlyAdmin}
+                              className="px-2 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-[11px] font-bold transition-all shadow-sm active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Reject and refund'}
                             >
                               Reject
                             </button>
@@ -1237,8 +1256,8 @@ export const WithdrawalManagement: React.FC<WithdrawalManagementProps> = ({
               <button
                 type="button"
                 onClick={handleExecuteStateTransition}
-                disabled={actionInProgress}
-                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-all shadow-lg active:scale-95 disabled:opacity-50 ${
+                disabled={isReadOnlyAdmin || actionInProgress}
+                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-all shadow-lg active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed ${
                   selectedTarget.action === 'APPROVE'
                     ? 'bg-sky-500 hover:bg-sky-400 text-[#05070B]'
                     : selectedTarget.action === 'MARK_PROCESSING'

@@ -2,7 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { PhxGlassCard } from '../ui/phivonex';
 import { ShieldCheck, ShieldAlert, Loader2, CheckCircle2, AlertCircle, ArrowRight } from 'lucide-react';
 
-export const AdminLegacyConsole: React.FC = () => {
+interface AdminLegacyConsoleProps {
+  isReadOnlyAdmin?: boolean;
+}
+
+export const AdminLegacyConsole: React.FC<AdminLegacyConsoleProps> = ({ isReadOnlyAdmin = false }) => {
   const [members, setMembers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedUserId, setSelectedUserId] = useState('');
@@ -33,6 +37,7 @@ export const AdminLegacyConsole: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     setErrorMsg(null);
     setSuccessMsg(null);
     setSubmitting(true);
@@ -172,8 +177,9 @@ export const AdminLegacyConsole: React.FC = () => {
 
             <button
               type="submit"
-              disabled={submitting || !selectedUserId}
-              className="py-3 px-6 rounded-xl bg-[#F04438] hover:bg-rose-600 text-white font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-lg shadow-[#F04438]/20 cursor-pointer disabled:opacity-50"
+              disabled={isReadOnlyAdmin || submitting || !selectedUserId}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className="py-3 px-6 rounded-xl bg-[#F04438] hover:bg-rose-600 text-white font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-lg shadow-[#F04438]/20 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {submitting ? (
                 <>

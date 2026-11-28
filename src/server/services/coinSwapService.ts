@@ -1,4 +1,4 @@
-import { getDb } from '../db/db';
+import { DatabaseClient, getDb } from '../db/db';
 import { v4 as uuidv4 } from 'uuid';
 import { generateSwapPublicId } from '../utils/idGenerator';
 import { getEconomicConfigByKey, isCoinSwapEnabled } from './economicService';
@@ -68,8 +68,8 @@ async function runWithUserLock<T>(userId: string, fn: () => Promise<T>): Promise
  * Total Swapped = Completed coin_swap_transactions
  * Available = Math.max(0, Total Earned - Total Swapped)
  */
-export async function getUserCoinBalance(userId: string): Promise<UserCoinBalanceResponse> {
-  const db = await getDb();
+export async function getUserCoinBalance(userId: string, dbClient?: DatabaseClient): Promise<UserCoinBalanceResponse> {
+  const db = dbClient || (await getDb());
 
   // 1. Total earned reward coins from node mining rewards (split by ACCRUED vs CLAIMED)
   const rewardsRes = await db.query<{ status: string; total: string | number }>(
@@ -291,71 +291,99 @@ export async function executeCoinToUsdtSwap(params: {
 
     const rateVersion = coinConfig.version;
 
-    // 3. Verify available coin balance
-    const currentBal = await getUserCoinBalance(userId);
-    if (coinAmount > currentBal.availableCoinBalance) {
-      const err: any = new Error(
-        `INSUFFICIENT_COIN_BALANCE: Requested swap of ${coinAmount} PHIVO exceeds available balance of ${currentBal.availableCoinBalance} PHIVO.`
+    // 3-6. Execute balance check, swap insert, accrued reward claim, and USDT ledger credit inside one ACID transaction
+    const { swapRow, usdtAmount, newBalance } = await db.transaction(async (trx) => {
+      await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+
+      const currentBal = await getUserCoinBalance(userId, trx);
+      if (coinAmount > currentBal.availableCoinBalance) {
+        const err: any = new Error(
+          `INSUFFICIENT_COIN_BALANCE: Requested swap of ${coinAmount} PHIVO exceeds available balance of ${currentBal.availableCoinBalance} PHIVO.`
+        );
+        err.code = 'INSUFFICIENT_COIN_BALANCE';
+        throw err;
+      }
+
+      const computedUsdtAmount = Number((coinAmount * rateUsdt).toFixed(4));
+      if (computedUsdtAmount <= 0) {
+        throw new Error('INVALID_SWAP_CALCULATION: Resulting USDT amount must be greater than zero.');
+      }
+
+      const id = uuidv4();
+      const publicSwapId = generateSwapPublicId();
+      const now = new Date();
+
+      const insertRes = await trx.query<any>(
+        `
+        INSERT INTO coin_swap_transactions (
+          id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
+          status, rate_version, idempotency_key, created_at, completed_at, direction
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'COIN_TO_USDT')
+        RETURNING *
+        `,
+        [
+          id,
+          publicSwapId,
+          userId,
+          coinAmount,
+          rateUsdt,
+          computedUsdtAmount,
+          rateVersion,
+          idempotencyKey ? idempotencyKey.trim() : null,
+          now,
+        ]
       );
-      err.code = 'INSUFFICIENT_COIN_BALANCE';
-      throw err;
-    }
 
-    // 4. Calculate USDT proceeds
-    const usdtAmount = Number((coinAmount * rateUsdt).toFixed(4));
-    if (usdtAmount <= 0) {
-      throw new Error('INVALID_SWAP_CALCULATION: Resulting USDT amount must be greater than zero.');
-    }
+      const createdSwapRow = insertRes.rows[0];
 
-    const id = uuidv4();
-    const publicSwapId = generateSwapPublicId();
-    const now = new Date();
+      // Atomically settle ACCRUED rewards into CLAIMED and mirror onto nodes.accrued_phivo / claimed_phivo
+      const claimedRes = await trx.query<{ node_id: string; amount: string | number }>(
+        `
+        UPDATE node_rewards
+        SET status = 'CLAIMED', claimed_at = $1
+        WHERE owner_user_id = $2 AND status = 'ACCRUED'
+        RETURNING node_id, amount
+        `,
+        [now, userId]
+      );
 
-    // 5. Insert swap transaction record
-    const insertRes = await db.query<any>(
-      `
-      INSERT INTO coin_swap_transactions (
-        id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
-        status, rate_version, idempotency_key, created_at, completed_at, direction
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'COIN_TO_USDT')
-      RETURNING *
-      `,
-      [
-        id,
-        publicSwapId,
+      const claimedByNode = new Map<string, number>();
+      for (const r of claimedRes.rows) {
+        if (r.node_id) {
+          claimedByNode.set(r.node_id, (claimedByNode.get(r.node_id) || 0) + Number(r.amount || 0));
+        }
+      }
+      for (const [nodeId, claimedAmt] of claimedByNode.entries()) {
+        await trx.query(
+          `
+          UPDATE nodes
+          SET
+            accrued_phivo = GREATEST(0.00000000, COALESCE(accrued_phivo, 0.00000000) - $1::numeric(20,8)),
+            claimed_phivo = COALESCE(claimed_phivo, 0.00000000) + $1::numeric(20,8),
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = $2
+          `,
+          [claimedAmt.toFixed(8), nodeId]
+        );
+      }
+
+      // Credit internal USDT financial ledger balance atomically inside the same transaction
+      await postLedgerCredit({
         userId,
-        coinAmount,
-        rateUsdt,
-        usdtAmount,
-        rateVersion,
-        idempotencyKey ? idempotencyKey.trim() : null,
-        now,
-      ]
-    );
+        sourceType: 'COIN_SWAP',
+        sourceId: createdSwapRow.id,
+        sourceRef: createdSwapRow.public_swap_id,
+        amount: computedUsdtAmount,
+        currency: 'USDT',
+        description: `Internal Coin Swap - ${coinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT (${publicSwapId})`,
+        createdAt: now,
+        dbClient: trx,
+      });
 
-    const swapRow = insertRes.rows[0];
-
-    // Automatically settle any ACCRUED rewards into CLAIMED state when user swaps PHIVO
-    await db.query(
-      `UPDATE node_rewards SET status = 'CLAIMED', claimed_at = $1 WHERE owner_user_id = $2 AND status = 'ACCRUED'`,
-      [now, userId]
-    );
-
-    // 6. Credit internal USDT financial ledger balance
-    // Guarded strictly by UNIQUE(source_type, source_id, entry_type)
-    await postLedgerCredit({
-      userId,
-      sourceType: 'COIN_SWAP',
-      sourceId: swapRow.id,
-      sourceRef: swapRow.public_swap_id,
-      amount: usdtAmount,
-      currency: 'USDT',
-      description: `Internal Coin Swap - ${coinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT (${publicSwapId})`,
-      createdAt: now,
+      const updatedCoinBal = await getUserCoinBalance(userId, trx);
+      return { swapRow: createdSwapRow, usdtAmount: computedUsdtAmount, newBalance: updatedCoinBal };
     });
-
-    const newBalance = await getUserCoinBalance(userId);
 
     // Task #20: Trigger in-app notification for completed coin swap
     try {
@@ -562,65 +590,70 @@ export async function executeUsdtToCoinSwap(params: {
       throw err;
     }
 
-    // 2. Verify available USDT ledger balance
+    // 2-5. Execute USDT balance check, ledger DEBIT, and coin swap insert atomically inside one ACID transaction
     const { getWalletSummary, postLedgerDebit } = await import('./walletLedgerService');
-    const wallet = await getWalletSummary(userId);
-    if (usdtAmount > wallet.availableBalance) {
-      const err: any = new Error(
-        `INSUFFICIENT_USDT_BALANCE: Requested swap of $${usdtAmount.toFixed(2)} USDT exceeds available balance of $${wallet.availableBalance.toFixed(2)} USDT.`
-      );
-      err.code = 'INSUFFICIENT_USDT_BALANCE';
-      throw err;
-    }
+    const { swapRow, coinAmount, updatedWallet } = await db.transaction(async (trx) => {
+      await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
 
-    // 3. Calculate PHIVO coin proceeds
-    const coinAmount = Number((usdtAmount / rateUsdt).toFixed(4));
-    if (coinAmount <= 0) {
-      throw new Error('INVALID_SWAP_CALCULATION: Resulting coin amount must be greater than zero.');
-    }
+      const wallet = await getWalletSummary(userId, trx);
+      if (usdtAmount > wallet.mainWalletBalance) {
+        const err: any = new Error(
+          `INSUFFICIENT_USDT_BALANCE: Requested swap of $${usdtAmount.toFixed(2)} USDT exceeds available Main USDT balance of $${wallet.mainWalletBalance.toFixed(2)} USDT.`
+        );
+        err.code = 'INSUFFICIENT_USDT_BALANCE';
+        throw err;
+      }
 
-    const id = uuidv4();
-    const publicSwapId = generateSwapPublicId();
-    const now = new Date();
+      const computedCoinAmount = Number((usdtAmount / rateUsdt).toFixed(4));
+      if (computedCoinAmount <= 0) {
+        throw new Error('INVALID_SWAP_CALCULATION: Resulting coin amount must be greater than zero.');
+      }
 
-    // 4. Debit USDT from financial ledger
-    await postLedgerDebit({
-      userId,
-      sourceType: 'COIN_SWAP',
-      sourceId: id,
-      sourceRef: publicSwapId,
-      amount: usdtAmount,
-      currency: 'USDT',
-      description: `Internal Swap USDT -> PHIVO (${coinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT)`,
-      createdAt: now,
-    });
+      const id = uuidv4();
+      const publicSwapId = generateSwapPublicId();
+      const now = new Date();
 
-    // 5. Insert swap transaction record
-    const insertRes = await db.query<any>(
-      `
-      INSERT INTO coin_swap_transactions (
-        id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
-        status, rate_version, idempotency_key, created_at, completed_at, direction
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'USDT_TO_COIN')
-      RETURNING *
-      `,
-      [
-        id,
-        publicSwapId,
+      await postLedgerDebit({
         userId,
-        coinAmount,
-        rateUsdt,
-        usdtAmount,
-        coinConfig.version,
-        idempotencyKey ? idempotencyKey.trim() : null,
-        now,
-      ]
-    );
+        sourceType: 'COIN_SWAP',
+        sourceId: id,
+        sourceRef: publicSwapId,
+        amount: usdtAmount,
+        currency: 'USDT',
+        description: `Internal Swap USDT -> PHIVO (${computedCoinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT)`,
+        createdAt: now,
+        dbClient: trx,
+      });
 
-    const updatedWallet = await getWalletSummary(userId);
-    const updatedCoinBal = await getUserCoinBalance(userId);
-    const swapRow = insertRes.rows[0];
+      const insertRes = await trx.query<any>(
+        `
+        INSERT INTO coin_swap_transactions (
+          id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
+          status, rate_version, idempotency_key, created_at, completed_at, direction
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'USDT_TO_COIN')
+        RETURNING *
+        `,
+        [
+          id,
+          publicSwapId,
+          userId,
+          computedCoinAmount,
+          rateUsdt,
+          usdtAmount,
+          coinConfig.version,
+          idempotencyKey ? idempotencyKey.trim() : null,
+          now,
+        ]
+      );
+
+      const postWallet = await getWalletSummary(userId, trx);
+      return {
+        swapRow: insertRes.rows[0],
+        coinAmount: computedCoinAmount,
+        updatedWallet: postWallet,
+      };
+    });
 
     return {
       success: true,

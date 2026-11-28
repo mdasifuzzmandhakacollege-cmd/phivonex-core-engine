@@ -99,11 +99,12 @@ export async function getDb(): Promise<DatabaseClient> {
             ? false
             : { rejectUnauthorized: false };
           const poolConfig = {
-            connectionTimeoutMillis: 8000,
-            idleTimeoutMillis: 20000,
-            query_timeout: 12000,
-            statement_timeout: 12000,
-            idle_in_transaction_session_timeout: 15000,
+            connectionTimeoutMillis: 10000,
+            idleTimeoutMillis: 30000,
+            query_timeout: 15000,
+            statement_timeout: 15000,
+            idle_in_transaction_session_timeout: 10000,
+            options: '-c statement_timeout=15000 -c idle_in_transaction_session_timeout=10000',
             max: 25,
             keepAlive: true,
             keepAliveInitialDelayMillis: 5000,

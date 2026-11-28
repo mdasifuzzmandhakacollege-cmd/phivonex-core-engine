@@ -44,7 +44,11 @@ const TARGET_TAB_OPTIONS = [
   { value: 'withdrawals', label: 'BEP-20 Withdrawals' },
 ];
 
-export const AdminPromoManager: React.FC = () => {
+interface AdminPromoManagerProps {
+  isReadOnlyAdmin?: boolean;
+}
+
+export const AdminPromoManager: React.FC<AdminPromoManagerProps> = ({ isReadOnlyAdmin = false }) => {
   const [promos, setPromos] = useState<EcosystemPromoBanner[]>([]);
   const [supply, setSupply] = useState<GenesisSupplyTelemetry | null>(null);
   const [loading, setLoading] = useState(true);
@@ -104,6 +108,7 @@ export const AdminPromoManager: React.FC = () => {
   };
 
   const handleSavePromo = async (id: string) => {
+    if (isReadOnlyAdmin) return;
     const draft = drafts[id];
     if (!draft) return;
     setSavingId(id);
@@ -139,6 +144,7 @@ export const AdminPromoManager: React.FC = () => {
   };
 
   const handleQuickToggle = async (promo: EcosystemPromoBanner) => {
+    if (isReadOnlyAdmin) return;
     setSavingId(promo.id);
     setMessage(null);
     try {
@@ -165,6 +171,7 @@ export const AdminPromoManager: React.FC = () => {
   };
 
   const handleDeletePromo = async (promo: EcosystemPromoBanner) => {
+    if (isReadOnlyAdmin) return;
     setDeletingId(promo.id);
     setMessage(null);
     try {
@@ -187,6 +194,7 @@ export const AdminPromoManager: React.FC = () => {
 
   const handleCreatePromo = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     if (!newPromo.title.trim() || !newPromo.subtitle.trim()) {
       setMessage({ type: 'error', text: 'Title and subtitle are required to publish a spotlight.' });
       return;
@@ -326,8 +334,9 @@ export const AdminPromoManager: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleQuickToggle(promo)}
-                        disabled={isSaving}
-                        className={`px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                        disabled={isReadOnlyAdmin || isSaving}
+                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                        className={`px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold border inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                           promo.isActive
                             ? 'bg-[#F04438]/15 text-[#F04438] border-[#F04438]/40 hover:bg-[#F04438]/25'
                             : 'bg-[#00E676]/15 text-[#00E676] border-[#00E676]/40 hover:bg-[#00E676]/25'
@@ -340,9 +349,9 @@ export const AdminPromoManager: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleDeletePromo(promo)}
-                        disabled={isDeleting}
-                        className="px-2.5 py-1.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/20 border border-[#F04438]/30 text-[#F04438] text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        title="Delete spotlight"
+                        disabled={isReadOnlyAdmin || isDeleting}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/20 border border-[#F04438]/30 text-[#F04438] text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Delete spotlight'}
                       >
                         {isDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                       </button>
@@ -464,8 +473,9 @@ export const AdminPromoManager: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleSavePromo(promo.id)}
-                        disabled={isSaving}
-                        className="px-4 py-2 rounded-xl bg-[#00E5FF] hover:brightness-110 text-[#050807] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        disabled={isReadOnlyAdmin || isSaving}
+                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                        className="px-4 py-2 rounded-xl bg-[#00E5FF] hover:brightness-110 text-[#050807] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
                         <span>Save</span>
@@ -596,8 +606,9 @@ export const AdminPromoManager: React.FC = () => {
             <div className="flex items-end justify-end">
               <button
                 type="submit"
-                disabled={creating}
-                className="w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#00E676] text-[#050807] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                disabled={isReadOnlyAdmin || creating}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#00E676] text-[#050807] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
                 <span>Publish Spotlight</span>

@@ -62,7 +62,11 @@ export interface EconomicAuditItem {
   createdAt: string;
 }
 
-export const EconomicControls: React.FC = () => {
+interface EconomicControlsProps {
+  isReadOnlyAdmin?: boolean;
+}
+
+export const EconomicControls: React.FC<EconomicControlsProps> = ({ isReadOnlyAdmin = false }) => {
   const { refetchConfigs } = useSystemConfig();
   const [configs, setConfigs] = useState<EconomicConfigItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<EconomicAuditItem[]>([]);
@@ -90,13 +94,46 @@ export const EconomicControls: React.FC = () => {
   // Audit filter
   const [auditFilterKey, setAuditFilterKey] = useState<string>('ALL');
 
+  const adminFetchJson = useCallback(async (url: string, init: RequestInit = {}, timeoutMs = 15000): Promise<{ res: Response; data: any }> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      let data: any = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = {
+            success: false,
+            message: res.ok
+              ? 'Unexpected non-JSON response received from server.'
+              : `Server returned HTTP ${res.status}. Please retry in a moment.`,
+          };
+        }
+      }
+      return { res, data };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('Request timed out after 15 seconds. Please verify your connection and try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }, []);
+
   // Fetch configs
   const fetchConfigs = useCallback(async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/admin/economics/configs');
+      const { res, data } = await adminFetchJson('/api/admin/economics/configs');
       if (res.ok) {
-        const data = await res.json();
         setConfigs(data.configs || []);
       }
     } catch (err) {
@@ -104,7 +141,7 @@ export const EconomicControls: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [adminFetchJson]);
 
   // Fetch audit logs
   const fetchAuditLogs = useCallback(async () => {
@@ -113,9 +150,8 @@ export const EconomicControls: React.FC = () => {
       const url = auditFilterKey === 'ALL'
         ? '/api/admin/economics/audit-logs?limit=30'
         : `/api/admin/economics/audit-logs?limit=30&configKey=${auditFilterKey}`;
-      const res = await fetch(url);
+      const { res, data } = await adminFetchJson(url);
       if (res.ok) {
-        const data = await res.json();
         setAuditLogs(data.logs || []);
       }
     } catch (err) {
@@ -123,7 +159,7 @@ export const EconomicControls: React.FC = () => {
     } finally {
       setAuditLoading(false);
     }
-  }, [auditFilterKey]);
+  }, [auditFilterKey, adminFetchJson]);
 
   // Dual-mode Daily Mining Rewards / ROI Distribution State
   const [rewardAutomation, setRewardAutomation] = useState<{
@@ -162,6 +198,7 @@ export const EconomicControls: React.FC = () => {
   }, []);
 
   const handleToggleRewardMode = async (newMode: 'AUTOMATIC' | 'MANUAL') => {
+    if (isReadOnlyAdmin) return;
     setUpdatingRewardMode(true);
     try {
       const res = await fetch('/api/rewards/distribution-control', {
@@ -187,6 +224,7 @@ export const EconomicControls: React.FC = () => {
   };
 
   const handleManualRewardDistribution = async () => {
+    if (isReadOnlyAdmin) return;
     if (!window.confirm('Are you sure you want to trigger manual daily mining reward distribution right now? This will calculate and credit ROI to all active nodes immediately.')) {
       return;
     }
@@ -227,6 +265,7 @@ export const EconomicControls: React.FC = () => {
 
   // Open Edit Modal
   const handleOpenEdit = (config: EconomicConfigItem) => {
+    if (isReadOnlyAdmin) return;
     if (config.configKey === 'GENESIS_NODE_CAP') {
       setFeedback({
         type: 'error',
@@ -266,7 +305,7 @@ export const EconomicControls: React.FC = () => {
 
   // Submit Config Update
   const handleSaveConfig = async () => {
-    if (!editingConfig) return;
+    if (isReadOnlyAdmin || !editingConfig) return;
 
     try {
       setSaving(true);
@@ -337,7 +376,7 @@ export const EconomicControls: React.FC = () => {
         }
       }
 
-      const res = await fetch(`/api/admin/economics/configs/${editingConfig.configKey}`, {
+      const { res, data } = await adminFetchJson(`/api/admin/economics/configs/${editingConfig.configKey}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -346,8 +385,6 @@ export const EconomicControls: React.FC = () => {
           reason: editReasonInput.trim() || undefined,
         }),
       });
-
-      const data = await res.json();
 
       if (!res.ok) {
         throw new Error(data.message || 'Failed to update economic parameter.');
@@ -358,29 +395,25 @@ export const EconomicControls: React.FC = () => {
         message: `Successfully updated ${editingConfig.configKey} to Version ${data.config.version}.`,
       });
 
-      // Record to Firestore as authoritative audit storage engine via AuditLogger
-      try {
-        await AuditLogger.logConfigUpdate({
-          configKey: editingConfig.configKey,
-          oldValue: editingConfig.configValue,
-          newValue: parsedValue,
-          userUid: editingConfig.updatedByAdminPublicId || 'SUPER_ADMIN',
-          reason: editReasonInput.trim() || undefined,
-          details: `Updated economic parameter ${editingConfig.configKey} to status ${editStatusInput}.${editReasonInput ? ` Reason: ${editReasonInput}` : ''}`,
-          metadata: {
-            status: editStatusInput,
-            version: data.config?.version,
-            category: editingConfig.category,
-          },
-        });
-      } catch (fErr) {
+      // Strictly fire-and-forget post-save Firestore audit mirror (never blocks save modal spinner)
+      void AuditLogger.logConfigUpdate({
+        configKey: editingConfig.configKey,
+        oldValue: editingConfig.configValue,
+        newValue: parsedValue,
+        userUid: editingConfig.updatedByAdminPublicId || 'SUPER_ADMIN',
+        reason: editReasonInput.trim() || undefined,
+        details: `Updated economic parameter ${editingConfig.configKey} to status ${editStatusInput}.${editReasonInput ? ` Reason: ${editReasonInput}` : ''}`,
+        metadata: {
+          status: editStatusInput,
+          version: data.config?.version,
+          category: editingConfig.category,
+        },
+      }).catch((fErr) => {
         console.warn('[EconomicControls] Non-blocking Firestore audit log warning:', fErr);
-      }
+      });
 
       setEditingConfig(null);
-      await fetchConfigs();
-      await fetchAuditLogs();
-      await refetchConfigs();
+      await Promise.allSettled([fetchConfigs(), fetchAuditLogs(), refetchConfigs()]);
       window.dispatchEvent(new CustomEvent('phivonex:balance-or-tx-updated'));
     } catch (err: any) {
       console.error('[EconomicControls] Save error:', err);
@@ -395,11 +428,12 @@ export const EconomicControls: React.FC = () => {
 
   // Quick toggle helper for boolean master switches
   const handleQuickToggle = async (config: EconomicConfigItem) => {
+    if (isReadOnlyAdmin) return;
     try {
       const nextStatus = config.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
       const nextVal = nextStatus === 'ACTIVE';
 
-      const res = await fetch(`/api/admin/economics/configs/${config.configKey}`, {
+      const { res, data } = await adminFetchJson(`/api/admin/economics/configs/${config.configKey}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -409,7 +443,6 @@ export const EconomicControls: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
       if (!res.ok) {
         throw new Error(data.message || 'Failed to toggle switch.');
       }
@@ -419,9 +452,7 @@ export const EconomicControls: React.FC = () => {
         message: `${config.configKey} switched to ${nextStatus} (v${data.config.version}).`,
       });
 
-      await fetchConfigs();
-      await fetchAuditLogs();
-      await refetchConfigs();
+      await Promise.allSettled([fetchConfigs(), fetchAuditLogs(), refetchConfigs()]);
       window.dispatchEvent(new CustomEvent('phivonex:balance-or-tx-updated'));
     } catch (err: any) {
       setFeedback({
@@ -540,7 +571,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => nodeBasePrice && handleOpenEdit(nodeBasePrice)}
-                className="px-2.5 py-1 rounded-lg bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] text-[11px] font-bold border border-[#00CFFF]/30 flex items-center gap-1 cursor-pointer"
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="px-2.5 py-1 rounded-lg bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] text-[11px] font-bold border border-[#00CFFF]/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Edit3 className="w-3 h-3" /> Edit Price
               </button>
@@ -576,7 +609,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => nodeSalesEnabled && handleQuickToggle(nodeSalesEnabled)}
-                className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   nodeSalesEnabled?.status === 'ACTIVE'
                     ? 'bg-red-500/10 hover:bg-red-500/20 text-red-400 border-red-500/30'
                     : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
@@ -705,7 +740,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => referralComm && handleOpenEdit(referralComm)}
-                className="px-3 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 text-[11px] font-bold border border-emerald-500/30 flex items-center gap-1 cursor-pointer"
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="px-3 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 text-[11px] font-bold border border-emerald-500/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Edit3 className="w-3 h-3" /> Update Commission Rate
               </button>
@@ -750,7 +787,9 @@ export const EconomicControls: React.FC = () => {
                 <span className="text-[10px] font-mono text-[#00CFFF]">v{matchingTiers?.version || 1}</span>
                 <button
                   onClick={() => matchingTiers && handleOpenEdit(matchingTiers)}
-                  className="px-2 py-0.5 rounded bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 text-[10px] font-bold border border-purple-500/30 cursor-pointer"
+                  disabled={isReadOnlyAdmin}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                  className="px-2 py-0.5 rounded bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 text-[10px] font-bold border border-purple-500/30 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   Edit Tiers
                 </button>
@@ -791,7 +830,9 @@ export const EconomicControls: React.FC = () => {
                 <span className="text-[10px] font-mono text-[#00CFFF]">v{promotionTiers?.version || 1}</span>
                 <button
                   onClick={() => promotionTiers && handleOpenEdit(promotionTiers)}
-                  className="px-2 py-0.5 rounded bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 text-[10px] font-bold border border-purple-500/30 cursor-pointer"
+                  disabled={isReadOnlyAdmin}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                  className="px-2 py-0.5 rounded bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 text-[10px] font-bold border border-purple-500/30 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   Edit Milestones
                 </button>
@@ -881,9 +922,10 @@ export const EconomicControls: React.FC = () => {
             <div className="flex items-center gap-1.5 bg-[#05070B] p-1.5 rounded-xl border border-white/[0.1] shrink-0 self-start sm:self-auto">
               <button
                 type="button"
-                disabled={updatingRewardMode}
+                disabled={isReadOnlyAdmin || updatingRewardMode}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
                 onClick={() => handleToggleRewardMode('AUTOMATIC')}
-                className={`px-4 py-2 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
+                className={`px-4 py-2 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   rewardAutomation.mode === 'AUTOMATIC'
                     ? 'bg-emerald-500 text-black shadow-lg shadow-emerald-500/30'
                     : 'text-slate-400 hover:text-white'
@@ -893,9 +935,10 @@ export const EconomicControls: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={updatingRewardMode}
+                disabled={isReadOnlyAdmin || updatingRewardMode}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
                 onClick={() => handleToggleRewardMode('MANUAL')}
-                className={`px-4 py-2 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
+                className={`px-4 py-2 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   rewardAutomation.mode === 'MANUAL'
                     ? 'bg-amber-500 text-black shadow-lg shadow-amber-500/30'
                     : 'text-slate-400 hover:text-white'
@@ -950,9 +993,10 @@ export const EconomicControls: React.FC = () => {
 
             <button
               type="button"
-              disabled={triggeringRewardPayout}
+              disabled={isReadOnlyAdmin || triggeringRewardPayout}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
               onClick={handleManualRewardDistribution}
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 hover:from-amber-400 hover:to-orange-400 text-black font-extrabold text-xs font-mono uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-lg shadow-amber-500/20 cursor-pointer disabled:opacity-60 shrink-0"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 hover:from-amber-400 hover:to-orange-400 text-black font-extrabold text-xs font-mono uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-lg shadow-amber-500/20 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
             >
               <Zap className={`w-4 h-4 ${triggeringRewardPayout ? 'animate-spin' : ''}`} />
               <span>{triggeringRewardPayout ? 'Processing Distribution...' : 'Send Daily Mining Rewards (ROI) Now'}</span>
@@ -990,7 +1034,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => nodeRewardsEnabled && handleQuickToggle(nodeRewardsEnabled)}
-                className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   nodeRewardsEnabled?.status === 'ACTIVE'
                     ? 'bg-red-500/10 hover:bg-red-500/20 text-red-400 border-red-500/30'
                     : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
@@ -1033,7 +1079,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => rewardRate && handleOpenEdit(rewardRate)}
-                className="px-3 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 text-[11px] font-bold border border-amber-500/30 flex items-center gap-1 cursor-pointer"
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="px-3 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 text-[11px] font-bold border border-amber-500/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Edit3 className="w-3 h-3" /> Set Daily PHIVO Reward
               </button>
@@ -1100,7 +1148,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => internalCoinPrice && handleOpenEdit(internalCoinPrice)}
-                className="px-3 py-1 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 text-[11px] font-bold border border-sky-500/30 flex items-center gap-1 cursor-pointer"
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className="px-3 py-1 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 text-[11px] font-bold border border-sky-500/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Edit3 className="w-3 h-3" /> Adjust Coin Rate
               </button>
@@ -1136,7 +1186,9 @@ export const EconomicControls: React.FC = () => {
               </span>
               <button
                 onClick={() => coinSwapEnabled && handleQuickToggle(coinSwapEnabled)}
-                className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   coinSwapEnabled?.status === 'ACTIVE'
                     ? 'bg-red-500/10 hover:bg-red-500/20 text-red-400 border-red-500/30'
                     : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
@@ -1201,7 +1253,9 @@ export const EconomicControls: React.FC = () => {
             </div>
             <button
               onClick={() => cryptoDeposits && handleQuickToggle(cryptoDeposits)}
-              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer"
+              disabled={isReadOnlyAdmin}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {cryptoDeposits?.status === 'ACTIVE' ? 'Pause Deposits' : 'Enable Deposits'}
             </button>
@@ -1228,7 +1282,9 @@ export const EconomicControls: React.FC = () => {
             </div>
             <button
               onClick={() => cryptoWithdrawals && handleQuickToggle(cryptoWithdrawals)}
-              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer"
+              disabled={isReadOnlyAdmin}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {cryptoWithdrawals?.status === 'ACTIVE' ? 'Pause Withdrawals' : 'Enable Withdrawals'}
             </button>
@@ -1247,7 +1303,9 @@ export const EconomicControls: React.FC = () => {
             </div>
             <button
               onClick={() => bscConfirmations && handleOpenEdit(bscConfirmations)}
-              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer"
+              disabled={isReadOnlyAdmin}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               Adjust Confirmations
             </button>
@@ -1270,7 +1328,9 @@ export const EconomicControls: React.FC = () => {
             </div>
             <button
               onClick={() => autoWithdrawal && handleQuickToggle(autoWithdrawal)}
-              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer"
+              disabled={isReadOnlyAdmin}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+              className="w-full py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-bold border border-white/[0.08] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {autoWithdrawal?.status === 'ACTIVE' && autoWithdrawal?.configValue ? 'Switch to Manual' : 'Enable Automated'}
             </button>
@@ -1652,8 +1712,8 @@ export const EconomicControls: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSaveConfig}
-                disabled={saving}
-                className="px-5 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-extrabold flex items-center gap-2 cursor-pointer shadow-lg active:scale-95"
+                disabled={isReadOnlyAdmin || saving}
+                className="px-5 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-extrabold flex items-center gap-2 cursor-pointer shadow-lg active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {saving ? (
                   <>

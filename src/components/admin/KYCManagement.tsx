@@ -53,10 +53,11 @@ interface KYCRecord {
 
 interface KYCManagementProps {
   adminEmail?: string;
+  isReadOnlyAdmin?: boolean;
   onLogAction?: (action: string, targetType: string, targetId: string, details: string) => void;
 }
 
-export const KYCManagement: React.FC<KYCManagementProps> = ({ adminEmail, onLogAction }) => {
+export const KYCManagement: React.FC<KYCManagementProps> = ({ adminEmail, isReadOnlyAdmin = false, onLogAction }) => {
   const [submissions, setSubmissions] = useState<KYCRecord[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [pendingCount, setPendingCount] = useState<number>(0);
@@ -134,7 +135,7 @@ export const KYCManagement: React.FC<KYCManagementProps> = ({ adminEmail, onLogA
 
   // Handle Review Action (APPROVE or REJECT)
   const handleReview = async (decision: 'APPROVE' | 'REJECT') => {
-    if (!selectedSubmission) return;
+    if (isReadOnlyAdmin || !selectedSubmission) return;
 
     let reason: string | undefined = undefined;
     if (decision === 'REJECT') {
@@ -637,17 +638,19 @@ export const KYCManagement: React.FC<KYCManagementProps> = ({ adminEmail, onLogA
                       <>
                         <button
                           type="button"
-                          onClick={() => setIsRejectMode(true)}
-                          disabled={reviewing}
-                          className="px-4 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-mono font-bold transition-all cursor-pointer"
+                          onClick={() => !isReadOnlyAdmin && setIsRejectMode(true)}
+                          disabled={isReadOnlyAdmin || reviewing}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-4 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-mono font-bold transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Reject / Request Remediation
                         </button>
                         <button
                           type="button"
                           onClick={() => handleReview('APPROVE')}
-                          disabled={reviewing}
-                          className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-black font-mono font-bold text-xs flex items-center gap-2 shadow-lg shadow-emerald-500/20 transition-all cursor-pointer"
+                          disabled={isReadOnlyAdmin || reviewing}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-black font-mono font-bold text-xs flex items-center gap-2 shadow-lg shadow-emerald-500/20 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {reviewing ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -670,8 +673,9 @@ export const KYCManagement: React.FC<KYCManagementProps> = ({ adminEmail, onLogA
                         <button
                           type="button"
                           onClick={() => handleReview('REJECT')}
-                          disabled={reviewing}
-                          className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-mono font-bold text-xs flex items-center gap-2 shadow-lg shadow-rose-600/25 transition-all cursor-pointer"
+                          disabled={isReadOnlyAdmin || reviewing}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-mono font-bold text-xs flex items-center gap-2 shadow-lg shadow-rose-600/25 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {reviewing ? (
                             <Loader2 className="w-4 h-4 animate-spin" />

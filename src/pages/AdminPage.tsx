@@ -95,7 +95,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
   const { user, loading } = useAuth();
 
   const ADMIN_EMAILS = [
+    'phivonexcore@gmail.com',
     'md.asifuzzman.dhakacollege@gmail.com',
+    'mdasifuzzman.official@gmail.com',
     'admin@phivonex.com',
   ];
 
@@ -105,6 +107,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
       (user.role || '').toUpperCase() === 'ADMIN' ||
       (user.role || '').toUpperCase() === 'SUPER_ADMIN' ||
       (user.email && ADMIN_EMAILS.includes(user.email.toLowerCase().trim()))
+    )
+  );
+
+  const isReadOnlyAdmin = Boolean(
+    isCurrentUserAdmin && (
+      user?.adminAccessLevel
+        ? user.adminAccessLevel === 'VIEW_ONLY'
+        : (user?.email || '').toLowerCase().trim() !== 'phivonexcore@gmail.com'
     )
   );
 
@@ -169,6 +179,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
   const [selectedUser360Id, setSelectedUser360Id] = useState<string | null>(null);
 
   const handleOpenUserEditModal = (u: any) => {
+    if (isReadOnlyAdmin) return;
     setEditingUser(u);
     setEditUserFullName(u.fullName || '');
     setEditUserCountry(u.country || '');
@@ -178,7 +189,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
   };
 
   const handleSaveUserEdit = async () => {
-    if (!editingUser) return;
+    if (isReadOnlyAdmin || !editingUser) return;
     if (!editUserReason || editUserReason.trim().length < 5) {
       alert('Audit reason is required (minimum 5 characters).');
       return;
@@ -219,6 +230,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
   };
 
   const handleImpersonateUser = async (u: any) => {
+    if (isReadOnlyAdmin) return;
     if (!confirm(`Are you sure you want to log in as user ${u.fullName} (${u.email})? You can return to admin mode anytime.`)) {
       return;
     }
@@ -246,6 +258,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
   const [togglingAutoWithdrawal, setTogglingAutoWithdrawal] = useState<boolean>(false);
 
   const handleToggleAutoWithdrawal = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setTogglingAutoWithdrawal(true);
       const nextState = !autoWithdrawalEnabled;
@@ -401,18 +414,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
       }
 
       if (isManualRefresh) {
-        // Trigger audit log for administrative system sync
-        await AuditLogger.logAction({
-          actionType: 'ADMIN_SYSTEM_DATA_SYNC',
-          category: 'SYSTEM',
-          details: `Administrator manually synchronized system telemetry and ledger state for tab: ${activeTab.toUpperCase()}`,
-          userUid: (user as any)?.uid || (user as any)?.publicId || 'ADMIN',
-          actorEmail: user?.email || 'admin@phivonex.com',
-          metadata: { tab: activeTab, refreshedAt: new Date().toISOString() },
-        });
+        if (!isReadOnlyAdmin) {
+          await AuditLogger.logAction({
+            actionType: 'ADMIN_SYSTEM_DATA_SYNC',
+            category: 'SYSTEM',
+            details: `Administrator manually synchronized system telemetry and ledger state for tab: ${activeTab.toUpperCase()}`,
+            userUid: (user as any)?.uid || (user as any)?.publicId || 'ADMIN',
+            actorEmail: user?.email || 'admin@phivonex.com',
+            metadata: { tab: activeTab, refreshedAt: new Date().toISOString() },
+          });
+        }
         setAuditFeedback({
           type: 'info',
-          message: `System data synchronized and action logged to Firestore audit log.`,
+          message: isReadOnlyAdmin
+            ? `System telemetry refreshed (View-Only Audit Mode).`
+            : `System data synchronized and action logged to Firestore audit log.`,
         });
       }
     } catch (err) {
@@ -445,6 +461,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
   // 1. Audit-Logged Action: Update Treasury Settings
   const handleSaveTreasurySettings = async (settingType: string) => {
+    if (isReadOnlyAdmin) return;
     try {
       setActionSubmitting(true);
       setAuditFeedback(null);
@@ -512,6 +529,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
   // 2. Audit-Logged Action: Trigger Treasury Liquidity Sweep
   const handleExecuteTreasurySweep = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setActionSubmitting(true);
       setAuditFeedback(null);
@@ -554,6 +572,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
   // 3. Audit-Logged Action: Toggle Emergency Protocol Circuit Breaker
   const handleToggleCircuitBreaker = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setActionSubmitting(true);
       setAuditFeedback(null);
@@ -596,7 +615,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
   // 4. Audit-Logged Action: User Account Status / Role Update
   const handleConfirmUserAction = async () => {
-    if (!selectedUserAction) return;
+    if (isReadOnlyAdmin || !selectedUserAction) return;
     try {
       setActionSubmitting(true);
       setAuditFeedback(null);
@@ -730,8 +749,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
         <div className="space-y-6">
           <div className="flex items-center gap-2 px-2">
             <PhivonexLogo size="md" />
-            <span className="text-[10px] font-mono px-2 py-0.5 bg-[#F04438]/10 text-[#F04438] border border-[#F04438]/30 rounded font-bold uppercase">
-              Admin
+            <span className={`text-[10px] font-mono px-2 py-0.5 border rounded font-bold uppercase ${
+              isReadOnlyAdmin
+                ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                : 'bg-[#F04438]/10 text-[#F04438] border-[#F04438]/30'
+            }`}>
+              {isReadOnlyAdmin ? 'View-Only' : 'Admin'}
             </span>
           </div>
 
@@ -769,8 +792,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
         <div className="p-3 rounded-xl bg-white/[0.02] border border-white/[0.06] text-[11px] font-mono space-y-1 text-[#98A2B3]">
           <div className="text-white font-bold flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#32D583]" />
-            RBAC Authenticated
+            {isReadOnlyAdmin ? (
+              <Lock className="w-3.5 h-3.5 text-amber-400" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 text-[#32D583]" />
+            )}
+            {isReadOnlyAdmin ? 'View-Only Audit Tier' : 'Super Admin Tier'}
           </div>
           <div>Admin: {(user as any)?.publicId || 'ADMIN'}</div>
           <div className="text-[9px] text-[#00CFFF] flex items-center gap-1 pt-1">
@@ -796,8 +823,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
               <div className="flex items-center justify-between px-2">
                 <div className="flex items-center gap-2">
                   <PhivonexLogo size="md" />
-                  <span className="text-[10px] font-mono px-2 py-0.5 bg-[#F04438]/10 text-[#F04438] border border-[#F04438]/30 rounded font-bold uppercase">
-                    Admin
+                  <span className={`text-[10px] font-mono px-2 py-0.5 border rounded font-bold uppercase ${
+                    isReadOnlyAdmin
+                      ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                      : 'bg-[#F04438]/10 text-[#F04438] border-[#F04438]/30'
+                  }`}>
+                    {isReadOnlyAdmin ? 'View-Only' : 'Admin'}
                   </span>
                 </div>
                 <button
@@ -980,6 +1011,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
         {/* Content Body */}
         <main className="p-6 max-w-7xl w-full mx-auto space-y-8">
+          {isReadOnlyAdmin && (
+            <div className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-200 text-xs flex items-center gap-3">
+              <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                VIEW-ONLY AUDIT MODE — You are signed in with Read-Only Administrator privileges. All modifications and financial actions are restricted to the Primary Super Admin.
+              </span>
+            </div>
+          )}
           {/* TAB 1: OVERVIEW */}
           {activeTab === 'overview' && (
             <div className="space-y-6">
@@ -1078,8 +1117,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
                   <button
                     onClick={handleToggleAutoWithdrawal}
-                    disabled={togglingAutoWithdrawal}
-                    className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 whitespace-nowrap ${
+                    disabled={isReadOnlyAdmin || togglingAutoWithdrawal}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
                       autoWithdrawalEnabled
                         ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40'
                         : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'
@@ -1206,7 +1246,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           )}
 
           {/* TAB: AFFILIATE & BINARY TREE EDITOR */}
-          {activeTab === 'affiliate-tree' && <AffiliateTreeEditor />}
+          {activeTab === 'affiliate-tree' && <AffiliateTreeEditor isReadOnlyAdmin={isReadOnlyAdmin} />}
 
           {/* TAB: TREASURY & RESERVES (SENSITIVE AUDITED OPERATIONS) */}
           {activeTab === 'treasury' && (
@@ -1235,8 +1275,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
                   <button
                     onClick={handleToggleCircuitBreaker}
-                    disabled={actionSubmitting}
-                    className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer ${
+                    disabled={isReadOnlyAdmin || actionSubmitting}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       circuitBreakerActive
                         ? 'bg-[#32D583] hover:bg-[#32D583]/90 text-[#05070B]'
                         : 'bg-[#F04438] hover:bg-[#F04438]/90 text-white shadow-lg shadow-[#F04438]/20'
@@ -1282,12 +1323,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                           type="text"
                           value={treasuryAddressInput}
                           onChange={(e) => setTreasuryAddressInput(e.target.value)}
-                          className="flex-1 px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#00CFFF]"
+                          disabled={isReadOnlyAdmin}
+                          className="flex-1 px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#00CFFF] disabled:opacity-60 disabled:cursor-not-allowed"
                         />
                         <button
                           onClick={() => handleSaveTreasurySettings('WALLET_ADDRESS')}
-                          disabled={actionSubmitting}
-                          className="px-3 py-2 bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] border border-[#00CFFF]/30 rounded-xl font-bold cursor-pointer transition-colors"
+                          disabled={isReadOnlyAdmin || actionSubmitting}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-3 py-2 bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] border border-[#00CFFF]/30 rounded-xl font-bold cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Update
                         </button>
@@ -1301,12 +1344,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                           type="text"
                           value={coldStorageInput}
                           onChange={(e) => setColdStorageInput(e.target.value)}
-                          className="flex-1 px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#00CFFF]"
+                          disabled={isReadOnlyAdmin}
+                          className="flex-1 px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#00CFFF] disabled:opacity-60 disabled:cursor-not-allowed"
                         />
                         <button
                           onClick={() => handleSaveTreasurySettings('COLD_STORAGE')}
-                          disabled={actionSubmitting}
-                          className="px-3 py-2 bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] border border-[#00CFFF]/30 rounded-xl font-bold cursor-pointer transition-colors"
+                          disabled={isReadOnlyAdmin || actionSubmitting}
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                          className="px-3 py-2 bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] border border-[#00CFFF]/30 rounded-xl font-bold cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Update
                         </button>
@@ -1333,7 +1378,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                           type="number"
                           value={reserveMinInput}
                           onChange={(e) => setReserveMinInput(e.target.value)}
-                          className="w-full px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#32D583]"
+                          disabled={isReadOnlyAdmin}
+                          className="w-full px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#32D583] disabled:opacity-60 disabled:cursor-not-allowed"
                         />
                       </div>
                       <div>
@@ -1342,7 +1388,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                           type="number"
                           value={maxDailyDisburseInput}
                           onChange={(e) => setMaxDailyDisburseInput(e.target.value)}
-                          className="w-full px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#32D583]"
+                          disabled={isReadOnlyAdmin}
+                          className="w-full px-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none focus:border-[#32D583] disabled:opacity-60 disabled:cursor-not-allowed"
                         />
                       </div>
                     </div>
@@ -1353,14 +1400,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                           type="checkbox"
                           checked={autoSweepEnabled}
                           onChange={(e) => setAutoSweepEnabled(e.target.checked)}
-                          className="rounded bg-[#05070B] border-white/[0.2] text-[#00CFFF]"
+                          disabled={isReadOnlyAdmin}
+                          className="rounded bg-[#05070B] border-white/[0.2] text-[#00CFFF] disabled:opacity-45 disabled:cursor-not-allowed"
                         />
                         <span>Enable Auto-Sweep of Excess Hot Reserves to Cold Storage</span>
                       </label>
                       <button
                         onClick={() => handleSaveTreasurySettings('RESERVE_THRESHOLDS')}
-                        disabled={actionSubmitting}
-                        className="px-3 py-1.5 bg-[#32D583]/10 hover:bg-[#32D583]/20 text-[#32D583] border border-[#32D583]/30 rounded-xl font-bold cursor-pointer transition-colors"
+                        disabled={isReadOnlyAdmin || actionSubmitting}
+                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                        className="px-3 py-1.5 bg-[#32D583]/10 hover:bg-[#32D583]/20 text-[#32D583] border border-[#32D583]/30 rounded-xl font-bold cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         Save Limits
                       </button>
@@ -1396,14 +1445,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                         type="number"
                         value={sweepAmountInput}
                         onChange={(e) => setSweepAmountInput(e.target.value)}
-                        className="pl-7 pr-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none w-36"
+                        disabled={isReadOnlyAdmin}
+                        className="pl-7 pr-3 py-2 bg-[#05070B] border border-white/[0.1] rounded-xl text-white font-mono text-xs outline-none w-36 disabled:opacity-60 disabled:cursor-not-allowed"
                         placeholder="Amount"
                       />
                     </div>
                     <button
                       onClick={handleExecuteTreasurySweep}
-                      disabled={actionSubmitting}
-                      className="px-4 py-2 bg-[#FFB020] hover:bg-[#FFB020]/90 text-[#05070B] font-bold text-xs rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                      disabled={isReadOnlyAdmin || actionSubmitting}
+                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                      className="px-4 py-2 bg-[#FFB020] hover:bg-[#FFB020]/90 text-[#05070B] font-bold text-xs rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>Execute Sweep</span>
@@ -1418,6 +1469,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           {activeTab === 'kyc' && (
             <KYCManagement
               adminEmail={user?.email}
+              isReadOnlyAdmin={isReadOnlyAdmin}
               onLogAction={(action, targetType, targetId, details) => {
                 logAction({
                   userUid: (user as any)?.uid || (user as any)?.publicId || 'ADMIN',
@@ -1433,18 +1485,25 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           )}
 
           {/* TAB: FINANCIAL RECONCILIATION */}
-          {activeTab === 'reconciliation' && <FinancialReconciliationView />}
+          {activeTab === 'reconciliation' && <FinancialReconciliationView isReadOnlyAdmin={isReadOnlyAdmin} />}
 
           {/* TAB 2: ECONOMIC CONTROLS */}
-          {activeTab === 'economics' && <EconomicControls />}
+          {activeTab === 'economics' && <EconomicControls isReadOnlyAdmin={isReadOnlyAdmin} />}
 
           {/* TAB: ECOSYSTEM & YIELDS */}
-          {activeTab === 'ecosystem' && <AdminEcosystemConsole user={user} onNavigateTab={(tab) => handleSelectTab(tab as any)} />}
+          {activeTab === 'ecosystem' && (
+            <AdminEcosystemConsole
+              user={user}
+              onNavigateTab={(tab) => handleSelectTab(tab as any)}
+              isReadOnlyAdmin={isReadOnlyAdmin}
+            />
+          )}
 
           {/* TAB: PROMOTIONAL OFFERS & BOGO */}
           {activeTab === 'offers' && (
             <OffersManagement
               adminEmail={user?.email}
+              isReadOnlyAdmin={isReadOnlyAdmin}
               onLogAction={(action, targetType, targetId, details) => {
                 logAction({
                   userUid: (user as any)?.uid || (user as any)?.publicId || 'ADMIN',
@@ -1460,7 +1519,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           )}
 
           {/* TAB: SEQUENTIAL PROMOTION & LEADERSHIP RANKS */}
-          {activeTab === 'ranks' && <LeadershipRankControl />}
+          {activeTab === 'ranks' && <LeadershipRankControl isReadOnlyAdmin={isReadOnlyAdmin} />}
 
           {/* TAB 3: USERS (WITH SENSITIVE AUDITED ACTIONS) */}
           {activeTab === 'users' && (
@@ -1526,8 +1585,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                           <div className="flex items-center justify-end gap-1.5">
                             <button
                               onClick={() => handleImpersonateUser(u)}
-                              className="px-2.5 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 text-[10px] font-bold border border-amber-500/30 flex items-center gap-1 cursor-pointer"
-                              title="Login as User (Impersonate)"
+                              disabled={isReadOnlyAdmin}
+                              className="px-2.5 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 text-[10px] font-bold border border-amber-500/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Login as User (Impersonate)'}
                             >
                               <Key className="w-3 h-3" /> Login as User
                             </button>
@@ -1542,25 +1602,28 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
                             <button
                               onClick={() => handleOpenUserEditModal(u)}
-                              className="px-2 py-1 rounded bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] text-[10px] font-bold border border-[#00CFFF]/30 flex items-center gap-1 cursor-pointer"
-                              title="Edit user profile safe fields (Audited)"
+                              disabled={isReadOnlyAdmin}
+                              className="px-2 py-1 rounded bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] text-[10px] font-bold border border-[#00CFFF]/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Edit user profile safe fields (Audited)'}
                             >
                               <Edit3 className="w-3 h-3" /> Edit
                             </button>
 
                             {u.status === 'ACTIVE' ? (
                               <button
-                                onClick={() => setSelectedUserAction({ user: u, action: 'LOCK' })}
-                                className="px-2 py-1 rounded bg-[#F04438]/10 hover:bg-[#F04438]/20 text-[#F04438] text-[10px] font-bold border border-[#F04438]/30 flex items-center gap-1 cursor-pointer"
-                                title="Lock account (Audited)"
+                                onClick={() => !isReadOnlyAdmin && setSelectedUserAction({ user: u, action: 'LOCK' })}
+                                disabled={isReadOnlyAdmin}
+                                className="px-2 py-1 rounded bg-[#F04438]/10 hover:bg-[#F04438]/20 text-[#F04438] text-[10px] font-bold border border-[#F04438]/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Lock account (Audited)'}
                               >
                                 <Lock className="w-3 h-3" /> Lock
                               </button>
                             ) : (
                               <button
-                                onClick={() => setSelectedUserAction({ user: u, action: 'UNLOCK' })}
-                                className="px-2 py-1 rounded bg-[#32D583]/10 hover:bg-[#32D583]/20 text-[#32D583] text-[10px] font-bold border border-[#32D583]/30 flex items-center gap-1 cursor-pointer"
-                                title="Unlock account (Audited)"
+                                onClick={() => !isReadOnlyAdmin && setSelectedUserAction({ user: u, action: 'UNLOCK' })}
+                                disabled={isReadOnlyAdmin}
+                                className="px-2 py-1 rounded bg-[#32D583]/10 hover:bg-[#32D583]/20 text-[#32D583] text-[10px] font-bold border border-[#32D583]/30 flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Unlock account (Audited)'}
                               >
                                 <Unlock className="w-3 h-3" /> Unlock
                               </button>
@@ -1568,17 +1631,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
                             {u.role === 'ADMIN' ? (
                               <button
-                                onClick={() => setSelectedUserAction({ user: u, action: 'SET_ROLE_USER' })}
-                                className="px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[#98A2B3] text-[10px] font-mono border border-white/[0.1] cursor-pointer"
-                                title="Demote to standard user"
+                                onClick={() => !isReadOnlyAdmin && setSelectedUserAction({ user: u, action: 'SET_ROLE_USER' })}
+                                disabled={isReadOnlyAdmin}
+                                className="px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[#98A2B3] text-[10px] font-mono border border-white/[0.1] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Demote to standard user'}
                               >
                                 Demote
                               </button>
                             ) : (
                               <button
-                                onClick={() => setSelectedUserAction({ user: u, action: 'SET_ROLE_MANAGER' })}
-                                className="px-2 py-1 rounded bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] text-[10px] font-mono border border-[#00CFFF]/30 cursor-pointer"
-                                title="Promote to admin role"
+                                onClick={() => !isReadOnlyAdmin && setSelectedUserAction({ user: u, action: 'SET_ROLE_MANAGER' })}
+                                disabled={isReadOnlyAdmin}
+                                className="px-2 py-1 rounded bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 text-[#00CFFF] text-[10px] font-mono border border-[#00CFFF]/30 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Promote to admin role'}
                               >
                                 Elevate
                               </button>
@@ -1598,6 +1663,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
             <WithdrawalManagement
               summaryMetrics={summary}
               onRefreshSummary={fetchAdminData}
+              isReadOnlyAdmin={isReadOnlyAdmin}
             />
           )}
 
@@ -1653,7 +1719,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           {activeTab === 'audit' && <AdminAuditLog />}
 
           {/* TAB 6: COMMUNICATIONS & EMAIL AUTOMATION */}
-          {activeTab === 'communications' && <AdminCommunicationsHub />}
+          {activeTab === 'communications' && <AdminCommunicationsHub isReadOnlyAdmin={isReadOnlyAdmin} />}
 
           {/* TAB 7: SUPPORT CENTER & TICKET INBOX */}
           {activeTab === 'support' && (
@@ -1707,8 +1773,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
               </button>
               <button
                 onClick={handleConfirmUserAction}
-                disabled={actionSubmitting}
-                className="px-4 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-bold flex items-center gap-2 cursor-pointer shadow-lg shadow-[#00CFFF]/20"
+                disabled={isReadOnlyAdmin || actionSubmitting}
+                className="px-4 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-bold flex items-center gap-2 cursor-pointer shadow-lg shadow-[#00CFFF]/20 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {actionSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
                 <span>Confirm &amp; Log to Firestore</span>
@@ -1813,8 +1879,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
               <button
                 type="button"
                 onClick={handleSaveUserEdit}
-                disabled={savingUserEdit}
-                className="px-5 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-extrabold flex items-center gap-2 cursor-pointer shadow-lg active:scale-95"
+                disabled={isReadOnlyAdmin || savingUserEdit}
+                className="px-5 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-extrabold flex items-center gap-2 cursor-pointer shadow-lg active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {savingUserEdit ? (
                   <>
@@ -1839,6 +1905,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           userId={selectedUser360Id}
           onClose={() => setSelectedUser360Id(null)}
           onUserUpdated={fetchAdminData}
+          isReadOnlyAdmin={isReadOnlyAdmin}
         />
       )}
     </div>

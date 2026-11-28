@@ -519,12 +519,10 @@ export async function settleUserMatchingForDate(
     };
   }
 
-  // 2. Perform Atomic Settlement Transaction
-  await db.query('BEGIN');
-
-  try {
+  // 2. Perform Atomic Settlement Transaction on a dedicated PoolClient
+  const txResult = await db.transaction(async (trx) => {
     // 2a. Ensure balance row exists and lock it FOR UPDATE
-    await db.query(
+    await trx.query(
       `
       INSERT INTO binary_volume_balances (user_id, carry_left_units, carry_right_units, updated_at)
       VALUES ($1, 0, 0, CURRENT_TIMESTAMP)
@@ -533,7 +531,7 @@ export async function settleUserMatchingForDate(
       [userId]
     );
 
-    const balanceRes = await db.query<{
+    const balanceRes = await trx.query<{
       carry_left_units: number;
       carry_right_units: number;
       last_settled_business_date: Date | string | null;
@@ -585,7 +583,7 @@ export async function settleUserMatchingForDate(
       newVolumeParams = [userId, businessDate];
     }
 
-    const volumeRes = await db.query<{ new_left: number; new_right: number }>(
+    const volumeRes = await trx.query<{ new_left: number; new_right: number }>(
       newVolumeQuery,
       newVolumeParams
     );
@@ -597,8 +595,8 @@ export async function settleUserMatchingForDate(
     const availableRight = carryRightBefore + newRight;
 
     // 2c. Load active matching configuration and sponsor qualification dynamically
-    const config = await getActiveMatchingConfig(db);
-    const sponsorQualified = await checkSponsorQualification(db, userId);
+    const config = await getActiveMatchingConfig(trx);
+    const sponsorQualified = await checkSponsorQualification(trx, userId);
 
     const decomposition = calculateDynamicMatchingDecomposition(availableLeft, availableRight, config, sponsorQualified);
 
@@ -607,7 +605,7 @@ export async function settleUserMatchingForDate(
     const publicSettlementId = generateSettlementPublicId();
     const settledAt = new Date();
 
-    const insertSettlementRes = await db.query<{ id: string }>(
+    const insertSettlementRes = await trx.query<{ id: string }>(
       `
       INSERT INTO binary_matching_settlements (
         id, public_settlement_id, user_id, business_date,
@@ -646,16 +644,15 @@ export async function settleUserMatchingForDate(
       ]
     );
 
-    // If conflict occurred concurrently, rollback and return the existing record
+    // If conflict occurred concurrently, exit tx cleanly and reload existing record post-tx
     if (insertSettlementRes.rows.length === 0) {
-      await db.query('ROLLBACK');
-      return settleUserMatchingForDate(db, userId, businessDate);
+      return { conflict: true as const };
     }
 
     // 2e. Create matching components
     for (const comp of decomposition.components) {
       const compId = uuidv4();
-      await db.query(
+      await trx.query(
         `
         INSERT INTO binary_matching_components (
           id, settlement_id, tier_units, left_units, right_units,
@@ -676,7 +673,7 @@ export async function settleUserMatchingForDate(
     }
 
     // 2f. Update binary_volume_balances with new carry and last_settled_business_date
-    await db.query(
+    await trx.query(
       `
       UPDATE binary_volume_balances
       SET
@@ -689,60 +686,79 @@ export async function settleUserMatchingForDate(
       [decomposition.carryLeftAfter, decomposition.carryRightAfter, businessDate, userId]
     );
 
-    await db.query('COMMIT');
-
-    // Post to authoritative financial ledger (Task #13)
-    if (decomposition.totalBonusUsd > 0) {
-      try {
-        await postLedgerCredit({
-          userId,
-          sourceType: 'MATCHING_BONUS',
-          sourceId: settlementId,
-          sourceRef: publicSettlementId,
-          amount: decomposition.totalBonusUsd,
-          description: `Daily Binary Matching Settlement (${businessDate})`,
-          createdAt: settledAt,
-        });
-      } catch (ledgErr) {
-        console.warn('[WalletLedger] Error posting matching settlement to ledger:', ledgErr);
-      }
-
-      // Task #20: Trigger in-app notification for matching bonus
-      try {
-        await notifyMatchingEarned({
-          userId,
-          bonusUsd: decomposition.totalBonusUsd,
-          settlementId,
-        });
-      } catch (notifErr) {
-        console.warn('[Notification] Error triggering matching earned notification:', notifErr);
-      }
-    }
-
     return {
-      id: settlementId,
+      conflict: false as const,
+      settlementId,
       publicSettlementId,
-      userId,
-      businessDate,
       availableLeft,
       availableRight,
-      consumedLeft: decomposition.consumedLeft,
-      consumedRight: decomposition.consumedRight,
       carryLeftBefore,
       carryRightBefore,
-      carryLeftAfter: decomposition.carryLeftAfter,
-      carryRightAfter: decomposition.carryRightAfter,
-      totalBonusUsd: decomposition.totalBonusUsd,
-      status: 'COMPLETED',
-      settledAt: settledAt.toISOString(),
-      createdAt: settledAt.toISOString(),
-      components: decomposition.components,
+      decomposition,
+      settledAt,
     };
-  } catch (err) {
-    await db.query('ROLLBACK');
-    console.error(`[BinaryMatching] Error settling user ${userId} for date ${businessDate}:`, err);
-    throw err;
+  });
+
+  if (txResult.conflict) {
+    return settleUserMatchingForDate(db, userId, businessDate);
   }
+
+  const {
+    settlementId,
+    publicSettlementId,
+    availableLeft,
+    availableRight,
+    carryLeftBefore,
+    carryRightBefore,
+    decomposition,
+    settledAt,
+  } = txResult;
+
+  // Post to authoritative financial ledger (strictly post-commit)
+  if (decomposition.totalBonusUsd > 0) {
+    try {
+      await postLedgerCredit({
+        userId,
+        sourceType: 'MATCHING_BONUS',
+        sourceId: settlementId,
+        sourceRef: publicSettlementId,
+        amount: decomposition.totalBonusUsd,
+        description: `Daily Binary Matching Settlement (${businessDate})`,
+        createdAt: settledAt,
+      });
+    } catch (ledgErr) {
+      console.warn('[WalletLedger] Error posting matching settlement to ledger:', ledgErr);
+    }
+
+    // Trigger in-app notification non-blocking
+    void notifyMatchingEarned({
+      userId,
+      bonusUsd: decomposition.totalBonusUsd,
+      settlementId,
+    }).catch((notifErr) => {
+      console.warn('[Notification] Error triggering matching earned notification:', notifErr);
+    });
+  }
+
+  return {
+    id: settlementId,
+    publicSettlementId,
+    userId,
+    businessDate,
+    availableLeft,
+    availableRight,
+    consumedLeft: decomposition.consumedLeft,
+    consumedRight: decomposition.consumedRight,
+    carryLeftBefore,
+    carryRightBefore,
+    carryLeftAfter: decomposition.carryLeftAfter,
+    carryRightAfter: decomposition.carryRightAfter,
+    totalBonusUsd: decomposition.totalBonusUsd,
+    status: 'COMPLETED',
+    settledAt: settledAt.toISOString(),
+    createdAt: settledAt.toISOString(),
+    components: decomposition.components,
+  };
 }
 
 // ============================================================================
@@ -1243,14 +1259,12 @@ export async function updateMatchingConfig(
   // Load current config to save in audit log
   const currentConfig = await getActiveMatchingConfig(db);
 
-  await db.query('BEGIN');
-
-  try {
+  return await db.transaction(async (trx) => {
     const nextVersion = currentConfig.version + 1;
     const configId = uuidv4();
 
     // Insert new configuration (prospectively versioned)
-    await db.query(
+    await trx.query(
       `
       INSERT INTO binary_matching_config (
         id, matching_enabled, daily_max_payout, sponsor_qualification_required,
@@ -1272,7 +1286,7 @@ export async function updateMatchingConfig(
 
     // Save audit log
     const auditId = uuidv4();
-    await db.query(
+    await trx.query(
       `
       INSERT INTO binary_matching_config_audit (
         id, config_id, admin_user_id, old_value_json, new_value_json,
@@ -1299,8 +1313,6 @@ export async function updateMatchingConfig(
       ]
     );
 
-    await db.query('COMMIT');
-
     return {
       id: configId,
       matchingEnabled: params.matchingEnabled,
@@ -1311,11 +1323,7 @@ export async function updateMatchingConfig(
       version: nextVersion,
       tiers: params.tiers
     };
-  } catch (err) {
-    await db.query('ROLLBACK');
-    console.error('[BinaryMatching] Failed to update matching configuration:', err);
-    throw err;
-  }
+  });
 }
 
 export async function getMatchingConfigAuditLogs(): Promise<any[]> {

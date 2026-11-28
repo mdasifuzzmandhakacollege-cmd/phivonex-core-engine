@@ -450,8 +450,12 @@ export async function settleTradingYieldForDate(
           candidateDates = [effectiveTargetDate];
         } else if (catchUpStartDate <= effectiveTargetDate) {
           candidateDates = buildUtcDateRange(catchUpStartDate, effectiveTargetDate);
-        } else if (isExplicitDate) {
-          // Re-running an already-settled date (exercises ON CONFLICT DO NOTHING idempotency)
+        } else if (
+          isExplicitDate &&
+          options?.catchUp !== true &&
+          effectiveTargetDate >= activatedDateStr
+        ) {
+          // Manual explicit re-run of an already-settled date >= activation date (exercises ON CONFLICT DO NOTHING idempotency)
           candidateDates = [effectiveTargetDate];
         }
 

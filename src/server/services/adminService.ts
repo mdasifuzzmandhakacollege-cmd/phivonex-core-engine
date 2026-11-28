@@ -1487,12 +1487,33 @@ export async function executeAdminWalletAdjustment(params: {
     }
   }
 
-  // 3. PostgreSQL Transaction with Row Lock & Negative Balance Protection
-  return await db.transaction(async (txClient) => {
-    // Row Lock
+  // 2.5 Resolve target user UUID via indexed read BEFORE acquiring row lock
+  //     (Prevents `WHERE id::text = $1 OR public_id = $1 FOR UPDATE` sequential scan from locking unrelated user rows and blocking concurrent user logins)
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const trimmedTarget = String(params.targetUserId || '').trim();
+  let resolvedTargetUserId: string | null = null;
+  if (uuidPattern.test(trimmedTarget)) {
+    resolvedTargetUserId = trimmedTarget;
+  } else {
+    const lookupRes = await db.query<{ id: string }>(
+      `SELECT id FROM users WHERE public_id = $1 LIMIT 1`,
+      [trimmedTarget]
+    );
+    resolvedTargetUserId = lookupRes.rows[0]?.id || null;
+  }
+
+  if (!resolvedTargetUserId) {
+    const err: any = new Error(`Target user '${params.targetUserId}' not found.`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  // 3. PostgreSQL Transaction with Single-Row PK Lock, Same-Connection Balance Check & Negative Balance Protection
+  const committedResult = await db.transaction(async (txClient) => {
+    // Indexed single-row primary-key lock (never locks other users)
     const targetUserRes = await txClient.query<any>(
-      `SELECT id, public_id, full_name, email, status, COALESCE(role, 'USER') AS role FROM users WHERE id::text = $1 OR public_id = $1 FOR UPDATE`,
-      [params.targetUserId]
+      `SELECT id, public_id, full_name, email, status, COALESCE(role, 'USER') AS role FROM users WHERE id = $1 FOR UPDATE`,
+      [resolvedTargetUserId]
     );
 
     if (targetUserRes.rows.length === 0) {
@@ -1503,14 +1524,43 @@ export async function executeAdminWalletAdjustment(params: {
 
     const targetUser = targetUserRes.rows[0];
 
-    // Check target balance if direction is DEBIT
+    // Check target balance using ONE single SQL query on the SAME txClient (zero secondary pool checkouts & minimal lock duration)
     let currentBalance = 0;
     if (cleanAsset === 'USDT') {
-      const usdtSummary = await getWalletSummary(targetUser.id);
-      currentBalance = usdtSummary.availableBalance;
+      const balRes = await txClient.query<{ available_balance: string | number }>(
+        `
+        SELECT
+          GREATEST(0, COALESCE(SUM(CASE
+            WHEN entry_type = 'CREDIT' THEN amount
+            WHEN entry_type = 'DEBIT' THEN -amount
+            WHEN entry_type = 'REVERSAL' AND source_type = 'WITHDRAWAL' THEN amount
+            WHEN entry_type = 'REVERSAL' THEN -amount
+            ELSE 0
+          END), 0)) AS available_balance
+        FROM financial_ledger_entries
+        WHERE user_id = $1
+          AND (status = 'SETTLED' OR status IS NULL)
+          AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '')
+        `,
+        [targetUser.id]
+      );
+      currentBalance = Number(balRes.rows[0]?.available_balance || 0);
     } else {
-      const phivoSummary = await getUserCoinBalance(targetUser.id);
-      currentBalance = phivoSummary.availableCoinBalance;
+      const phivoRes = await txClient.query<{ available_balance: string | number }>(
+        `
+        SELECT GREATEST(0,
+          COALESCE((SELECT SUM(amount) FROM node_rewards WHERE owner_user_id = $1 AND status IN ('ACCRUED', 'CLAIMED')), 0)
+          + COALESCE((SELECT SUM(coin_amount) FROM coin_swap_transactions WHERE user_id = $1 AND status = 'COMPLETED' AND direction = 'USDT_TO_COIN' AND coin_amount > 0), 0)
+          - COALESCE((SELECT SUM(coin_amount) FROM coin_swap_transactions WHERE user_id = $1 AND status = 'COMPLETED' AND (direction = 'COIN_TO_USDT' OR direction IS NULL) AND coin_amount > 0), 0)
+          + COALESCE((SELECT SUM(CASE WHEN entry_type = 'CREDIT' THEN amount WHEN entry_type IN ('DEBIT', 'REVERSAL') THEN -amount ELSE 0 END)
+                      FROM financial_ledger_entries
+                      WHERE user_id = $1 AND currency = 'PHIVO' AND status = 'SETTLED'
+                        AND source_type IN ('ADMIN_ADJUSTMENT', 'UNILEVEL_ROYALTY', 'P2P_TRANSFER_SENT', 'P2P_TRANSFER_RECEIVED')), 0)
+        ) AS available_balance
+        `,
+        [targetUser.id]
+      );
+      currentBalance = Number(Number(phivoRes.rows[0]?.available_balance || 0).toFixed(6));
     }
 
     if (cleanDirection === 'DEBIT' && currentBalance < numAmount) {
@@ -1540,7 +1590,9 @@ export async function executeAdminWalletAdjustment(params: {
     );
 
     // Calculate updated balance
-    const newBalance = cleanDirection === 'CREDIT' ? currentBalance + numAmount : currentBalance - numAmount;
+    const newBalance = Number(
+      (cleanDirection === 'CREDIT' ? currentBalance + numAmount : currentBalance - numAmount).toFixed(8)
+    );
 
     // Log Administrator Audit Action
     await txClient.query(
@@ -1575,27 +1627,6 @@ export async function executeAdminWalletAdjustment(params: {
       ]
     );
 
-    // 4. Async Notification & SSE Realtime Update
-    createNotification({
-      userId: targetUser.id,
-      type: 'SECURITY_ALERT',
-      title: cleanDirection === 'CREDIT' ? 'Account Credit' : 'Account Debit',
-      message: `An ${cleanDirection === 'CREDIT' ? 'account credit' : 'account debit'} of ${numAmount} ${cleanAsset} was applied to your balance.`,
-      sourceType: 'ADMIN_ADJUSTMENT',
-      sourceId: publicTxnId,
-    }).catch(console.error);
-
-    try {
-      notificationEmitter.emit(`notification:${targetUser.id}`, {
-        type: 'WALLET_UPDATED',
-        asset: cleanAsset,
-        direction: cleanDirection,
-        amount: numAmount,
-        newBalance,
-        publicTxnId,
-      });
-    } catch {}
-
     return {
       success: true,
       isDuplicate: false,
@@ -1613,6 +1644,30 @@ export async function executeAdminWalletAdjustment(params: {
       },
     };
   });
+
+  // 4. Strictly Post-Commit Async Notification & SSE Realtime Update (never holds DB lock or blocks response)
+  const { targetUserId, publicTxnId, newBalance } = committedResult.transaction;
+  void createNotification({
+    userId: targetUserId,
+    type: 'SECURITY_ALERT',
+    title: cleanDirection === 'CREDIT' ? 'Account Credit' : 'Account Debit',
+    message: `An ${cleanDirection === 'CREDIT' ? 'account credit' : 'account debit'} of ${numAmount} ${cleanAsset} was applied to your balance.`,
+    sourceType: 'ADMIN_ADJUSTMENT',
+    sourceId: publicTxnId,
+  }).catch((err) => console.warn('[AdminWalletAdjustment] Post-commit notification warning:', err));
+
+  try {
+    notificationEmitter.emit(`notification:${targetUserId}`, {
+      type: 'WALLET_UPDATED',
+      asset: cleanAsset,
+      direction: cleanDirection,
+      amount: numAmount,
+      newBalance,
+      publicTxnId,
+    });
+  } catch {}
+
+  return committedResult;
 }
 
 /**

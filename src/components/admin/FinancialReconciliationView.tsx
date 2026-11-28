@@ -64,7 +64,11 @@ interface ReconciliationIssue {
   createdAt: string;
 }
 
-export const FinancialReconciliationView: React.FC = () => {
+interface FinancialReconciliationViewProps {
+  isReadOnlyAdmin?: boolean;
+}
+
+export const FinancialReconciliationView: React.FC<FinancialReconciliationViewProps> = ({ isReadOnlyAdmin = false }) => {
   const [latestRun, setLatestRun] = useState<ReconciliationRunSummary | null>(null);
   const [issues, setIssues] = useState<ReconciliationIssue[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -104,7 +108,7 @@ export const FinancialReconciliationView: React.FC = () => {
   }, [fetchReconciliationData]);
 
   const handleTriggerRun = async () => {
-    if (running) return;
+    if (isReadOnlyAdmin || running) return;
     setRunning(true);
     setError(null);
     try {
@@ -203,8 +207,9 @@ export const FinancialReconciliationView: React.FC = () => {
 
           <button
             onClick={handleTriggerRun}
-            disabled={running}
-            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00CFFF] to-[#168BFF] text-[#05070B] font-bold text-xs flex items-center gap-2 hover:opacity-95 transition-opacity cursor-pointer min-h-[42px] shadow-lg shadow-[#00CFFF]/10 disabled:opacity-50"
+            disabled={isReadOnlyAdmin || running}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00CFFF] to-[#168BFF] text-[#05070B] font-bold text-xs flex items-center gap-2 hover:opacity-95 transition-opacity cursor-pointer min-h-[42px] shadow-lg shadow-[#00CFFF]/10 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {running ? (
               <>

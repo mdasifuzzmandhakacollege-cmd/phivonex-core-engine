@@ -639,22 +639,8 @@ export async function settleNodeOrder(
   const finalOrder = updatedOrderRes.rows[0];
   const finalNode = activatedNodeRes.rows[0];
 
-  // Firestore Backup Sync for Node Activation (Guarantees zero data loss across container rollouts!)
-  try {
-    const { adminFirestore } = await import('../../lib/firebase-admin');
-    await adminFirestore.collection('nodes').doc(finalNode.id).set({
-      id: finalNode.id,
-      publicNodeId: finalNode.public_node_id,
-      nodeNumber: finalNode.node_number,
-      ownerUserId: order.user_id,
-      status: 'ACTIVE',
-      activatedAt: finalNode.activated_at ? new Date(finalNode.activated_at).toISOString() : new Date().toISOString(),
-      purchasePriceUsd: basePrice,
-      updatedAt: new Date().toISOString(),
-    }, { merge: true });
-  } catch (fsErr) {
-    console.warn('[NodeOrderService] Firestore node backup notice:', fsErr);
-  }
+  // Note: External Firestore backup sync executes strictly post-commit inside executePostCommit
+  // so no open PostgreSQL transaction ever holds FOR UPDATE locks across external network I/O.
 
   // 5. Direct Referral Commission & Sponsor Resolution (Task 01: Spot payout guarded by ENABLE_SPOT_COMMISSION, sponsor linkage preserved)
   let referralCommission: SafeReferralCommission | null = null;
@@ -748,6 +734,26 @@ export async function settleNodeOrder(
   // Define post-commit side effects (rank evaluation, notification, SSE, email, automation)
   // These MUST NOT hold up or deadlock the financial transaction!
   const executePostCommit = async () => {
+    // Non-blocking Firestore backup mirror strictly post-commit
+    try {
+      const { adminFirestore } = await import('../../lib/firebase-admin');
+      await Promise.race([
+        adminFirestore.collection('nodes').doc(finalNode.id).set({
+          id: finalNode.id,
+          publicNodeId: finalNode.public_node_id,
+          nodeNumber: finalNode.node_number,
+          ownerUserId: order.user_id,
+          status: 'ACTIVE',
+          activatedAt: finalNode.activated_at ? new Date(finalNode.activated_at).toISOString() : new Date().toISOString(),
+          purchasePriceUsd: basePrice,
+          updatedAt: new Date().toISOString(),
+        }, { merge: true }),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    } catch (fsErr) {
+      console.warn('[NodeOrderService] Post-commit Firestore node backup notice:', fsErr);
+    }
+
     // TASK-08: Trigger 7-Stage Unilevel Career & Leadership Rank evaluation for node buyer + uplines post-commit
     try {
       const { evaluateAndPromoteUserAndAncestors } = await import('./unilevelRankService');

@@ -97,12 +97,13 @@ export const RewardAnalytics: React.FC<RewardAnalyticsProps> = ({ user: _user, o
   const fetchAnalytics = useCallback(async (isManual = false) => {
     if (isManual) setRefreshing(true);
     try {
-      const [rewardsRes, royaltiesRes, ranksRes, statementRes, econRes] = await Promise.allSettled([
+      const [rewardsRes, royaltiesRes, ranksRes, statementRes, econRes, walletRes] = await Promise.allSettled([
         fetch('/api/rewards/me', { credentials: 'include' }),
         fetch('/api/unilevel/royalties/overview', { credentials: 'include' }),
         fetch('/api/unilevel/ranks/overview', { credentials: 'include' }),
-        fetch('/api/wallet/unified-statement', { credentials: 'include' }),
+        fetch('/api/wallet/unified-statement?limit=100', { credentials: 'include' }),
         fetch('/api/economic/public', { credentials: 'include' }),
+        fetch('/api/wallet/me', { credentials: 'include' }),
       ]);
 
       let rate = 0.10;
@@ -111,6 +112,14 @@ export const RewardAnalytics: React.FC<RewardAnalyticsProps> = ({ user: _user, o
         if (econ && typeof econ.phivoPriceUsd === 'number' && econ.phivoPriceUsd > 0) {
           rate = econ.phivoPriceUsd;
           setReferenceRateUsd(rate);
+        }
+      }
+
+      let walletBreakdown: Record<string, number> | null = null;
+      if (walletRes.status === 'fulfilled' && walletRes.value.ok) {
+        const wJson = await walletRes.value.json().catch(() => null);
+        if (wJson && wJson.breakdown) {
+          walletBreakdown = wJson.breakdown;
         }
       }
 
@@ -196,27 +205,43 @@ export const RewardAnalytics: React.FC<RewardAnalyticsProps> = ({ user: _user, o
         }
       }
 
-      // 4. Unified Statement (Trading Pool, Chrono Vaults, Rank Milestones)
+      // 4. Unified Statement (strictly CREDIT yield rows — never counting investment DEBITs as yield)
+      let fallbackAlphaSum = 0;
+      let fallbackChronoSum = 0;
+      let fallbackRankSum = 0;
+
       if (statementRes.status === 'fulfilled' && statementRes.value.ok) {
         const stJson = await statementRes.value.json().catch(() => ({}));
         const st = stJson.statement || stJson;
         const entries: any[] = Array.isArray(st.entries) ? st.entries : [];
-        let alphaSum = 0;
-        let chronoSum = 0;
-        let rankSum = 0;
 
         entries.forEach((e, idx) => {
-          const src = String(e.sourceType || e.category || '').toUpperCase();
+          const entryType = String(e.entryType || '').toUpperCase();
+          const src = String(e.sourceType || '').toUpperCase();
           const amt = Number(e.amount ?? e.amountUsd ?? 0);
-          if (src.includes('TRADING') || src.includes('ALPHA')) {
-            alphaSum += amt;
-          } else if (src.includes('CHRONO') || src.includes('VAULT')) {
-            chronoSum += amt;
-          } else if (src.includes('RANK') || src.includes('PROMOTION') || src.includes('MILESTONE')) {
-            rankSum += amt;
+          if (entryType !== 'CREDIT' || amt <= 0) return;
+
+          if (src === 'TRADING_POOL_YIELD') {
+            fallbackAlphaSum += amt;
+          } else if (src === 'CHRONO_VAULT_YIELD') {
+            fallbackChronoSum += amt;
+          } else if (
+            src === 'LEADERSHIP_RANK_REWARD' ||
+            src === 'PROMOTION_BONUS' ||
+            src === 'GLOBAL_TURNOVER_POOL' ||
+            src === 'FOUNDERS_COUNCIL_DIVIDEND'
+          ) {
+            fallbackRankSum += amt;
           }
 
-          if (amt > 0 && (src.includes('TRADING') || src.includes('CHRONO') || src.includes('RANK') || src.includes('YIELD'))) {
+          if (
+            src === 'TRADING_POOL_YIELD' ||
+            src === 'CHRONO_VAULT_YIELD' ||
+            src === 'LEADERSHIP_RANK_REWARD' ||
+            src === 'PROMOTION_BONUS' ||
+            src === 'GLOBAL_TURNOVER_POOL' ||
+            src === 'FOUNDERS_COUNCIL_DIVIDEND'
+          ) {
             combinedRows.push({
               id: `LED-${e.id || idx}`,
               category: src.replace(/_/g, ' '),
@@ -228,11 +253,24 @@ export const RewardAnalytics: React.FC<RewardAnalyticsProps> = ({ user: _user, o
             });
           }
         });
-
-        setQuantumAlphaUsdt(alphaSum);
-        setChronoVaultUsdt(chronoSum);
-        setRankBonusUsdt(rankSum);
       }
+
+      // Prefer authoritative all-time cumulative totals from /api/wallet/me breakdown
+      setQuantumAlphaUsdt(
+        walletBreakdown && typeof walletBreakdown.tradingPoolYield === 'number'
+          ? walletBreakdown.tradingPoolYield
+          : fallbackAlphaSum
+      );
+      setChronoVaultUsdt(
+        walletBreakdown && typeof walletBreakdown.chronoVaultYield === 'number'
+          ? walletBreakdown.chronoVaultYield
+          : fallbackChronoSum
+      );
+      setRankBonusUsdt(
+        walletBreakdown && typeof walletBreakdown.leadershipRankReward === 'number'
+          ? walletBreakdown.leadershipRankReward + Number(walletBreakdown.promotion || 0)
+          : fallbackRankSum
+      );
 
       combinedRows.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       setAuditRows(combinedRows);

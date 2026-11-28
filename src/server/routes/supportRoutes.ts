@@ -1,5 +1,13 @@
 import { Router, Response } from 'express';
-import { requireAuth, requireAdmin, AuthRequest } from '../middleware/authMiddleware';
+import {
+  requireAuth,
+  requireAdmin,
+  AuthRequest,
+  isUserAdmin,
+  resolveAdminAccessLevel,
+  logBlockedReadOnlyMutation,
+  PRIMARY_SUPER_ADMIN_EMAIL,
+} from '../middleware/authMiddleware';
 import { aiConciergeLimiter } from '../middleware/rateLimiter';
 import { generateSupportConciergeReply } from '../services/aiConciergeService';
 import {
@@ -110,7 +118,7 @@ router.get('/tickets', requireAuth, async (req: AuthRequest, res: Response) => {
  */
 router.get('/tickets/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const userId = req.user!.role === 'ADMIN' ? undefined : req.user!.id;
+    const userId = isUserAdmin(req.user) ? undefined : req.user!.id;
     const ticket = await getSupportTicketDetails(req.params.id, userId);
 
     if (!ticket) {
@@ -137,12 +145,25 @@ router.post('/tickets/:id/messages', requireAuth, async (req: AuthRequest, res: 
       return res.status(400).json({ error: 'Message is required' });
     }
 
-    const ticket = await getSupportTicketDetails(req.params.id, req.user!.role === 'ADMIN' ? undefined : userId);
+    const actorIsAdmin = isUserAdmin(req.user);
+    if (actorIsAdmin) {
+      const accessLevel = resolveAdminAccessLevel(req.user);
+      if (accessLevel !== 'SUPER_ADMIN') {
+        logBlockedReadOnlyMutation(req, accessLevel).catch(() => {});
+        return res.status(403).json({
+          success: false,
+          error: 'READ_ONLY_ADMIN_FORBIDDEN',
+          message: `View-Only Admin Access: Only the Primary Super Admin (${PRIMARY_SUPER_ADMIN_EMAIL}) can execute changes.`,
+        });
+      }
+    }
+
+    const ticket = await getSupportTicketDetails(req.params.id, actorIsAdmin ? undefined : userId);
     if (!ticket) {
       return res.status(404).json({ error: 'Ticket not found' });
     }
 
-    const senderRole = req.user!.role === 'ADMIN' ? 'ADMIN' : 'USER';
+    const senderRole = actorIsAdmin ? 'ADMIN' : 'USER';
     const msg = await addTicketMessage({
       ticketIdentifier: ticket.id,
       senderId: userId,

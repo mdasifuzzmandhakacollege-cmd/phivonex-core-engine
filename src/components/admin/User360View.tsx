@@ -35,9 +35,10 @@ interface User360ViewProps {
   userId: string;
   onClose: () => void;
   onUserUpdated?: () => void;
+  isReadOnlyAdmin?: boolean;
 }
 
-export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUserUpdated }) => {
+export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUserUpdated, isReadOnlyAdmin = false }) => {
   const [activeTab, setActiveTab] = useState<'profile' | 'wallet' | 'transactions' | 'nodes' | 'security' | 'audit' | 'actions'>('profile');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -80,6 +81,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
   const [rewardSuccess, setRewardSuccess] = useState<string | null>(null);
 
   const handleAdminActivateNode = async () => {
+    if (isReadOnlyAdmin) return;
     const finalReason =
       nodeActivateReason && nodeActivateReason.trim().length >= 5
         ? nodeActivateReason.trim()
@@ -107,6 +109,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
   };
 
   const handleAdminCreditComm = async () => {
+    if (isReadOnlyAdmin) return;
     if (!commAmount || Number(commAmount) <= 0) {
       setCommSuccess('Error: Please enter a valid positive USDT amount.');
       return;
@@ -138,6 +141,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
   };
 
   const handleAdminCreditReward = async () => {
+    if (isReadOnlyAdmin) return;
     if (!rewardAmount || Number(rewardAmount) <= 0) {
       setRewardSuccess('Error: Please enter a valid positive PHIVO amount.');
       return;
@@ -169,6 +173,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
   };
 
   const handleSendAuditReport = async () => {
+    if (isReadOnlyAdmin) return;
     try {
       setSendingAuditReport(true);
       setAuditReportSuccess(null);
@@ -189,15 +194,48 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
     }
   };
 
+  const adminFetchJson = useCallback(async (url: string, init: RequestInit = {}, timeoutMs = 15000): Promise<{ res: Response; json: any }> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      let json: any = {};
+      if (rawText) {
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = {
+            success: false,
+            message: res.ok
+              ? 'Unexpected non-JSON response received from server.'
+              : `Server returned HTTP ${res.status}. Please retry in a moment.`,
+          };
+        }
+      }
+      return { res, json };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('Request timed out after 15 seconds. Please verify your connection and try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }, []);
+
   // Fetch User 360 data
   const fetchUser360 = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/360`, {
+      const { res, json } = await adminFetchJson(`/api/admin/users/${encodeURIComponent(userId)}/360`, {
         headers: { 'Content-Type': 'application/json' },
       });
-      const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Failed to load User 360 details.');
       }
@@ -208,7 +246,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
     } finally {
       setLoading(false);
     }
-  }, [userId]);
+  }, [userId, adminFetchJson]);
 
   useEffect(() => {
     fetchUser360();
@@ -216,6 +254,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
 
   // Handle Wallet Adjustment Submission
   const handleExecuteAdjustment = async () => {
+    if (isReadOnlyAdmin) return;
     if (!adjustAmount || isNaN(Number(adjustAmount)) || Number(adjustAmount) <= 0) {
       setAdjustReasonError('Please enter a valid positive amount strictly greater than 0.');
       return;
@@ -231,7 +270,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
 
       const idempotencyKey = `adm-adj-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/wallet/adjustments`, {
+      const { res, json } = await adminFetchJson(`/api/admin/users/${encodeURIComponent(userId)}/wallet/adjustments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -243,7 +282,6 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
         }),
       });
 
-      const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Failed to execute wallet adjustment.');
       }
@@ -265,6 +303,7 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
 
   // Handle Account Status & Session Revocation
   const handleExecuteAccountAction = async () => {
+    if (isReadOnlyAdmin) return;
     if (!actionReason || actionReason.trim().length < 5) {
       setActionError('Administrative reason is mandatory (minimum 5 characters).');
       return;
@@ -279,13 +318,12 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
       else if (statusAction === 'UNLOCK') endpoint = `/api/admin/users/${encodeURIComponent(userId)}/unlock`;
       else if (statusAction === 'REVOKE_SESSIONS') endpoint = `/api/admin/users/${encodeURIComponent(userId)}/sessions/revoke`;
 
-      const res = await fetch(endpoint, {
+      const { res, json } = await adminFetchJson(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: actionReason.trim() }),
       });
 
-      const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Failed to execute action.');
       }
@@ -362,32 +400,38 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
           <div className="flex items-center gap-2">
             {profile.status === 'ACTIVE' ? (
               <button
-                onClick={() => { setStatusAction('LOCK'); setActionError(null); setActionReason(''); }}
-                className="px-3 py-1.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/20 border border-[#F04438]/30 text-[#F04438] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer"
+                onClick={() => { if (isReadOnlyAdmin) return; setStatusAction('LOCK'); setActionError(null); setActionReason(''); }}
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Lock Account'}
+                className="px-3 py-1.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/20 border border-[#F04438]/30 text-[#F04438] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Lock className="w-3.5 h-3.5" /> Lock Account
               </button>
             ) : (
               <button
-                onClick={() => { setStatusAction('UNLOCK'); setActionError(null); setActionReason(''); }}
-                className="px-3 py-1.5 rounded-lg bg-[#32D583]/10 hover:bg-[#32D583]/20 border border-[#32D583]/30 text-[#32D583] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer"
+                onClick={() => { if (isReadOnlyAdmin) return; setStatusAction('UNLOCK'); setActionError(null); setActionReason(''); }}
+                disabled={isReadOnlyAdmin}
+                title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Unlock Account'}
+                className="px-3 py-1.5 rounded-lg bg-[#32D583]/10 hover:bg-[#32D583]/20 border border-[#32D583]/30 text-[#32D583] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Unlock className="w-3.5 h-3.5" /> Unlock Account
               </button>
             )}
 
             <button
-              onClick={() => { setStatusAction('REVOKE_SESSIONS'); setActionError(null); setActionReason(''); }}
-              className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer"
+              onClick={() => { if (isReadOnlyAdmin) return; setStatusAction('REVOKE_SESSIONS'); setActionError(null); setActionReason(''); }}
+              disabled={isReadOnlyAdmin}
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Revoke All Active Sessions'}
+              className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <LogOut className="w-3.5 h-3.5 text-amber-400" /> Revoke Sessions
             </button>
 
             <button
               onClick={handleSendAuditReport}
-              disabled={sendingAuditReport}
-              className="px-3 py-1.5 rounded-lg bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 border border-[#00CFFF]/30 text-[#00CFFF] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="1-Click Email Full Audit Report to User"
+              disabled={isReadOnlyAdmin || sendingAuditReport}
+              className="px-3 py-1.5 rounded-lg bg-[#00CFFF]/10 hover:bg-[#00CFFF]/20 border border-[#00CFFF]/30 text-[#00CFFF] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : '1-Click Email Full Audit Report to User'}
             >
               <FileText className="w-3.5 h-3.5 text-[#00CFFF]" /> {sendingAuditReport ? 'Sending Email...' : 'Email Audit Report'}
             </button>
@@ -583,11 +627,14 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                 <div className="flex flex-col justify-center">
                   <button
                     onClick={() => {
+                      if (isReadOnlyAdmin) return;
                       setIsAdjustModalOpen(true);
                       setAdjustConfirmStep(false);
                       setAdjustReasonError(null);
                     }}
-                    className="h-full px-6 py-4 rounded-2xl bg-gradient-to-r from-[#00CFFF] to-[#4364F7] hover:from-[#00b8e6] hover:to-[#3653d9] text-slate-950 font-mono font-bold text-xs flex items-center justify-center gap-2 shadow-lg cursor-pointer"
+                    disabled={isReadOnlyAdmin}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Adjust Wallet Balance'}
+                    className="h-full px-6 py-4 rounded-2xl bg-gradient-to-r from-[#00CFFF] to-[#4364F7] hover:from-[#00b8e6] hover:to-[#3653d9] text-slate-950 font-mono font-bold text-xs flex items-center justify-center gap-2 shadow-lg cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <DollarSign className="w-5 h-5" />
                     <span>Adjust Wallet Balance</span>
@@ -807,8 +854,10 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                     <Key className="w-4 h-4" /> User Active Sessions ({sessions.length})
                   </h3>
                   <button
-                    onClick={() => { setStatusAction('REVOKE_SESSIONS'); setActionError(null); setActionReason(''); }}
-                    className="px-3 py-1.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/20 border border-[#F04438]/30 text-[#F04438] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer"
+                    onClick={() => { if (isReadOnlyAdmin) return; setStatusAction('REVOKE_SESSIONS'); setActionError(null); setActionReason(''); }}
+                    disabled={isReadOnlyAdmin}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Revoke All Active Sessions'}
+                    className="px-3 py-1.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/20 border border-[#F04438]/30 text-[#F04438] text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <LogOut className="w-3.5 h-3.5" /> Revoke All Active Sessions
                   </button>
@@ -940,8 +989,9 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                     </div>
                     <button
                       onClick={handleAdminActivateNode}
-                      disabled={nodeActivating}
-                      className="w-full py-2.5 rounded-xl bg-[#32D583] text-slate-950 font-bold hover:bg-[#28b86e] cursor-pointer flex items-center justify-center gap-2"
+                      disabled={isReadOnlyAdmin || nodeActivating}
+                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Activate Genesis Node for User'}
+                      className="w-full py-2.5 rounded-xl bg-[#32D583] text-slate-950 font-bold hover:bg-[#28b86e] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       {nodeActivating && <RefreshCw className="w-4 h-4 animate-spin" />}
                       <span>Activate Genesis Node for User</span>
@@ -985,8 +1035,9 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                     </div>
                     <button
                       onClick={handleAdminCreditComm}
-                      disabled={commCrediting}
-                      className="w-full py-2.5 rounded-xl bg-[#00CFFF] text-slate-950 font-bold hover:bg-[#00b8e6] cursor-pointer flex items-center justify-center gap-2"
+                      disabled={isReadOnlyAdmin || commCrediting}
+                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Credit Referral Commission'}
+                      className="w-full py-2.5 rounded-xl bg-[#00CFFF] text-slate-950 font-bold hover:bg-[#00b8e6] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       {commCrediting && <RefreshCw className="w-4 h-4 animate-spin" />}
                       <span>Credit Referral Commission</span>
@@ -1030,8 +1081,9 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                     </div>
                     <button
                       onClick={handleAdminCreditReward}
-                      disabled={rewardCrediting}
-                      className="w-full py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold hover:bg-amber-300 cursor-pointer flex items-center justify-center gap-2"
+                      disabled={isReadOnlyAdmin || rewardCrediting}
+                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Credit PHIVO Mining Reward'}
+                      className="w-full py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold hover:bg-amber-300 cursor-pointer flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       {rewardCrediting && <RefreshCw className="w-4 h-4 animate-spin" />}
                       <span>Credit PHIVO Mining Reward</span>
@@ -1051,8 +1103,10 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                     </p>
                   </div>
                   <button
-                    onClick={() => { setIsAdjustModalOpen(true); setAdjustAsset('USDT'); setAdjustDirection('CREDIT'); }}
-                    className="w-full py-3 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold font-mono text-xs cursor-pointer flex items-center justify-center gap-2 border border-white/10"
+                    onClick={() => { if (isReadOnlyAdmin) return; setIsAdjustModalOpen(true); setAdjustAsset('USDT'); setAdjustDirection('CREDIT'); }}
+                    disabled={isReadOnlyAdmin}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Open General Wallet Adjustment Modal'}
+                    className="w-full py-3 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold font-mono text-xs cursor-pointer flex items-center justify-center gap-2 border border-white/10 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Wallet className="w-4 h-4 text-[#00CFFF]" />
                     <span>Open General Wallet Adjustment Modal</span>
@@ -1214,8 +1268,8 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                   </button>
                   <button
                     onClick={handleExecuteAdjustment}
-                    disabled={adjustSubmitting}
-                    className={`px-5 py-2 rounded-xl text-slate-950 font-bold flex items-center gap-2 cursor-pointer ${
+                    disabled={isReadOnlyAdmin || adjustSubmitting}
+                    className={`px-5 py-2 rounded-xl text-slate-950 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       adjustDirection === 'CREDIT' ? 'bg-[#32D583] hover:bg-[#28b86e]' : 'bg-[#F04438] text-white hover:bg-[#d9382d]'
                     }`}
                   >
@@ -1276,8 +1330,8 @@ export const User360View: React.FC<User360ViewProps> = ({ userId, onClose, onUse
                 </button>
                 <button
                   onClick={handleExecuteAccountAction}
-                  disabled={actionSubmitting}
-                  className="px-4 py-2 rounded-xl bg-[#00CFFF] text-slate-950 font-bold cursor-pointer hover:bg-[#00b8e6] flex items-center gap-2"
+                  disabled={isReadOnlyAdmin || actionSubmitting}
+                  className="px-4 py-2 rounded-xl bg-[#00CFFF] text-slate-950 font-bold cursor-pointer hover:bg-[#00b8e6] flex items-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {actionSubmitting && <RefreshCw className="w-4 h-4 animate-spin" />}
                   Confirm Action

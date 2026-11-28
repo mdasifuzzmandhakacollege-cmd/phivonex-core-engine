@@ -110,7 +110,11 @@ interface AuditLog {
   createdAt: string;
 }
 
-export const LeadershipRankControl: React.FC = () => {
+interface LeadershipRankControlProps {
+  isReadOnlyAdmin?: boolean;
+}
+
+export const LeadershipRankControl: React.FC<LeadershipRankControlProps> = ({ isReadOnlyAdmin = false }) => {
   const [rules, setRules] = useState<PromotionRule[]>([]);
   const [loadingRules, setLoadingRules] = useState(false);
   const [rulesError, setRulesError] = useState<string | null>(null);
@@ -169,6 +173,7 @@ export const LeadershipRankControl: React.FC = () => {
   }, []);
 
   const openEditModal = (rule: PromotionRule) => {
+    if (isReadOnlyAdmin) return;
     setEditingRule(rule);
     setEditReqLeft(rule.requiredLeft);
     setEditReqRight(rule.requiredRight);
@@ -188,7 +193,7 @@ export const LeadershipRankControl: React.FC = () => {
   };
 
   const handleSaveRule = async () => {
-    if (!editingRule) return;
+    if (isReadOnlyAdmin || !editingRule) return;
     if (!editReason || editReason.trim().length < 5) {
       alert('Audit reason is mandatory (minimum 5 characters).');
       return;
@@ -286,7 +291,7 @@ export const LeadershipRankControl: React.FC = () => {
   };
 
   const handleEvaluateUser = async () => {
-    if (!inspectedUser) return;
+    if (isReadOnlyAdmin || !inspectedUser) return;
     setEvaluatingUser(true);
     try {
       const res = await fetch(`/api/promotions/ranks/evaluate/${inspectedUser.id}`, {
@@ -317,7 +322,7 @@ export const LeadershipRankControl: React.FC = () => {
   };
 
   const handleManualCorrection = async () => {
-    if (!inspectedUser) return;
+    if (isReadOnlyAdmin || !inspectedUser) return;
     if (!correctionReason || correctionReason.trim().length < 5) {
       alert('Mandatory reason required (minimum 5 characters).');
       return;
@@ -501,7 +506,9 @@ export const LeadershipRankControl: React.FC = () => {
                     {rule.rankOrder > 0 ? (
                       <button
                         onClick={() => openEditModal(rule)}
-                        className="px-2.5 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-mono border border-white/10 flex items-center gap-1 ml-auto cursor-pointer"
+                        disabled={isReadOnlyAdmin}
+                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Edit Rule'}
+                        className="px-2.5 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-white text-[11px] font-mono border border-white/10 flex items-center gap-1 ml-auto cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <Edit2 className="w-3 h-3 text-[#00CFFF]" /> Edit
                       </button>
@@ -578,16 +585,19 @@ export const LeadershipRankControl: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   onClick={handleEvaluateUser}
-                  disabled={evaluatingUser}
-                  className="px-3.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  disabled={isReadOnlyAdmin || evaluatingUser}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Evaluate Rank'}
+                  className="px-3.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${evaluatingUser ? 'animate-spin' : ''}`} />
                   <span>Evaluate Rank</span>
                 </button>
 
                 <button
-                  onClick={() => setShowCorrectionModal(true)}
-                  className="px-3.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[#98A2B3] hover:text-white border border-white/10 text-xs font-mono flex items-center gap-1.5 cursor-pointer"
+                  onClick={() => { if (!isReadOnlyAdmin) setShowCorrectionModal(true); }}
+                  disabled={isReadOnlyAdmin}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Manual Correction'}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[#98A2B3] hover:text-white border border-white/10 text-xs font-mono flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <Edit2 className="w-3.5 h-3.5" />
                   <span>Manual Correction</span>
@@ -967,8 +977,8 @@ export const LeadershipRankControl: React.FC = () => {
               </button>
               <button
                 onClick={handleSaveRule}
-                disabled={savingRule || editReason.trim().length < 5}
-                className="px-4 py-1.5 rounded-lg bg-[#00CFFF] hover:bg-[#00B4E0] text-black text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                disabled={isReadOnlyAdmin || savingRule || editReason.trim().length < 5}
+                className="px-4 py-1.5 rounded-lg bg-[#00CFFF] hover:bg-[#00B4E0] text-black text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {savingRule ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
                 <span>Save Prospective Rule (v{editingRule.version + 1})</span>
@@ -1032,8 +1042,8 @@ export const LeadershipRankControl: React.FC = () => {
               </button>
               <button
                 onClick={handleManualCorrection}
-                disabled={correctingRank || correctionReason.trim().length < 5}
-                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                disabled={isReadOnlyAdmin || correctingRank || correctionReason.trim().length < 5}
+                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {correctingRank ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
                 <span>Apply Audited Correction</span>

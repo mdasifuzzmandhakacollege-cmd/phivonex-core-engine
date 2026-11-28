@@ -301,7 +301,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, curren
   };
 
   const ADMIN_EMAILS = [
+    'phivonexcore@gmail.com',
     'md.asifuzzman.dhakacollege@gmail.com',
+    'mdasifuzzman.official@gmail.com',
     'admin@phivonex.com',
   ];
   const isAdmin = Boolean(

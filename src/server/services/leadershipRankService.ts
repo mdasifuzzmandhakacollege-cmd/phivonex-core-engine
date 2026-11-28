@@ -787,12 +787,9 @@ async function evaluateUserRankPromotionInternal(
   const db = dbClient || (await getDb());
   await ensurePromotionTables(db);
 
-  // Run inside database transaction for atomic isolation & locking
-  await db.query('BEGIN');
-
-  try {
+  const txOutcome = await db.transaction(async (trx) => {
     // 1. Ensure state row exists and lock FOR UPDATE
-    await db.query(
+    await trx.query(
       `
       INSERT INTO user_promotion_states (
         id, user_id, current_rank, current_rank_order, next_rank, next_rank_order,
@@ -807,7 +804,7 @@ async function evaluateUserRankPromotionInternal(
       [uuidv4(), userId]
     );
 
-    const lockedRes = await db.query<any>(
+    const lockedRes = await trx.query<any>(
       `SELECT * FROM user_promotion_states WHERE user_id = $1 FOR UPDATE`,
       [userId]
     );
@@ -820,36 +817,28 @@ async function evaluateUserRankPromotionInternal(
 
     // Check if user already reached top rank (NODE TITAN = Rank 6)
     if (!nextRank || nextOrder === null || currentOrder >= 6) {
-      await db.query('COMMIT');
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
-        evaluatedRank: null,
+        kind: 'EARLY' as const,
+        evaluatedRank: null as PromotionRankKey | null,
         previousRank: currentRank,
         currentRank,
         reason: 'TOP_RANK_ALREADY_ACHIEVED',
-        event: null,
-        state: currentState,
       };
     }
 
     // 2. Fetch the target rule for nextRank
-    const ruleRes = await db.query<any>(
+    const ruleRes = await trx.query<any>(
       `SELECT * FROM promotion_rules WHERE rank_key = $1 AND status = 'ACTIVE'`,
       [nextRank]
     );
 
     if (ruleRes.rows.length === 0) {
-      await db.query('COMMIT');
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: 'EARLY' as const,
         evaluatedRank: nextRank,
         previousRank: currentRank,
         currentRank,
         reason: `TARGET_RULE_INACTIVE_OR_NOT_FOUND (${nextRank})`,
-        event: null,
-        state: currentState,
       };
     }
 
@@ -858,18 +847,16 @@ async function evaluateUserRankPromotionInternal(
 
     // ANTI-SKIPPING CHECK: targetOrder MUST be exactly currentOrder + 1
     if (targetOrder !== currentOrder + 1) {
-      await db.query('ROLLBACK');
       throw new Error(`Integrity violation: Attempted to evaluate non-sequential rank ${nextRank} (order ${targetOrder}) for user at rank ${currentRank} (order ${currentOrder}).`);
     }
 
     // 3. Verify all lower ranks are completed in user_promotion_events
     if (currentOrder > 0) {
-      const lowerCountRes = await db.query<{ count: string | number }>(
+      const lowerCountRes = await trx.query<{ count: string | number }>(
         `SELECT COUNT(*)::int AS count FROM user_promotion_events WHERE user_id = $1 AND status = 'COMPLETED' AND rank_order <= $2`,
         [userId, currentOrder]
       );
       if (Number(lowerCountRes.rows[0].count) !== currentOrder) {
-        await db.query('ROLLBACK');
         throw new Error(`Sequential integrity violation: User has missing completed previous promotion events.`);
       }
     }
@@ -883,8 +870,7 @@ async function evaluateUserRankPromotionInternal(
 
     // 4. Evaluate qualification according to qualification_type
     if (targetRule.qualification_type === 'MATCHING') {
-      // Query lifetime active volume
-      const volumeRes = await db.query<{ left_units: number; right_units: number }>(
+      const volumeRes = await trx.query<{ left_units: number; right_units: number }>(
         `
         SELECT 
           COALESCE(SUM(CASE WHEN side = 'LEFT' THEN volume_units ELSE 0 END), 0)::int AS left_units,
@@ -900,7 +886,6 @@ async function evaluateUserRankPromotionInternal(
       const cumConsumedLeft = Number(state.cumulative_consumed_left || 0);
       const cumConsumedRight = Number(state.cumulative_consumed_right || 0);
 
-      // Volume available strictly for THIS stage
       actualLeft = Math.max(0, totalActiveLeft - cumConsumedLeft);
       actualRight = Math.max(0, totalActiveRight - cumConsumedRight);
 
@@ -916,11 +901,10 @@ async function evaluateUserRankPromotionInternal(
     } else if (targetRule.qualification_type === 'LEADERSHIP') {
       const requiredLeaderRank = targetRule.required_leader_rank;
       if (!requiredLeaderRank) {
-        await db.query('ROLLBACK');
         throw new Error(`Rule configuration defect: Leadership rank ${nextRank} requires leader rank definition.`);
       }
 
-      const leaderData = await getDownlineLeaderCounts(userId, requiredLeaderRank, db);
+      const leaderData = await getDownlineLeaderCounts(userId, requiredLeaderRank, trx);
       actualLeft = leaderData.leftLeaders;
       actualRight = leaderData.rightLeaders;
       qualifyingLeadersData = {
@@ -942,7 +926,7 @@ async function evaluateUserRankPromotionInternal(
 
     // 5. If NOT qualified: update progress & timestamp, then return
     if (!isQualified) {
-      await db.query(
+      await trx.query(
         `
         UPDATE user_promotion_states
         SET 
@@ -955,7 +939,7 @@ async function evaluateUserRankPromotionInternal(
         [actualLeft, actualRight, userId]
       );
 
-      await db.query(
+      await trx.query(
         `
         INSERT INTO promotion_audit_logs (
           id, user_id, action, from_rank, to_rank, details_json, actor_type, reason, created_at
@@ -977,16 +961,12 @@ async function evaluateUserRankPromotionInternal(
         ]
       );
 
-      await db.query('COMMIT');
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: 'EARLY' as const,
         evaluatedRank: nextRank,
         previousRank: currentRank,
         currentRank,
         reason: 'QUALIFICATION_INCOMPLETE',
-        event: null,
-        state: currentState,
       };
     }
 
@@ -1000,8 +980,7 @@ async function evaluateUserRankPromotionInternal(
     const rewardDisplayValueUsd = targetRule.reward_display_value_usd !== null && targetRule.reward_display_value_usd !== undefined ? Number(targetRule.reward_display_value_usd) : null;
     const ruleVersion = Number(targetRule.version || 1);
 
-    // Insert completed promotion event (Idempotent via UNIQUE(user_id, rank_key))
-    const insertEventRes = await db.query(
+    const insertEventRes = await trx.query(
       `
       INSERT INTO user_promotion_events (
         id, public_promotion_id, user_id, rank_key, rank_name, rank_order,
@@ -1053,25 +1032,19 @@ async function evaluateUserRankPromotionInternal(
       ]
     );
 
-    // If already inserted by a concurrent thread, rollback and return
     if (insertEventRes.rows.length === 0) {
-      await db.query('ROLLBACK');
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: 'EARLY' as const,
         evaluatedRank: nextRank,
         previousRank: currentRank,
-        currentRank: currentState.currentRank,
+        currentRank,
         reason: 'ALREADY_PROMOTED_CONCURRENTLY',
-        event: null,
-        state: currentState,
       };
     }
 
     const createdEventRow = insertEventRes.rows[0];
 
-    // Determine the next rank in ladder (order = targetOrder + 1)
-    const nextLadderRes = await db.query<any>(
+    const nextLadderRes = await trx.query<any>(
       `SELECT * FROM promotion_rules WHERE rank_order = $1 AND status = 'ACTIVE'`,
       [targetOrder + 1]
     );
@@ -1085,8 +1058,7 @@ async function evaluateUserRankPromotionInternal(
     const newCumConsumedLeft = Number(state.cumulative_consumed_left || 0) + consumedLeft;
     const newCumConsumedRight = Number(state.cumulative_consumed_right || 0) + consumedRight;
 
-    // Update user promotion state
-    await db.query(
+    await trx.query(
       `
       UPDATE user_promotion_states
       SET 
@@ -1120,8 +1092,7 @@ async function evaluateUserRankPromotionInternal(
       ]
     );
 
-    // Record audit log
-    await db.query(
+    await trx.query(
       `
       INSERT INTO promotion_audit_logs (
         id, user_id, action, from_rank, to_rank, details_json, actor_type, reason, created_at
@@ -1150,7 +1121,6 @@ async function evaluateUserRankPromotionInternal(
       ]
     );
 
-    // Optional milestone reward credit & Task #12/13 integration
     if (rewardType === 'USDT' && rewardUsd > 0) {
       let milestoneKey: string = `RANK_${targetOrder}`;
       if (targetRule.rank_key === 'NODE_BUILDER') milestoneKey = '20/20';
@@ -1160,7 +1130,7 @@ async function evaluateUserRankPromotionInternal(
       try {
         const bonusId = uuidv4();
         const publicBonusId = generatePromotionBonusPublicId();
-        await db.query(
+        await trx.query(
           `
           INSERT INTO promotion_bonuses (
             id, public_bonus_id, user_id, milestone,
@@ -1181,7 +1151,7 @@ async function evaluateUserRankPromotionInternal(
           amount: rewardUsd,
           description: `Promotion Milestone Bonus - ${milestoneKey} (${targetRule.rank_name})`,
           createdAt: new Date(),
-          dbClient: db,
+          dbClient: trx,
         }).catch((err) => {
           console.warn('[LeadershipRankService] Ledger credit posting notice:', err);
         });
@@ -1190,8 +1160,8 @@ async function evaluateUserRankPromotionInternal(
       }
     }
 
-    // Trigger Notification
-    try {
+    // Queue notification strictly post-commit
+    const postCommitNotify = async () => {
       if (rewardType === 'NON_CASH') {
         await notifyPromotionEarned({
           userId,
@@ -1207,56 +1177,73 @@ async function evaluateUserRankPromotionInternal(
           bonusId: eventId,
         });
       }
-    } catch (notifErr) {
-      // non-blocking
-    }
-
-    // Commit transaction: STOP advancement for this evaluation cycle (EXCESS VOLUME RULE)
-    await db.query('COMMIT');
-
-    const updatedState = await getUserPromotionState(userId, db);
-    const eventResult: UserPromotionEvent = {
-      id: createdEventRow.id,
-      publicPromotionId: createdEventRow.public_promotion_id,
-      userId: createdEventRow.user_id,
-      rankKey: createdEventRow.rank_key,
-      rankName: createdEventRow.rank_name,
-      rankOrder: Number(createdEventRow.rank_order),
-      previousRank: createdEventRow.previous_rank,
-      qualificationType: createdEventRow.qualification_type,
-      requiredLeft: Number(createdEventRow.required_left),
-      requiredRight: Number(createdEventRow.required_right),
-      actualLeft: Number(createdEventRow.actual_left),
-      actualRight: Number(createdEventRow.actual_right),
-      consumedLeft: Number(createdEventRow.consumed_left),
-      consumedRight: Number(createdEventRow.consumed_right),
-      ruleVersion: Number(createdEventRow.rule_version),
-      rewardType: (createdEventRow.reward_type || 'USDT') as PromotionRewardType,
-      rewardUsd: Number(createdEventRow.reward_usd || 0),
-      rewardTitle: createdEventRow.reward_title || null,
-      rewardDescription: createdEventRow.reward_description || null,
-      rewardDisplayValueUsd: createdEventRow.reward_display_value_usd !== null && createdEventRow.reward_display_value_usd !== undefined ? Number(createdEventRow.reward_display_value_usd) : null,
-      qualifyingLeaderIds: createdEventRow.qualifying_leader_ids_json
-        ? JSON.parse(createdEventRow.qualifying_leader_ids_json)
-        : null,
-      status: 'COMPLETED',
-      completedAt: new Date(createdEventRow.completed_at).toISOString(),
-      createdAt: new Date(createdEventRow.created_at).toISOString(),
     };
 
     return {
-      promoted: true,
-      evaluatedRank: targetRule.rank_key,
-      previousRank: currentRank,
-      currentRank: targetRule.rank_key,
-      reason: 'PROMOTION_SUCCESS',
-      event: eventResult,
-      state: updatedState,
+      kind: 'PROMOTED' as const,
+      targetRule,
+      currentRank,
+      createdEventRow,
+      postCommitNotify,
     };
-  } catch (err) {
-    await db.query('ROLLBACK');
-    throw err;
+  });
+
+  if (txOutcome.kind === 'EARLY') {
+    const currentState = await getUserPromotionState(userId, db);
+    return {
+      promoted: false,
+      evaluatedRank: txOutcome.evaluatedRank,
+      previousRank: txOutcome.previousRank,
+      currentRank: txOutcome.reason === 'ALREADY_PROMOTED_CONCURRENTLY' ? currentState.currentRank : txOutcome.currentRank,
+      reason: txOutcome.reason,
+      event: null,
+      state: currentState,
+    };
   }
+
+  // Trigger Notification strictly post-commit (non-blocking)
+  void txOutcome.postCommitNotify().catch(() => {});
+
+  const { createdEventRow, targetRule, currentRank } = txOutcome;
+  const updatedState = await getUserPromotionState(userId, db);
+  const eventResult: UserPromotionEvent = {
+    id: createdEventRow.id,
+    publicPromotionId: createdEventRow.public_promotion_id,
+    userId: createdEventRow.user_id,
+    rankKey: createdEventRow.rank_key,
+    rankName: createdEventRow.rank_name,
+    rankOrder: Number(createdEventRow.rank_order),
+    previousRank: createdEventRow.previous_rank,
+    qualificationType: createdEventRow.qualification_type,
+    requiredLeft: Number(createdEventRow.required_left),
+    requiredRight: Number(createdEventRow.required_right),
+    actualLeft: Number(createdEventRow.actual_left),
+    actualRight: Number(createdEventRow.actual_right),
+    consumedLeft: Number(createdEventRow.consumed_left),
+    consumedRight: Number(createdEventRow.consumed_right),
+    ruleVersion: Number(createdEventRow.rule_version),
+    rewardType: (createdEventRow.reward_type || 'USDT') as PromotionRewardType,
+    rewardUsd: Number(createdEventRow.reward_usd || 0),
+    rewardTitle: createdEventRow.reward_title || null,
+    rewardDescription: createdEventRow.reward_description || null,
+    rewardDisplayValueUsd: createdEventRow.reward_display_value_usd !== null && createdEventRow.reward_display_value_usd !== undefined ? Number(createdEventRow.reward_display_value_usd) : null,
+    qualifyingLeaderIds: createdEventRow.qualifying_leader_ids_json
+      ? JSON.parse(createdEventRow.qualifying_leader_ids_json)
+      : null,
+    status: 'COMPLETED',
+    completedAt: new Date(createdEventRow.completed_at).toISOString(),
+    createdAt: new Date(createdEventRow.created_at).toISOString(),
+  };
+
+  return {
+    promoted: true,
+    evaluatedRank: targetRule.rank_key,
+    previousRank: currentRank,
+    currentRank: targetRule.rank_key,
+    reason: 'PROMOTION_SUCCESS',
+    event: eventResult,
+    state: updatedState,
+  };
 }
 
 // ============================================================================
@@ -1324,13 +1311,10 @@ export async function adminManualRankCorrection(
   const currentState = await getUserPromotionState(userId, db);
   const fromRank = currentState.currentRank;
 
-  await db.query('BEGIN');
-  try {
-    // Determine next rule
+  await db.transaction(async (trx) => {
     const nextRule = ladder.find((r) => r.rankOrder === targetRule.rankOrder + 1);
 
-    // Update state
-    await db.query(
+    await trx.query(
       `
       UPDATE user_promotion_states
       SET 
@@ -1352,8 +1336,7 @@ export async function adminManualRankCorrection(
       ]
     );
 
-    // Audit log
-    await db.query(
+    await trx.query(
       `
       INSERT INTO promotion_audit_logs (
         id, user_id, action, from_rank, to_rank, details_json, actor_type, actor_id, reason, created_at
@@ -1376,11 +1359,7 @@ export async function adminManualRankCorrection(
         reason,
       ]
     );
+  });
 
-    await db.query('COMMIT');
-    return await getUserPromotionState(userId, db);
-  } catch (err) {
-    await db.query('ROLLBACK');
-    throw err;
-  }
+  return await getUserPromotionState(userId, db);
 }

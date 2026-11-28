@@ -685,11 +685,11 @@ export async function reconcileAllUserBalances(dbClient?: DatabaseClient): Promi
  * - transactionCount
  * - breakdown by source type (referral, matching, promotion, nodeReward, deposit, swap)
  */
-export async function getWalletSummary(userId: string): Promise<WalletSummaryResponse> {
-  // Sync unposted earnings and deposits first
-  await syncUserLedger(userId);
+export async function getWalletSummary(userId: string, dbClient?: DatabaseClient): Promise<WalletSummaryResponse> {
+  const db = dbClient || (await getDb());
 
-  const db = await getDb();
+  // Sync unposted earnings and deposits first using the same connection/transaction
+  await syncUserLedger(userId, db);
 
   // Aggregate by entry_type and source_type for USD/USDT cash ledger
   const aggRes = await db.query<{
@@ -1165,8 +1165,8 @@ export async function executeEcosystemWalletTransfer(
     // Lock user row
     await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
 
-    // Check available balance in source vault
-    const walletSummary = await getWalletSummary(userId);
+    // Check available balance in source vault inside the same locked transaction
+    const walletSummary = await getWalletSummary(userId, trx);
     const available = fromVault === 'MAIN_WALLET' ? walletSummary.mainWalletBalance : walletSummary.availableBalance;
     if (available < amount) {
       throw new Error(`INSUFFICIENT_BALANCE: Available balance of $${available.toFixed(2)} USDT is insufficient for $${amount.toFixed(2)} USDT transfer.`);

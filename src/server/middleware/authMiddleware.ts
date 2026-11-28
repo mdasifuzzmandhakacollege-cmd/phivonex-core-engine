@@ -1,6 +1,11 @@
 import { Request, Response, NextFunction } from 'express';
+import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../db/db';
 import { hashToken } from '../utils/crypto';
+
+export type AdminAccessLevel = 'SUPER_ADMIN' | 'VIEW_ONLY' | null;
+
+export const PRIMARY_SUPER_ADMIN_EMAIL = 'phivonexcore@gmail.com';
 
 export interface AuthenticatedUser {
   id: string;
@@ -11,6 +16,7 @@ export interface AuthenticatedUser {
   country: string;
   status: string;
   role: string;
+  adminAccessLevel?: AdminAccessLevel;
   emailVerified: boolean;
   emailVerifiedAt: string | null;
   kycStatus?: 'UNVERIFIED' | 'PENDING' | 'VERIFIED' | 'REJECTED';
@@ -22,16 +28,62 @@ export interface AuthenticatedUser {
 
 export interface AuthRequest extends Request {
   user?: AuthenticatedUser;
+  adminAccessLevel?: AdminAccessLevel;
   sessionTokenHash?: string;
   sessionId?: string;
 }
 
 export const ADMIN_EMAILS = [
+  PRIMARY_SUPER_ADMIN_EMAIL,
   'md.asifuzzman.dhakacollege@gmail.com',
   'mdasifuzzman.official@gmail.com',
   'admin@phivonex.com',
   (process.env.ADMIN_EMAIL || '').toLowerCase().trim(),
 ].filter(Boolean);
+
+export const SESSION_COOKIE_NAME = 'phx_session';
+export const SESSION_DURATION_DAYS = 30;
+
+export function isHttpsRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https' || process.env.NODE_ENV === 'production';
+}
+
+function isCrossSitePreviewContext(req: Request): boolean {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  return (
+    secFetchDest === 'iframe' ||
+    secFetchSite === 'cross-site' ||
+    host.includes('usercontent.goog') ||
+    host.includes('aistudio.google.com')
+  );
+}
+
+export function buildSessionCookieOptions(req: Request, rememberMe = true): Record<string, any> {
+  const secure = isHttpsRequest(req);
+  const useCrossSite = secure && isCrossSitePreviewContext(req);
+  const maxAge = rememberMe ? SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000 : undefined;
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: useCrossSite ? 'none' : 'lax',
+    ...(useCrossSite ? { partitioned: true } : {}),
+    ...(maxAge !== undefined ? { maxAge } : {}),
+    path: '/',
+  };
+}
+
+export function setSessionCookie(req: Request, res: Response, rawToken: string, rememberMe = true): void {
+  res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, rememberMe));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const opts = buildSessionCookieOptions(req, false);
+  delete opts.maxAge;
+  res.clearCookie(SESSION_COOKIE_NAME, opts);
+}
 
 export function isUserAdmin(user?: { email?: string; role?: string; isAdmin?: boolean } | null): boolean {
   if (!user) return false;
@@ -40,6 +92,82 @@ export function isUserAdmin(user?: { email?: string; role?: string; isAdmin?: bo
   if (roleUpper === 'ADMIN' || roleUpper === 'SUPER_ADMIN') return true;
   if (user.email && ADMIN_EMAILS.includes(user.email.toLowerCase().trim())) return true;
   return false;
+}
+
+export function resolveAdminAccessLevel(
+  user?: { email?: string; role?: string; isAdmin?: boolean } | null
+): AdminAccessLevel {
+  if (!isUserAdmin(user)) return null;
+  const normalizedEmail = (user?.email || '').toLowerCase().trim();
+  if (normalizedEmail === PRIMARY_SUPER_ADMIN_EMAIL) {
+    return 'SUPER_ADMIN';
+  }
+  return 'VIEW_ONLY';
+}
+
+export function isReadOnlyAdminHttpMethod(method?: string): boolean {
+  const upper = (method || 'GET').toUpperCase();
+  return upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS';
+}
+
+export async function logBlockedReadOnlyMutation(
+  req: AuthRequest,
+  accessLevel: AdminAccessLevel
+): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.query(
+      `INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, CURRENT_TIMESTAMP)`,
+      [
+        `RBAC-${uuidv4()}`,
+        req.user?.id || null,
+        'BLOCKED_READ_ONLY_ADMIN_MUTATION',
+        'WARN',
+        JSON.stringify({
+          method: req.method,
+          path: req.originalUrl,
+          actorEmail: req.user?.email || null,
+          actorPublicId: req.user?.public_id || null,
+          adminAccessLevel: accessLevel,
+        }),
+      ]
+    );
+  } catch (err) {
+    console.warn('[RBAC Audit Log Notice] Failed to record blocked read-only mutation:', err);
+  }
+}
+
+function enforceAdminAccess(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (!isUserAdmin(req.user)) {
+    res.status(403).json({
+      error: 'FORBIDDEN',
+      message: 'Access denied. Administrative privileges required.',
+    });
+    return;
+  }
+
+  const accessLevel = resolveAdminAccessLevel(req.user);
+  req.adminAccessLevel = accessLevel;
+  if (req.user) {
+    req.user.adminAccessLevel = accessLevel;
+  }
+
+  if (isReadOnlyAdminHttpMethod(req.method)) {
+    return next();
+  }
+
+  if (accessLevel !== 'SUPER_ADMIN') {
+    logBlockedReadOnlyMutation(req, accessLevel).catch(() => {});
+    res.status(403).json({
+      success: false,
+      error: 'READ_ONLY_ADMIN_FORBIDDEN',
+      message: `View-Only Admin Access: Only the Primary Super Admin (${PRIMARY_SUPER_ADMIN_EMAIL}) can execute changes.`,
+    });
+    return;
+  }
+
+  return next();
 }
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
@@ -87,6 +215,9 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
     );
 
     if (sessionRes.rows.length === 0) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       res.status(401).json({
         error: 'UNAUTHORIZED',
         message: 'Invalid session token.',
@@ -101,6 +232,9 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
     const isExpired = new Date(row.expires_at).getTime() <= Date.now();
 
     if (isRevoked || isExpired) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       res.status(401).json({
         error: 'SESSION_EXPIRED',
         message: 'Session has expired or been revoked.',
@@ -140,6 +274,11 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       }
     }
 
+    const adminAccessLevel = resolveAdminAccessLevel({
+      email: row.email,
+      role: resolvedRole,
+    });
+
     req.user = {
       id: row.user_id,
       public_id: row.public_id,
@@ -149,6 +288,7 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       country: row.country,
       status: row.status,
       role: resolvedRole,
+      adminAccessLevel,
       emailVerified: !!row.email_verified_at,
       emailVerifiedAt: row.email_verified_at,
       kycStatus: row.kyc_status || 'UNVERIFIED',
@@ -157,6 +297,7 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       created_at: row.created_at,
       last_login_at: row.last_login_at,
     };
+    req.adminAccessLevel = adminAccessLevel;
     req.sessionId = row.session_id;
     req.sessionTokenHash = tokenHash;
 
@@ -172,39 +313,27 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
 
 /**
  * requireAdmin
- * Strict administrative authorization middleware.
- * Ensures normal authenticated users CANNOT execute administrative endpoints.
+ * Strict two-tier administrative authorization middleware (SUPER_ADMIN vs VIEW_ONLY).
+ * Normal users receive 403 FORBIDDEN; VIEW_ONLY admins may perform read-only methods
+ * (GET/HEAD/OPTIONS) and receive 403 READ_ONLY_ADMIN_FORBIDDEN on mutations.
  */
 export async function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   const adminKey = req.headers['x-admin-key'];
   const expectedKey = process.env.ADMIN_API_KEY;
 
   if (adminKey && expectedKey && adminKey === expectedKey) {
+    req.adminAccessLevel = 'SUPER_ADMIN';
     return next();
   }
 
   // If already authenticated by preceding auth middleware
   if (req.user) {
-    if (isUserAdmin(req.user)) {
-      return next();
-    }
-    res.status(403).json({
-      error: 'FORBIDDEN',
-      message: 'Access denied. Administrative privileges required.',
-    });
-    return;
+    return enforceAdminAccess(req, res, next);
   }
 
-  // Otherwise, enforce session auth and verify ADMIN role
+  // Otherwise, enforce session auth and verify ADMIN role + tier
   await requireAuth(req, res, () => {
-    if (isUserAdmin(req.user)) {
-      return next();
-    }
-
-    res.status(403).json({
-      error: 'FORBIDDEN',
-      message: 'Access denied. Administrative privileges required.',
-    });
+    enforceAdminAccess(req, res, next);
   });
 }
 
@@ -254,6 +383,8 @@ export async function optionalAuth(req: AuthRequest, _res: Response, next: NextF
       const isRevoked = !!row.revoked_at;
       const isExpired = new Date(row.expires_at).getTime() <= Date.now();
       if (!isRevoked && !isExpired && row.status === 'ACTIVE') {
+        const resolvedRole = isUserAdmin({ email: row.email, role: row.role }) ? 'ADMIN' : (row.role || 'USER');
+        const adminAccessLevel = resolveAdminAccessLevel({ email: row.email, role: resolvedRole });
         req.user = {
           id: row.user_id,
           public_id: row.public_id,
@@ -262,10 +393,12 @@ export async function optionalAuth(req: AuthRequest, _res: Response, next: NextF
           phone: row.phone,
           country: row.country,
           status: row.status,
-          role: row.role || 'USER',
+          role: resolvedRole,
+          adminAccessLevel,
           emailVerified: !!row.email_verified_at,
           emailVerifiedAt: row.email_verified_at,
         };
+        req.adminAccessLevel = adminAccessLevel;
       }
     }
   } catch {
@@ -274,4 +407,5 @@ export async function optionalAuth(req: AuthRequest, _res: Response, next: NextF
 
   next();
 }
+
 

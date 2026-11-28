@@ -48,6 +48,7 @@ export interface PromotionalOffer {
 
 interface OffersManagementProps {
   adminEmail?: string;
+  isReadOnlyAdmin?: boolean;
   onLogAction?: (action: string, targetType: string, targetId: string, details: string) => void;
 }
 
@@ -70,7 +71,7 @@ const PRESET_BANNERS = [
   }
 ];
 
-export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, onLogAction }) => {
+export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, isReadOnlyAdmin = false, onLogAction }) => {
   const [offers, setOffers] = useState<PromotionalOffer[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -145,6 +146,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   }, [fetchOffers]);
 
   const openCreateModal = () => {
+    if (isReadOnlyAdmin) return;
     setEditingOffer(null);
     setFormData({
       title: 'Buy 1 Genesis Node, Get 1 Free Promo Node (BOGO)',
@@ -170,6 +172,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   };
 
   const openEditModal = (offer: PromotionalOffer) => {
+    if (isReadOnlyAdmin) return;
     setEditingOffer(offer);
     setFormData({
       title: offer.title,
@@ -196,6 +199,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
 
   const handleSaveOffer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAdmin) return;
     try {
       setSaving(true);
       setFeedback(null);
@@ -267,6 +271,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   };
 
   const handleToggleStatus = async (offer: PromotionalOffer) => {
+    if (isReadOnlyAdmin) return;
     try {
       const nextStatus = offer.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
       const res = await fetch(`/api/promotions/admin/offers/${offer.id}`, {
@@ -304,6 +309,7 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   };
 
   const handleDeleteOffer = async (id: string) => {
+    if (isReadOnlyAdmin) return;
     try {
       setDeleting(true);
       const res = await fetch(`/api/promotions/admin/offers/${id}`, {
@@ -360,7 +366,9 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
           </button>
           <button
             onClick={openCreateModal}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-purple-600/20"
+            disabled={isReadOnlyAdmin}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-purple-600/20 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Plus className="w-4 h-4" />
             Create New Offer
@@ -406,7 +414,9 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
           </p>
           <button
             onClick={openCreateModal}
-            className="mt-4 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold inline-flex items-center gap-2"
+            disabled={isReadOnlyAdmin}
+            title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+            className="mt-4 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Plus className="w-4 h-4" /> Create BOGO Offer
           </button>
@@ -510,7 +520,9 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                 <div className="p-4 bg-slate-950/40 border-t border-slate-800/60 flex items-center justify-between gap-2">
                   <button
                     onClick={() => handleToggleStatus(offer)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    disabled={isReadOnlyAdmin}
+                    title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       isActive
                         ? 'bg-amber-950/30 border-amber-800/40 text-amber-300 hover:bg-amber-900/40'
                         : 'bg-emerald-950/30 border-emerald-800/40 text-emerald-300 hover:bg-emerald-900/40'
@@ -522,8 +534,9 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => openEditModal(offer)}
-                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-                      title="Edit Offer"
+                      disabled={isReadOnlyAdmin}
+                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Edit Offer'}
                     >
                       <Edit2 className="w-3.5 h-3.5" />
                     </button>
@@ -531,8 +544,8 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => handleDeleteOffer(offer.id)}
-                          disabled={deleting}
-                          className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold"
+                          disabled={isReadOnlyAdmin || deleting}
+                          className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Confirm
                         </button>
@@ -545,9 +558,10 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                       </div>
                     ) : (
                       <button
-                        onClick={() => setDeleteConfirmId(offer.id)}
-                        className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 border border-rose-800/40"
-                        title="Delete Offer"
+                        onClick={() => !isReadOnlyAdmin && setDeleteConfirmId(offer.id)}
+                        disabled={isReadOnlyAdmin}
+                        className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 border border-rose-800/40 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Delete Offer'}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -837,8 +851,9 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
-                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-semibold shadow-lg shadow-purple-600/20 flex items-center gap-2"
+                  disabled={isReadOnlyAdmin || saving}
+                  title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
+                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-semibold shadow-lg shadow-purple-600/20 flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {saving ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                   {editingOffer ? 'Save Changes' : 'Create Offer'}
