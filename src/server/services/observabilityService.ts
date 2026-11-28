@@ -102,9 +102,9 @@ export async function checkEpochFreshness(): Promise<{
   try {
     const db = await getDb();
     const res = await db.query(
-      `SELECT product_type, MAX(epoch_date) AS last_epoch_date, MAX(created_at) AS last_settled_at
+      `SELECT source_product_type AS product_type, MAX(epoch_date) AS last_epoch_date, MAX(created_at) AS last_settled_at
        FROM unilevel_yield_events
-       GROUP BY product_type`
+       GROUP BY source_product_type`
     );
 
     const productStatuses: Record<string, any> = {};

@@ -441,16 +441,15 @@ router.post('/register/complete', registrationLimiter, async (req: Request, res:
     // Delete the pending registration record (single-use session completed!)
     await db.query(`DELETE FROM pending_registrations WHERE email = $1`, [normalizedEmail]);
 
-    // 7. Create Session
+    // 7. Create 30-day persistent session
     const rawSessionToken = generateRandomToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000);
     const userAgent = req.headers['user-agent'] || '';
 
     await db.query(
       `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [uuidv4(), userId, sessionTokenHash, userAgent, sessionExpiresAt]
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [uuidv4(), userId, sessionTokenHash, userAgent]
     );
 
     // 8. Record security audit event
@@ -638,16 +637,15 @@ router.post('/register', registrationLimiter, async (req: Request, res: Response
       [userId]
     );
 
-    // 8. Create session
+    // 8. Create 30-day persistent session
     const rawSessionToken = generateRandomToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000);
     const userAgent = req.headers['user-agent'] || '';
 
     await db.query(
       `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [uuidv4(), userId, sessionTokenHash, userAgent, sessionExpiresAt]
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [uuidv4(), userId, sessionTokenHash, userAgent]
     );
 
     // 9. Record security audit event
@@ -800,16 +798,15 @@ router.post('/google', authLimiter, async (req: Request, res: Response): Promise
       };
     }
 
-    // Create session
+    // Create 30-day persistent session
     const rawSessionToken = generateRandomToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000);
     const userAgent = req.headers['user-agent'] || '';
 
     await db.query(
       `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [uuidv4(), userId, sessionTokenHash, userAgent, sessionExpiresAt]
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [uuidv4(), userId, sessionTokenHash, userAgent]
     );
 
     // Sync to Firestore
@@ -1042,17 +1039,15 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
       // Update last_login_at asynchronously so login never blocks on concurrent user-row updates
       db.query(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1`, [user.id]).catch(() => {});
 
-      // Create session
-      const durationDays = rememberMe ? SESSION_DURATION_DAYS : 1;
+      // Create 30-day persistent session
       const rawSessionToken = generateRandomToken(32);
       const sessionTokenHash = hashToken(rawSessionToken);
-      const sessionExpiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
       const userAgent = (req.headers['user-agent'] || '').slice(0, 500);
 
       await db.query(
         `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-        [uuidv4(), user.id, sessionTokenHash, userAgent, sessionExpiresAt]
+         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+        [uuidv4(), user.id, sessionTokenHash, userAgent]
       );
 
       // Record login security event
@@ -1063,7 +1058,7 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
         userAgent,
       }).catch(() => {});
 
-      setSessionCookie(req, res, rawSessionToken, rememberMe);
+      setSessionCookie(req, res, rawSessionToken, true);
 
       const loginUserIsAdmin = isUserAdmin({ email: user.email, role: user.role });
       const loginResolvedRole = loginUserIsAdmin ? 'ADMIN' : (user.role || 'USER');

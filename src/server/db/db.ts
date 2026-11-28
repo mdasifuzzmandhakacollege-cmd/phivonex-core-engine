@@ -33,7 +33,8 @@ export function getEffectiveDatabaseUrl(): string | undefined {
     return undefined;
   }
   if (process.env.DATABASE_URL?.trim()) {
-    return process.env.DATABASE_URL.trim();
+    // Strip accidental surrounding quotes from Secret Manager / CI env values
+    return process.env.DATABASE_URL.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
   }
   if (process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME) {
     const isUnix = process.env.SQL_HOST.startsWith('/');
@@ -68,36 +69,67 @@ export async function getDb(): Promise<DatabaseClient> {
         (process.env.APP_ENV || '').toLowerCase() === 'production' ||
         (process.env.NODE_ENV || '').toLowerCase() === 'production';
       const databaseUrl = getEffectiveDatabaseUrl();
+      const hasValidPostgresUrl = Boolean(
+        databaseUrl &&
+        !databaseUrl.includes('placeholder') &&
+        !databaseUrl.includes('YOUR_') &&
+        (databaseUrl.startsWith('postgres://') || databaseUrl.startsWith('postgresql://'))
+      );
 
-      if (isProduction && (!databaseUrl || databaseUrl.includes('placeholder') || databaseUrl.includes('YOUR_'))) {
-        throw new Error('[DB Fatal Error] DATABASE_URL is strictly required in production mode. Refusing to start with volatile fallback.');
+      if (isProduction && !hasValidPostgresUrl) {
+        throw new Error(
+          '[DB Fatal Error] A valid PostgreSQL DATABASE_URL (postgres:// or postgresql://) is strictly required in production mode. Refusing to start with volatile PGlite fallback.'
+        );
       }
 
       let client: DatabaseClient | null = null;
 
       // 1. Try external PostgreSQL connection if DATABASE_URL is configured
-      if (
-        databaseUrl &&
-        !databaseUrl.includes('placeholder') &&
-        !databaseUrl.includes('YOUR_') &&
-        (databaseUrl.startsWith('postgres://') || databaseUrl.startsWith('postgresql://'))
-      ) {
+      if (hasValidPostgresUrl && databaseUrl) {
         try {
+          let parsedUrl: URL | null = null;
+          let socketHostParam = '';
           let safeHost = 'localhost';
-          let safeDbName = 'unknown';
+          let safeDbName = 'postgres';
+          let sslModeParam = '';
+
           try {
-            const parsedUrl = new URL(databaseUrl);
-            safeHost = parsedUrl.hostname || 'unix-socket';
-            safeDbName = parsedUrl.pathname ? parsedUrl.pathname.replace(/^\//, '') : 'default';
+            parsedUrl = new URL(databaseUrl);
+            socketHostParam = (parsedUrl.searchParams.get('host') || '').trim();
+            sslModeParam = (parsedUrl.searchParams.get('sslmode') || '').trim().toLowerCase();
+            safeDbName = (parsedUrl.pathname ? parsedUrl.pathname.replace(/^\//, '') : 'postgres') || 'postgres';
           } catch {
-            safeHost = 'custom-connection';
+            parsedUrl = null;
           }
-          console.log(`[DB Identity] Engine: PostgreSQL (Cloud SQL) | Host: ${safeHost} | Database: ${safeDbName}`);
-          const isUnixSocket = databaseUrl.includes('host=/') || databaseUrl.includes('host=%2F') || databaseUrl.startsWith('/');
-          let pool: Pool | null = null;
-          let activeSslOption: false | { rejectUnauthorized: boolean } = isUnixSocket
+
+          const isUnixSocket = Boolean(
+            socketHostParam.startsWith('/') ||
+            databaseUrl.includes('/cloudsql/') ||
+            databaseUrl.includes('host=/') ||
+            databaseUrl.includes('host=%2F') ||
+            databaseUrl.startsWith('/')
+          );
+
+          if (isUnixSocket) {
+            safeHost = socketHostParam || '/cloudsql/...';
+          } else if (parsedUrl?.hostname) {
+            safeHost = parsedUrl.hostname;
+          } else {
+            safeHost = 'custom-tcp-host';
+          }
+
+          const preferredSsl: false | { rejectUnauthorized: boolean } = isUnixSocket
+            ? false
+            : sslModeParam === 'disable'
             ? false
             : { rejectUnauthorized: false };
+
+          console.log(
+            `[DB Identity] Engine: PostgreSQL (Cloud SQL) | Mode: ${isUnixSocket ? 'unix_socket' : 'tcp'} | Host: ${safeHost} | Database: ${safeDbName} | SSL: ${preferredSsl ? 'enabled' : 'disabled'}`
+          );
+
+          let pool: Pool | null = null;
+          let activeSslOption: false | { rejectUnauthorized: boolean } = preferredSsl;
           const poolConfig = {
             connectionTimeoutMillis: 10000,
             idleTimeoutMillis: 30000,
@@ -112,30 +144,38 @@ export async function getDb(): Promise<DatabaseClient> {
 
           const buildPgPool = (sslOption: false | { rejectUnauthorized: boolean }): Pool => {
             if (isUnixSocket) {
+              if (parsedUrl && socketHostParam.startsWith('/')) {
+                return new Pool({
+                  host: socketHostParam,
+                  user: decodeURIComponent(parsedUrl.username || ''),
+                  password: decodeURIComponent(parsedUrl.password || ''),
+                  database: safeDbName,
+                  ssl: false,
+                  ...poolConfig,
+                });
+              }
               return new Pool({
                 connectionString: databaseUrl,
                 ssl: false,
                 ...poolConfig,
               });
             }
-            try {
-              const url = new URL(databaseUrl);
+            if (parsedUrl) {
               return new Pool({
-                host: url.hostname,
-                port: parseInt(url.port || '5432', 10),
-                user: decodeURIComponent(url.username),
-                password: decodeURIComponent(url.password),
-                database: (url.pathname ? url.pathname.replace(/^\//, '') : 'postgres') || 'postgres',
-                ssl: sslOption,
-                ...poolConfig,
-              });
-            } catch {
-              return new Pool({
-                connectionString: databaseUrl,
+                host: parsedUrl.hostname,
+                port: parseInt(parsedUrl.port || '5432', 10),
+                user: decodeURIComponent(parsedUrl.username || ''),
+                password: decodeURIComponent(parsedUrl.password || ''),
+                database: safeDbName,
                 ssl: sslOption,
                 ...poolConfig,
               });
             }
+            return new Pool({
+              connectionString: databaseUrl,
+              ssl: sslOption,
+              ...poolConfig,
+            });
           };
 
           const probePool = async (candidate: Pool): Promise<void> => {
@@ -149,19 +189,6 @@ export async function getDb(): Promise<DatabaseClient> {
               ),
             ]);
           };
-
-          let preferredSsl: false | { rejectUnauthorized: boolean } = isUnixSocket
-            ? false
-            : { rejectUnauthorized: false };
-          try {
-            const parsedForSsl = new URL(databaseUrl);
-            const sslMode = (parsedForSsl.searchParams.get('sslmode') || '').toLowerCase();
-            if (sslMode === 'disable') {
-              preferredSsl = false;
-            }
-          } catch {
-            // keep default preferredSsl
-          }
 
           let lastConnectErr: any = null;
           const sslCandidates: Array<false | { rejectUnauthorized: boolean }> = isUnixSocket

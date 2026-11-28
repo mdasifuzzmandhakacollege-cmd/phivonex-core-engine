@@ -42,8 +42,9 @@ export function validateProductionConfig(): void {
 
   const missingOrInvalid: string[] = [];
 
-  // 1. Validate DATABASE_URL (Optional: if provided, validate postgres syntax; otherwise warn and fallback to PGlite)
-  const databaseUrl = process.env.DATABASE_URL?.trim();
+  // 1. Validate DATABASE_URL (Mandatory valid PostgreSQL connection string in production)
+  const rawDbUrl = process.env.DATABASE_URL?.trim();
+  const databaseUrl = rawDbUrl ? rawDbUrl.replace(/^(['"])(.*)\1$/, '$2').trim() : '';
   if (databaseUrl) {
     if (
       databaseUrl.includes('placeholder') ||
@@ -53,7 +54,7 @@ export function validateProductionConfig(): void {
       missingOrInvalid.push('DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://');
     }
   } else {
-    console.log('[IntegrationConfig] DATABASE_URL not set in environment. Running with embedded storage fallback.');
+    missingOrInvalid.push('DATABASE_URL is required in production mode (Cloud SQL PostgreSQL)');
   }
 
   // 2. Validate DEPOSIT_ADDRESS_XPUB (Optional if using direct Treasury deposits, must be valid if provided)

@@ -55,15 +55,21 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const schemaReady = missingTables.length === 0;
+    const poolStats = getDbPoolStats();
+    const isProduction =
+      (process.env.APP_ENV || '').toLowerCase() === 'production' ||
+      (process.env.NODE_ENV || '').toLowerCase() === 'production';
+    const isVolatileInProd = isProduction && poolStats.engine !== 'pg';
+    const schemaReady = missingTables.length === 0 && !isVolatileInProd;
 
     res.status(schemaReady ? 200 : 503).json({
       status: schemaReady ? 'healthy' : 'degraded',
       service: 'PHIVONEX Core Engine',
-      database: 'connected',
+      database: isVolatileInProd ? 'volatile_pglite_blocked' : 'connected',
       schemaReady,
       ...(missingTables.length > 0 ? { missingTables } : {}),
-      pool: getDbPoolStats(),
+      ...(isVolatileInProd ? { error: 'PRODUCTION_PGLITE_FORBIDDEN' } : {}),
+      pool: poolStats,
       latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),

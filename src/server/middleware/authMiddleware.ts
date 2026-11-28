@@ -43,10 +43,15 @@ export const ADMIN_EMAILS = [
 
 export const SESSION_COOKIE_NAME = 'phx_session';
 export const SESSION_DURATION_DAYS = 30;
+export const SESSION_DURATION_MS = SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000;
+export const SLIDING_RENEWAL_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
 
 export function isHttpsRequest(req: Request): boolean {
   const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return req.secure || proto === 'https' || process.env.NODE_ENV === 'production';
+  const isProdEnv =
+    (process.env.NODE_ENV || '').toLowerCase() === 'production' ||
+    (process.env.APP_ENV || '').toLowerCase() === 'production';
+  return req.secure || proto === 'https' || isProdEnv;
 }
 
 function isCrossSitePreviewContext(req: Request): boolean {
@@ -61,27 +66,31 @@ function isCrossSitePreviewContext(req: Request): boolean {
   );
 }
 
-export function buildSessionCookieOptions(req: Request, rememberMe = true): Record<string, any> {
+export function buildSessionCookieOptions(req: Request, persistent = true): Record<string, any> {
   const secure = isHttpsRequest(req);
   const useCrossSite = secure && isCrossSitePreviewContext(req);
-  const maxAge = rememberMe ? SESSION_DURATION_DAYS * 24 * 60 * 60 * 1000 : undefined;
-  return {
+  const options: Record<string, any> = {
     httpOnly: true,
     secure,
     sameSite: useCrossSite ? 'none' : 'lax',
     ...(useCrossSite ? { partitioned: true } : {}),
-    ...(maxAge !== undefined ? { maxAge } : {}),
     path: '/',
   };
+  if (persistent) {
+    options.maxAge = SESSION_DURATION_MS;
+    options.expires = new Date(Date.now() + SESSION_DURATION_MS);
+  }
+  return options;
 }
 
-export function setSessionCookie(req: Request, res: Response, rawToken: string, rememberMe = true): void {
-  res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, rememberMe));
+export function setSessionCookie(req: Request, res: Response, rawToken: string, persistent = true): void {
+  res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, persistent));
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
   const opts = buildSessionCookieOptions(req, false);
   delete opts.maxAge;
+  delete opts.expires;
   res.clearCookie(SESSION_COOKIE_NAME, opts);
 }
 
@@ -259,8 +268,23 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       return;
     }
 
-    // Update last_used_at timestamp asynchronously
-    db.query(`UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, [tokenHash]).catch(console.error);
+    // Sliding session renewal: if < 15 days remain, extend DB expires_at by 30 days and refresh cookie Max-Age
+    const remainingMs = new Date(row.expires_at).getTime() - Date.now();
+    if (remainingMs < SLIDING_RENEWAL_THRESHOLD_MS) {
+      db.query(
+        `UPDATE sessions
+         SET expires_at = NOW() + INTERVAL '30 days',
+             last_used_at = CURRENT_TIMESTAMP
+         WHERE token_hash = $1`,
+        [tokenHash]
+      ).catch(console.error);
+      if (req.cookies?.phx_session) {
+        setSessionCookie(req, res, token, true);
+      }
+    } else {
+      // Update last_used_at timestamp asynchronously
+      db.query(`UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, [tokenHash]).catch(console.error);
+    }
 
     let resolvedRole = row.role || 'USER';
     const emailLower = (row.email || '').toLowerCase().trim();

@@ -1,4 +1,4 @@
-import { getDb, DatabaseClient } from '../db/db';
+import { getDb, getDbPoolStats, DatabaseClient } from '../db/db';
 
 export interface LedgerSyncDiagnosticReport {
   status: 'synchronized' | 'warning' | 'error';
@@ -100,7 +100,7 @@ export async function verifyLedgerSynchronization(): Promise<LedgerSyncDiagnosti
     return {
       status: missingTables.length === 0 ? 'synchronized' : 'warning',
       timestamp,
-      databaseEngine: process.env.DATABASE_URL ? 'PostgreSQL (Cloud SQL)' : 'Embedded PGlite (Persistent)',
+      databaseEngine: getDbPoolStats().engine === 'pg' ? 'PostgreSQL (Cloud SQL)' : 'Embedded PGlite (Volatile Fallback)',
       metrics: {
         totalUsers,
         totalNodes,

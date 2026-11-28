@@ -1290,12 +1290,8 @@ adminRouter.post('/users/:userId/impersonate', async (req: AuthRequest, res: Res
       ipAddress: (req.headers['x-forwarded-for'] as string) || req.ip,
     });
 
-    res.cookie('phx_session', rawSessionToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 24 * 60 * 60 * 1000,
-    });
+    const { setSessionCookie } = await import('../middleware/authMiddleware');
+    setSessionCookie(req, res, rawSessionToken, true);
 
     return res.status(200).json({
       success: true,

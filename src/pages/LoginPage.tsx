@@ -82,9 +82,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
 
       setLoginSuccessNotice(true);
-      setTimeout(() => {
-        onNavigate('/app');
-      }, 1200);
+      onNavigate('/app');
     } catch (err: any) {
       setErrors((prev) => ({ ...prev, general: err.message || 'Invalid email or password.' }));
     } finally {
@@ -361,9 +359,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                       setIsSubmitting(true);
                       await loginWithGoogle();
                       setLoginSuccessNotice(true);
-                      setTimeout(() => {
-                        onNavigate('/app');
-                      }, 1000);
+                      onNavigate('/app');
                     } catch (err: any) {
                       setErrors((prev) => ({ ...prev, general: err.message || 'Google sign-in failed' }));
                     } finally {

@@ -38,6 +38,7 @@ export interface ReferralDetails {
 
 interface AuthContextType {
   user: UserProfile | null;
+  isAuthenticated: boolean;
   loading: boolean;
   register: (data: {
     fullName: string;
@@ -86,11 +87,25 @@ export async function fetchJsonWithRetry(
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
+    const externalSignal = init.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(url, { ...init, signal: controller.signal });
+      const res = await fetch(url, {
+        ...init,
+        credentials: init.credentials ?? 'include',
+        signal: controller.signal,
+      });
       const rawText = await res.text();
       clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       let parsed: any = null;
       let isJson = false;
 
@@ -160,11 +175,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const refreshInFlightRef = useRef(false);
+  const authEpochRef = useRef(0);
+  const meAbortRef = useRef<AbortController | null>(null);
+  const lastAuthMutationAtRef = useRef(0);
+  const lastMeCheckAtRef = useRef(0);
+
+  const settleAuthenticatedUser = useCallback((nextUser: UserProfile) => {
+    authEpochRef.current += 1;
+    lastAuthMutationAtRef.current = Date.now();
+    if (meAbortRef.current) {
+      meAbortRef.current.abort();
+      meAbortRef.current = null;
+    }
+    refreshInFlightRef.current = false;
+    setUser(nextUser);
+    setLoading(false);
+  }, []);
 
   // Fetch current authenticated user from session (/api/auth/me)
   const refreshUser = useCallback(async () => {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
+    const requestEpoch = authEpochRef.current;
+    const controller = new AbortController();
+    meAbortRef.current = controller;
+    lastMeCheckAtRef.current = Date.now();
+
     try {
       const { res, data, isGatewayError } = await fetchJsonWithRetry(
         '/api/auth/me',
@@ -172,24 +208,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           method: 'GET',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
+          signal: controller.signal,
         },
         0,
         8000
       );
 
-      if (res.ok && !isGatewayError) {
+      // Discard stale pre-login/pre-logout /api/auth/me responses so they can NEVER overwrite newer auth state
+      if (requestEpoch !== authEpochRef.current) {
+        return;
+      }
+
+      if (res.ok && !isGatewayError && (data.user || data?.id)) {
         setUser(data.user || data);
-      } else if (res.status === 401 || res.status === 403) {
-        setUser(null);
-      } else if (!isGatewayError) {
+      } else if (res.status === 401) {
+        // ONLY clear session when the backend explicitly rejects the session with HTTP 401
         setUser(null);
       }
-    } catch (err) {
-      console.warn('[AuthContext] /api/auth/me check failed:', err);
-      setUser(null);
+      // Transient 500/502/503/504 or gateway errors preserve the existing user state
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.warn('[AuthContext] /api/auth/me transient error (session preserved):', err);
+      }
     } finally {
+      if (meAbortRef.current === controller) {
+        meAbortRef.current = null;
+      }
       refreshInFlightRef.current = false;
-      setLoading(false);
+      if (requestEpoch === authEpochRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -214,9 +262,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
-        refreshUser();
-      }
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastAuthMutationAtRef.current < 5000) return;
+      if (now - lastMeCheckAtRef.current < 15000) return;
+      refreshUser();
     };
 
     window.addEventListener('phivonex:profile-updated', handleProfileUpdate);
@@ -317,7 +367,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(errMessage);
     }
 
-    setUser(result.user);
+    settleAuthenticatedUser(result.user);
     return result.user;
   };
 
@@ -328,6 +378,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     rememberMe?: boolean;
     captchaToken?: string;
   }): Promise<UserProfile> => {
+    // Cancel any in-flight pre-login /api/auth/me probe immediately
+    authEpochRef.current += 1;
+    if (meAbortRef.current) {
+      meAbortRef.current.abort();
+      meAbortRef.current = null;
+    }
+    refreshInFlightRef.current = false;
+
     const normalizedIdentifier = String(data.identifier || '').trim();
     const { res, data: result } = await fetchJsonWithRetry('/api/auth/login', {
       method: 'POST',
@@ -335,6 +393,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       credentials: 'include',
       body: JSON.stringify({
         ...data,
+        rememberMe: data.rememberMe ?? true,
         identifier: normalizedIdentifier.includes('@') ? normalizedIdentifier.toLowerCase() : normalizedIdentifier,
       }),
     });
@@ -344,8 +403,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(errMessage);
     }
 
-    setUser(result.user);
-    setLoading(false);
+    settleAuthenticatedUser(result.user);
     return result.user;
   };
 
@@ -401,7 +459,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn('[Firestore] Sync note:', e);
       }
 
-      setUser(result.user);
+      settleAuthenticatedUser(result.user);
       return result.user;
     } catch (err: any) {
       console.error('[Google Auth] Sign-in error:', err);
@@ -411,6 +469,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // 4. Logout
   const logout = async (): Promise<void> => {
+    authEpochRef.current += 1;
+    lastAuthMutationAtRef.current = Date.now();
+    if (meAbortRef.current) {
+      meAbortRef.current.abort();
+      meAbortRef.current = null;
+    }
+    refreshInFlightRef.current = false;
+
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -424,6 +490,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await fbSignOut(auth);
       } catch {}
       setUser(null);
+      setLoading(false);
     }
   };
 
@@ -497,6 +564,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <AuthContext.Provider
       value={{
         user,
+        isAuthenticated: Boolean(user),
         loading,
         register,
         login,
