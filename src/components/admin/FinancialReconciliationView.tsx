@@ -16,6 +16,7 @@ import {
   Filter,
   Inbox
 } from 'lucide-react';
+import { notifySessionExpired } from '../../context/AuthContext';
 
 interface ReconciliationRunSummary {
   id: string;
@@ -80,13 +81,17 @@ export const FinancialReconciliationView: React.FC<FinancialReconciliationViewPr
     setLoading(true);
     setError(null);
     try {
-      const runRes = await fetch('/api/admin/reconciliation/latest');
+      const runRes = await fetch('/api/admin/reconciliation/latest', { credentials: 'include' });
+      if (runRes.status === 401) {
+        notifySessionExpired();
+        throw new Error('Your session expired or the database was switched. Please sign in again.');
+      }
       if (runRes.ok) {
         const runData = await runRes.json();
         setLatestRun(runData.run || null);
 
         if (runData.run) {
-          const issuesRes = await fetch(`/api/admin/reconciliation/issues?runId=${runData.run.id}&limit=100`);
+          const issuesRes = await fetch(`/api/admin/reconciliation/issues?runId=${runData.run.id}&limit=100`, { credentials: 'include' });
           if (issuesRes.ok) {
             const issuesData = await issuesRes.json();
             setIssues(issuesData.issues || []);
@@ -97,7 +102,7 @@ export const FinancialReconciliationView: React.FC<FinancialReconciliationViewPr
       }
     } catch (err: any) {
       console.error('[FinancialReconciliation] Error loading data:', err);
-      setError('Unable to load reconciliation logs. Ensure admin permissions.');
+      setError(err?.message || 'Unable to load reconciliation logs. Ensure admin permissions.');
     } finally {
       setLoading(false);
     }
@@ -112,7 +117,11 @@ export const FinancialReconciliationView: React.FC<FinancialReconciliationViewPr
     setRunning(true);
     setError(null);
     try {
-      const res = await fetch('/api/admin/reconciliation/run', { method: 'POST' });
+      const res = await fetch('/api/admin/reconciliation/run', { method: 'POST', credentials: 'include' });
+      if (res.status === 401) {
+        notifySessionExpired();
+        throw new Error('Your session expired. Please sign in again.');
+      }
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.message || 'Execution failed');
@@ -121,7 +130,7 @@ export const FinancialReconciliationView: React.FC<FinancialReconciliationViewPr
       setLatestRun(data.run);
 
       // Fetch issues for the new run
-      const issuesRes = await fetch(`/api/admin/reconciliation/issues?runId=${data.run.id}&limit=100`);
+      const issuesRes = await fetch(`/api/admin/reconciliation/issues?runId=${data.run.id}&limit=100`, { credentials: 'include' });
       if (issuesRes.ok) {
         const issuesData = await issuesRes.json();
         setIssues(issuesData.issues || []);

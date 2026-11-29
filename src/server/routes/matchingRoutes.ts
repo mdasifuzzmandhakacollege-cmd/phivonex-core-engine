@@ -1,5 +1,5 @@
 import { Router, Response } from 'express';
-import { requireAuth, AuthRequest } from '../middleware/authMiddleware';
+import { requireAuth, requireAdmin, AuthRequest } from '../middleware/authMiddleware';
 import {
   getUserMatchingSummary,
   getUserMatchingHistory,
@@ -55,10 +55,10 @@ router.get('/history', requireAuth, async (req: AuthRequest, res: Response): Pro
 
 /**
  * POST /api/matching/settle-cycle
- * Operational/testing endpoint to trigger a settlement cycle for a specified business date
+ * Admin-only operational endpoint to trigger a settlement cycle for a specified business date
  * (or previous date by default).
  */
-router.post('/settle-cycle', requireAuth, async (req: AuthRequest, res: Response): Promise<void> => {
+router.post('/settle-cycle', requireAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { businessDate } = req.body || {};
     const result = await runDailyMatchingSettlementCycle(businessDate);

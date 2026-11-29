@@ -1,6 +1,6 @@
-import { Router, Response } from 'express';
+import express, { Router, Response } from 'express';
 import { getDb } from '../db/db';
-import { requireAdmin, AuthRequest } from '../middleware/authMiddleware';
+import { requireAdmin, requireSuperAdmin, AuthRequest } from '../middleware/authMiddleware';
 import { adminFinancialLimiter } from '../middleware/rateLimiter';
 import {
   getAdminSummaryMetrics,
@@ -58,6 +58,10 @@ import {
   seedGenealogyNetworkTree,
   getAffiliateMasterMapStatus,
 } from '../services/genealogySeedService';
+import {
+  exportDatabaseSnapshot,
+  importDatabaseSnapshot,
+} from '../services/databaseSnapshotService';
 
 export const adminRouter = Router();
 
@@ -105,6 +109,69 @@ adminRouter.get('/diagnostics/cloudsql', async (req: AuthRequest, res: Response)
     });
   }
 });
+
+/**
+ * GET /api/admin/database/snapshot-export
+ * Strictly SUPER_ADMIN-only (phivonexcore@gmail.com) endpoint exporting a full
+ * FK-ordered JSON snapshot of PostgreSQL domain data (excluding volatile session/token tables).
+ */
+adminRouter.get('/database/snapshot-export', requireSuperAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const snapshot = await exportDatabaseSnapshot({
+      id: req.user?.id || null,
+      publicId: req.user?.public_id || null,
+      email: req.user?.email || 'ADMIN_KEY',
+    });
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="phivonex-db-snapshot-${stamp}.json"`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(JSON.stringify(snapshot));
+  } catch (err: any) {
+    console.error('[Admin API] Database snapshot export failed:', err);
+    return res.status(500).json({
+      success: false,
+      error: 'SNAPSHOT_EXPORT_ERROR',
+      message: err?.message || 'Failed to export database snapshot.',
+    });
+  }
+});
+
+/**
+ * POST /api/admin/database/snapshot-import
+ * Strictly SUPER_ADMIN-only (phivonexcore@gmail.com) endpoint performing an atomic
+ * full-database restore from an exported PHIVONEX PostgreSQL snapshot while preserving
+ * the caller's active Super Admin session.
+ */
+adminRouter.post(
+  '/database/snapshot-import',
+  requireSuperAdmin,
+  express.json({ limit: '50mb' }),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await importDatabaseSnapshot(req.body, {
+        id: req.user?.id || null,
+        publicId: req.user?.public_id || null,
+        email: req.user?.email || null,
+        sessionTokenHash: req.sessionTokenHash || null,
+      });
+
+      return res.status(200).json({
+        ...result,
+        message: `Database restored successfully (${result.summary.totalUsers} users, ${result.summary.activeNodes} active nodes).`,
+      });
+    } catch (err: any) {
+      console.error('[Admin API] Database snapshot import failed:', err);
+      const isValidation = /invalid|unsupported|missing|empty/i.test(err?.message || '');
+      return res.status(isValidation ? 400 : 500).json({
+        success: false,
+        error: isValidation ? 'INVALID_SNAPSHOT' : 'SNAPSHOT_IMPORT_ERROR',
+        message: err?.message || 'Failed to restore database snapshot.',
+      });
+    }
+  }
+);
 
 /**
  * GET /api/admin/matching-config

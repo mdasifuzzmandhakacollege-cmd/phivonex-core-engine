@@ -169,6 +169,14 @@ export async function fetchJsonWithRetry(
   );
 }
 
+export function notifySessionExpired(): void {
+  try {
+    window.dispatchEvent(new CustomEvent('phivonex:session-expired'));
+  } catch {
+    // ignore outside browser
+  }
+}
+
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -269,12 +277,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       refreshUser();
     };
 
+    const handleSessionExpired = () => {
+      if (Date.now() - lastAuthMutationAtRef.current < 2000) return;
+      authEpochRef.current += 1;
+      if (meAbortRef.current) {
+        meAbortRef.current.abort();
+        meAbortRef.current = null;
+      }
+      refreshInFlightRef.current = false;
+      setUser(null);
+      setLoading(false);
+    };
+
     window.addEventListener('phivonex:profile-updated', handleProfileUpdate);
+    window.addEventListener('phivonex:session-expired', handleSessionExpired);
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
       window.removeEventListener('phivonex:profile-updated', handleProfileUpdate);
+      window.removeEventListener('phivonex:session-expired', handleSessionExpired);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };

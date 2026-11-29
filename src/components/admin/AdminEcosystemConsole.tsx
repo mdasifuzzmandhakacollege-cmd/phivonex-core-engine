@@ -22,6 +22,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { AdminPromoManager } from './AdminPromoManager';
+import { notifySessionExpired } from '../../context/AuthContext';
 
 interface FeatureSwitchRecord {
   switchKey: string;
@@ -311,6 +312,9 @@ export const AdminEcosystemConsole: React.FC<AdminEcosystemConsoleProps> = ({ is
               : `Server returned HTTP ${res.status}. Please retry in a moment.`,
           };
         }
+      }
+      if (res.status === 401) {
+        notifySessionExpired();
       }
       return { res, data };
     } catch (err: any) {

@@ -362,6 +362,59 @@ export async function requireAdmin(req: AuthRequest, res: Response, next: NextFu
 }
 
 /**
+ * requireSuperAdmin
+ * Strictly enforces PRIMARY_SUPER_ADMIN_EMAIL (phivonexcore@gmail.com) access for BOTH
+ * read (GET) and write operations on sensitive administrative controls (e.g. database snapshots).
+ * VIEW_ONLY admins receive 403 READ_ONLY_ADMIN_FORBIDDEN; standard users receive 403 FORBIDDEN.
+ */
+export async function requireSuperAdmin(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  const adminKey = req.headers['x-admin-key'];
+  const expectedKey = process.env.ADMIN_API_KEY;
+
+  if (adminKey && expectedKey && adminKey === expectedKey) {
+    req.adminAccessLevel = 'SUPER_ADMIN';
+    return next();
+  }
+
+  const verifySuperAdmin = () => {
+    if (!isUserAdmin(req.user)) {
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Access denied. Administrative privileges required.',
+      });
+      return;
+    }
+
+    const accessLevel = resolveAdminAccessLevel(req.user);
+    req.adminAccessLevel = accessLevel;
+    if (req.user) {
+      req.user.adminAccessLevel = accessLevel;
+    }
+
+    if (accessLevel !== 'SUPER_ADMIN') {
+      logBlockedReadOnlyMutation(req, accessLevel).catch(() => {});
+      res.status(403).json({
+        success: false,
+        error: 'READ_ONLY_ADMIN_FORBIDDEN',
+        message: `Super Admin Access Required: Only the Primary Super Admin (${PRIMARY_SUPER_ADMIN_EMAIL}) can perform this operation.`,
+      });
+      return;
+    }
+
+    return next();
+  };
+
+  if (req.user) {
+    verifySuperAdmin();
+    return;
+  }
+
+  await requireAuth(req, res, () => {
+    verifySuperAdmin();
+  });
+}
+
+/**
  * optionalAuth
  * Resolves `req.user` if a valid session token is present; otherwise continues as an unauthenticated request.
  */

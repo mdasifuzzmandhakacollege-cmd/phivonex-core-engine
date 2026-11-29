@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, notifySessionExpired } from '../context/AuthContext';
 import {
   ShieldAlert,
   Users,
@@ -343,7 +343,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
       setLoadingData(true);
       setAccessDenied(false);
 
-      const summaryRes = await fetch('/api/admin/summary');
+      const summaryRes = await fetch('/api/admin/summary', { credentials: 'include' });
+      if (summaryRes.status === 401) {
+        notifySessionExpired();
+        setLoadingData(false);
+        return;
+      }
       if (summaryRes.status === 403) {
         setAccessDenied(true);
         setLoadingData(false);
@@ -357,7 +362,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
       // Fetch Auto-Withdrawal Mode
       try {
-        const modeRes = await fetch('/api/withdrawals/admin/mode');
+        const modeRes = await fetch('/api/withdrawals/admin/mode', { credentials: 'include' });
         if (modeRes.ok) {
           const modeData = await modeRes.json();
           setAutoWithdrawalEnabled(Boolean(modeData.autoWithdrawalEnabled));
@@ -696,8 +701,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
     );
   }
 
-  // 2. Access Denied State (403 Forbidden)
-  if (accessDenied || (user && !isCurrentUserAdmin)) {
+  // 2. Unauthenticated or Access Denied State (401/403)
+  if (!user || accessDenied || !isCurrentUserAdmin) {
     return (
       <div className="min-h-screen bg-[#05070B] text-white flex flex-col items-center justify-center p-4 font-sans selection:bg-[#F04438]/20">
         <div className="p-8 rounded-2xl bg-[#07101D] border border-[#F04438]/30 shadow-2xl flex flex-col items-center text-center space-y-4 max-w-md w-full">
@@ -1142,8 +1147,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                 isLoading={loadingData}
               />
 
-              {/* Live Cloud SQL PostgreSQL Diagnostic Card */}
-              <CloudSqlDiagnosticCard />
+              {/* Live Cloud SQL PostgreSQL Diagnostic & Snapshot Sync Card */}
+              <CloudSqlDiagnosticCard
+                isSuperAdmin={!isReadOnlyAdmin}
+                onSnapshotRestored={() => fetchAdminData(false)}
+              />
 
               {/* Economic Totals Breakdown */}
               <div className="p-6 rounded-2xl bg-[#07101D] border border-white/[0.08] space-y-4">
@@ -1712,7 +1720,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           )}
 
           {activeTab === 'diagnostics' && (
-            <ReconciliationReport />
+            <div className="space-y-6">
+              <CloudSqlDiagnosticCard
+                isSuperAdmin={!isReadOnlyAdmin}
+                onSnapshotRestored={() => fetchAdminData(false)}
+              />
+              <ReconciliationReport />
+            </div>
           )}
 
           {/* TAB 5: AUDIT LOGS */}

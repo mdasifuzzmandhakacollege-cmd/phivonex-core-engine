@@ -90,13 +90,19 @@ async function startServer() {
   // 1. Security Headers (CSP, X-Content-Type-Options, Frame Protection)
   app.use(securityHeadersMiddleware);
 
-  // 2. Body and cookie parsing with payload limit
-  app.use(express.json({
+  // 2. Body and cookie parsing with payload limit (route-specific 50mb cap applied after auth on snapshot-import)
+  const standardJsonParser = express.json({
     limit: '1mb',
     verify: (req: any, res, buf) => {
       req.rawBody = buf.toString('utf-8');
     }
-  }));
+  });
+  app.use((req, res, next) => {
+    if (req.path === '/api/admin/database/snapshot-import') {
+      return next();
+    }
+    return standardJsonParser(req, res, next);
+  });
   app.use(cookieParser());
 
   // 3. CSRF & untrusted origin protection for state-changing operations
