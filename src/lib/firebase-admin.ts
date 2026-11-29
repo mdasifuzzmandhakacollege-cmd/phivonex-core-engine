@@ -168,6 +168,9 @@ export const adminAuth: any = {
     }
     return null;
   },
+  verifyIdToken: async (idToken: string) => {
+    return await rawAuth.verifyIdToken(idToken);
+  },
 };
 
 export const adminMessaging = rawMessaging;

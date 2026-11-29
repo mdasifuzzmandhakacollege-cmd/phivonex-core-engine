@@ -96,6 +96,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
 
   const ADMIN_EMAILS = [
     'phivonexcore@gmail.com',
+    'shahjalal639832@gmail.com',
     'md.asifuzzman.dhakacollege@gmail.com',
     'mdasifuzzman.official@gmail.com',
     'admin@phivonex.com',
@@ -175,7 +176,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
   const [editUserPhone, setEditUserPhone] = useState<string>('');
   const [editUserStatus, setEditUserStatus] = useState<'ACTIVE' | 'LOCKED' | 'SUSPENDED'>('ACTIVE');
   const [editUserReason, setEditUserReason] = useState<string>('');
+  const [editUserError, setEditUserError] = useState<string | null>(null);
   const [savingUserEdit, setSavingUserEdit] = useState<boolean>(false);
+  const [impersonateConfirmUser, setImpersonateConfirmUser] = useState<any | null>(null);
+  const [impersonatingUser, setImpersonatingUser] = useState<boolean>(false);
   const [selectedUser360Id, setSelectedUser360Id] = useState<string | null>(null);
 
   const handleOpenUserEditModal = (u: any) => {
@@ -186,18 +190,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
     setEditUserPhone(u.phone || '');
     setEditUserStatus(u.status || 'ACTIVE');
     setEditUserReason('');
+    setEditUserError(null);
   };
 
   const handleSaveUserEdit = async () => {
     if (isReadOnlyAdmin || !editingUser) return;
     if (!editUserReason || editUserReason.trim().length < 5) {
-      alert('Audit reason is required (minimum 5 characters).');
+      setEditUserError('Audit reason is required (minimum 5 characters).');
       return;
     }
     try {
       setSavingUserEdit(true);
+      setEditUserError(null);
       const res = await fetch(`/api/admin/users/${editingUser.id}`, {
         method: 'PUT',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: editUserFullName,
@@ -207,6 +214,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           reason: editUserReason.trim(),
         }),
       });
+      if (res.status === 401) {
+        notifySessionExpired();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data.success) {
         setEditingUser(null);
@@ -214,39 +225,63 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
           type: 'success',
           message: `User ${data.user.public_id} profile updated and logged to audit trail.`,
         });
-        const userRes = await fetch(`/api/admin/users?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`);
+        const userRes = await fetch(`/api/admin/users?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`, { credentials: 'include' });
+        if (userRes.status === 401) {
+          notifySessionExpired();
+          return;
+        }
         if (userRes.ok) {
           const uData = await userRes.json();
           setUsersList(uData.users || []);
         }
       } else {
-        alert(data.message || 'Failed to update user profile.');
+        setEditUserError(data.message || 'Failed to update user profile.');
       }
     } catch (err: any) {
-      alert(err.message || 'Network error updating user profile.');
+      setEditUserError(err.message || 'Network error updating user profile.');
     } finally {
       setSavingUserEdit(false);
     }
   };
 
-  const handleImpersonateUser = async (u: any) => {
+  const handleImpersonateUser = (u: any) => {
     if (isReadOnlyAdmin) return;
-    if (!confirm(`Are you sure you want to log in as user ${u.fullName} (${u.email})? You can return to admin mode anytime.`)) {
-      return;
-    }
+    setImpersonateConfirmUser(u);
+  };
+
+  const handleConfirmImpersonateUser = async () => {
+    if (isReadOnlyAdmin || !impersonateConfirmUser) return;
+    const u = impersonateConfirmUser;
     try {
+      setImpersonatingUser(true);
       const res = await fetch(`/api/admin/users/${u.id}/impersonate`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
       });
+      if (res.status === 401) {
+        setImpersonateConfirmUser(null);
+        notifySessionExpired();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data.success) {
-        window.location.href = '/dashboard';
+        window.location.href = '/app';
       } else {
-        alert(data.message || 'Failed to impersonate user.');
+        setImpersonateConfirmUser(null);
+        setAuditFeedback({
+          type: 'error',
+          message: data.message || 'Failed to impersonate user.',
+        });
       }
     } catch (err: any) {
-      alert(err.message || 'Network error impersonating user.');
+      setImpersonateConfirmUser(null);
+      setAuditFeedback({
+        type: 'error',
+        message: err.message || 'Network error impersonating user.',
+      });
+    } finally {
+      setImpersonatingUser(false);
     }
   };
 
@@ -264,9 +299,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
       const nextState = !autoWithdrawalEnabled;
       const res = await fetch('/api/withdrawals/admin/mode', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: nextState }),
       });
+      if (res.status === 401) {
+        notifySessionExpired();
+        return;
+      }
       const data = await res.json();
       if (res.ok) {
         setAutoWithdrawalEnabled(data.autoWithdrawalEnabled);
@@ -372,46 +412,61 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
       }
 
       // Fetch tab-specific data
+      const handleTabAuthFailure = (res: Response) => {
+        if (res.status === 401) {
+          notifySessionExpired();
+          return true;
+        }
+        return false;
+      };
+
       if (activeTab === 'overview') {
         try {
-          const aRes = await fetch('/api/admin/analytics/node-growth-volume?days=30');
+          const aRes = await fetch('/api/admin/analytics/node-growth-volume?days=30', { credentials: 'include' });
+          if (handleTabAuthFailure(aRes)) return;
           if (aRes.ok) {
             const aData = await aRes.json();
             if (aData.series) setAnalyticsData(aData.series);
           }
         } catch {}
       } else if (activeTab === 'users') {
-        const res = await fetch(`/api/admin/users?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`);
+        const res = await fetch(`/api/admin/users?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`, { credentials: 'include' });
+        if (handleTabAuthFailure(res)) return;
         if (res.ok) {
           const data = await res.json();
           setUsersList(data.users || []);
         }
       } else if (activeTab === 'nodes') {
-        const res = await fetch(`/api/admin/nodes?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`);
+        const res = await fetch(`/api/admin/nodes?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`, { credentials: 'include' });
+        if (handleTabAuthFailure(res)) return;
         if (res.ok) {
           const data = await res.json();
           setNodesList(data.nodes || []);
         }
       } else if (activeTab === 'orders') {
-        const res = await fetch(`/api/admin/orders?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`);
+        const res = await fetch(`/api/admin/orders?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`, { credentials: 'include' });
+        if (handleTabAuthFailure(res)) return;
         if (res.ok) {
           const data = await res.json();
           setOrdersList(data.orders || []);
         }
       } else if (activeTab === 'withdrawals') {
-        const res = await fetch(`/api/admin/withdrawals?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`);
+        const res = await fetch(`/api/admin/withdrawals?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`, { credentials: 'include' });
+        if (handleTabAuthFailure(res)) return;
         if (res.ok) {
           const data = await res.json();
           setWithdrawalsList(data.withdrawals || []);
         }
       } else if (activeTab === 'transactions') {
-        const res = await fetch(`/api/admin/transactions?search=${encodeURIComponent(searchQuery)}&type=${statusFilter}`);
+        const res = await fetch(`/api/admin/transactions?search=${encodeURIComponent(searchQuery)}&type=${statusFilter}`, { credentials: 'include' });
+        if (handleTabAuthFailure(res)) return;
         if (res.ok) {
           const data = await res.json();
           setTransactionsList(data.transactions || []);
         }
       } else if (activeTab === 'audit') {
-        const res = await fetch(`/api/admin/audit-logs`);
+        const res = await fetch(`/api/admin/audit-logs`, { credentials: 'include' });
+        if (handleTabAuthFailure(res)) return;
         if (res.ok) {
           const data = await res.json();
           setAuditList(data.logs || []);
@@ -701,8 +756,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
     );
   }
 
-  // 2. Unauthenticated or Access Denied State (401/403)
-  if (!user || accessDenied || !isCurrentUserAdmin) {
+  // 2. Unauthenticated Redirect State (never flash 403 while transitioning to login)
+  if (!user) {
+    return null;
+  }
+
+  // 3. Access Denied State (403)
+  if (accessDenied || !isCurrentUserAdmin) {
     return (
       <div className="min-h-screen bg-[#05070B] text-white flex flex-col items-center justify-center p-4 font-sans selection:bg-[#F04438]/20">
         <div className="p-8 rounded-2xl bg-[#07101D] border border-[#F04438]/30 shadow-2xl flex flex-col items-center text-center space-y-4 max-w-md w-full">
@@ -1824,6 +1884,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
               <strong className="text-white">Security Invariant:</strong> Financial ledgers, wallet balances, node purchases, earned commissions, and historical ledger entries are strictly immutable and cannot be altered via user profile editing.
             </div>
 
+            {editUserError && (
+              <div className="p-3 rounded-xl bg-[#F04438]/10 border border-[#F04438]/30 text-[#F04438] text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{editUserError}</span>
+              </div>
+            )}
+
             <div className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-white mb-1">Full Name</label>
@@ -1884,7 +1951,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
             <div className="flex items-center justify-end gap-3 pt-2 border-t border-white/[0.08]">
               <button
                 type="button"
-                onClick={() => setEditingUser(null)}
+                onClick={() => {
+                  setEditingUser(null);
+                  setEditUserError(null);
+                }}
                 disabled={savingUserEdit}
                 className="px-4 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.12] text-white text-xs font-bold cursor-pointer"
               >
@@ -1907,6 +1977,56 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
                     <span>Save &amp; Log Audit</span>
                   </>
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Impersonate User Confirmation Modal */}
+      {impersonateConfirmUser && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="p-6 rounded-2xl bg-[#07101D] border border-white/[0.12] shadow-2xl max-w-md w-full space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#FFB020]/10 border border-[#FFB020]/30 flex items-center justify-center text-[#FFB020]">
+                  <User className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">Confirm User Session Switch</h3>
+                  <p className="text-[11px] text-[#98A2B3]">{impersonateConfirmUser.publicId || impersonateConfirmUser.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !impersonatingUser && setImpersonateConfirmUser(null)}
+                className="text-[#98A2B3] hover:text-white text-lg p-1"
+              >
+                &times;
+              </button>
+            </div>
+
+            <p className="text-xs text-[#98A2B3] leading-relaxed">
+              Log in as <strong className="text-white">{impersonateConfirmUser.fullName || impersonateConfirmUser.email}</strong> ({impersonateConfirmUser.email})? You can return to admin mode anytime.
+            </p>
+
+            <div className="flex items-center justify-end gap-3 pt-2 border-t border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => setImpersonateConfirmUser(null)}
+                disabled={impersonatingUser}
+                className="px-4 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.12] text-white text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmImpersonateUser}
+                disabled={isReadOnlyAdmin || impersonatingUser}
+                className="px-4 py-2 rounded-xl bg-[#00CFFF] hover:bg-[#00CFFF]/90 text-[#05070B] text-xs font-extrabold flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {impersonatingUser ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                <span>Switch Session</span>
               </button>
             </div>
           </div>

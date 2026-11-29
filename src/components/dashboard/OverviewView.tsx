@@ -15,7 +15,7 @@ import {
   Share2,
   Send,
 } from 'lucide-react';
-import { UserProfile } from '../../context/AuthContext';
+import { UserProfile, notifySessionExpired } from '../../context/AuthContext';
 import { buildPublicReferralUrl } from '../../utils/referralUrl';
 import { ReferralShareModal } from '../modals/ReferralShareModal';
 import { BinanceKYCModal } from '../modals/BinanceKYCModal';
@@ -148,6 +148,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, onNavigateTab 
         fetch('/api/referrals/direct', { credentials: 'include' }),
         fetch('/api/economic/public'),
       ]);
+
+      const authResponses = [refRes, walletRes, txRes, nodesRes, rewardsRes, royaltiesRes, rankRes, directsRes];
+      if (authResponses.some((r) => r.status === 'fulfilled' && r.value.status === 401)) {
+        notifySessionExpired();
+        return;
+      }
 
       if (refRes.status === 'fulfilled' && refRes.value.ok) {
         const data = await refRes.value.json();

@@ -1,15 +1,20 @@
+import fs from 'fs';
+import path from 'path';
+import zlib from 'zlib';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb, DatabaseClient } from '../db/db';
 
 export const SNAPSHOT_FORMAT = 'phivonex-postgres-snapshot-v1';
 
 // Volatile / secret auth token tables excluded from snapshot export/import so
-// session hashes and one-time nonces are never exported or replayed across environments.
+// session hashes, OTPs, and one-time nonces are never exported or replayed across environments.
 const EXCLUDED_SNAPSHOT_TABLES = new Set([
   'sessions',
   'auth_tokens',
   'wallet_signing_nonces',
   'payout_wallet_nonces',
+  'pending_registrations',
+  'user_push_tokens',
 ]);
 
 const VALID_SQL_IDENT_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -208,18 +213,25 @@ function serializeImportValue(value: any, col: SnapshotColumnMeta): any {
   return value;
 }
 
-export async function exportDatabaseSnapshot(actor: {
-  id?: string | null;
-  publicId?: string | null;
-  email: string;
-}): Promise<DatabaseSnapshotPayload> {
+export async function exportDatabaseSnapshot(
+  actor: {
+    id?: string | null;
+    publicId?: string | null;
+    email: string;
+  },
+  options?: {
+    excludeTables?: string[];
+  }
+): Promise<DatabaseSnapshotPayload> {
   const db = await getDb();
   const topology = await getSchemaTopology(db);
+  const extraExclude = new Set((options?.excludeTables || []).map((t) => String(t).trim()));
 
+  const includedTables = topology.tableOrder.filter((t) => !extraExclude.has(t));
   const tables: DatabaseSnapshotPayload['tables'] = {};
   let totalRows = 0;
 
-  for (const tableName of topology.tableOrder) {
+  for (const tableName of includedTables) {
     const quotedTable = assertSafeIdentifier(tableName);
     const cols = topology.columnsByTable.get(tableName) || [];
     if (cols.length === 0) {
@@ -286,7 +298,7 @@ export async function exportDatabaseSnapshot(actor: {
         JSON.stringify({
           exportedBy: actor.email,
           actorPublicId: actor.publicId || null,
-          tableCount: topology.tableOrder.length,
+          tableCount: includedTables.length,
           totalRows,
           usersCount: metrics.users_cnt,
           activeNodesCount: metrics.active_nodes,
@@ -304,14 +316,14 @@ export async function exportDatabaseSnapshot(actor: {
     exportedBy: actor.email,
     sourceSchema: 'public',
     summary: {
-      tableCount: topology.tableOrder.length,
+      tableCount: includedTables.length,
       totalRows,
       usersCount: Number(metrics.users_cnt || 0),
       activeNodesCount: Number(metrics.active_nodes || 0),
       totalPhivoEarned: String(metrics.total_phivo || '0'),
     },
     sequences,
-    tableOrder: topology.tableOrder,
+    tableOrder: includedTables,
     tables,
   };
 }
@@ -323,6 +335,7 @@ export async function importDatabaseSnapshot(
     publicId?: string | null;
     email?: string | null;
     sessionTokenHash?: string | null;
+    dbClient?: DatabaseClient;
   }
 ): Promise<SnapshotImportResult> {
   if (!snapshot || typeof snapshot !== 'object') {
@@ -345,40 +358,28 @@ export async function importDatabaseSnapshot(
     throw new Error('Refusing to restore an empty users table snapshot.');
   }
 
-  const db = await getDb();
+  const db = actor.dbClient || await getDb();
 
   return await db.transaction(async (tx) => {
     await tx.query(`SET LOCAL statement_timeout = '120000'`);
 
-    // 1. Preserve the active Super Admin session row before wiping volatile session rows
-    let preservedSession: {
+    // 1. Preserve ALL active non-revoked, non-expired sessions mapped by user email
+    //    so currently logged-in users/admins remain authenticated after restore.
+    const preservedSessionsRes = await tx.query<{
       id: string;
       token_hash: string;
       user_agent: string | null;
       ip_address: string | null;
       expires_at: string | Date;
       created_at: string | Date;
-    } | null = null;
-
-    if (actor.sessionTokenHash) {
-      const sessRes = await tx.query<{
-        id: string;
-        token_hash: string;
-        user_agent: string | null;
-        ip_address: string | null;
-        expires_at: string | Date;
-        created_at: string | Date;
-      }>(
-        `SELECT id, token_hash, user_agent, ip_address, expires_at, created_at
-         FROM sessions
-         WHERE token_hash = $1
-         LIMIT 1`,
-        [actor.sessionTokenHash]
-      );
-      if (sessRes.rows.length > 0) {
-        preservedSession = sessRes.rows[0];
-      }
-    }
+      user_email: string;
+    }>(
+      `SELECT s.id, s.token_hash, s.user_agent, s.ip_address, s.expires_at, s.created_at, u.email AS user_email
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP`
+    );
+    const preservedSessions = preservedSessionsRes.rows;
 
     // 2. Resolve target DB topology
     const targetTopology = await getSchemaTopology(tx);
@@ -458,7 +459,15 @@ export async function importDatabaseSnapshot(
       restoredRows += sourceTableData.rows.length;
     }
 
-    // 5. Restore sequence state
+    // 5. Enforce primary Super Admin and View-Only Admin roles on restored users
+    await tx.query(
+      `UPDATE users
+       SET role = 'ADMIN'
+       WHERE LOWER(TRIM(email)) IN ('phivonexcore@gmail.com', 'shahjalal639832@gmail.com', 'md.asifuzzman.dhakacollege@gmail.com', 'admin@phivonex.com')
+         AND COALESCE(role, 'USER') <> 'ADMIN'`
+    );
+
+    // 6. Restore sequence state
     const seqVal = Number(snapshot.sequences?.bsc_deposit_derivation_index_seq || 0);
     if (Number.isFinite(seqVal) && seqVal > 0) {
       try {
@@ -471,39 +480,48 @@ export async function importDatabaseSnapshot(
       }
     }
 
-    // 6. Re-link the Super Admin's live session to their restored user record so they stay logged in
+    // 7. Re-link active sessions mapped by email to restored users
     let sessionPreserved = false;
-    if (preservedSession && actor.email) {
-      const normalizedActorEmail = actor.email.trim().toLowerCase();
-      const restoredAdminRes = await tx.query<{ id: string }>(
+    for (const sess of preservedSessions) {
+      const normalizedEmail = String(sess.user_email || '').trim().toLowerCase();
+      if (!normalizedEmail) continue;
+      const restoredUserRes = await tx.query<{ id: string }>(
         `SELECT id FROM users WHERE LOWER(TRIM(email)) = $1 LIMIT 1`,
-        [normalizedActorEmail]
+        [normalizedEmail]
       );
-      if (restoredAdminRes.rows.length > 0) {
-        const restoredAdminId = restoredAdminRes.rows[0].id;
-        await tx.query(
-          `UPDATE users SET role = 'ADMIN' WHERE id = $1 AND COALESCE(role, 'USER') <> 'ADMIN'`,
-          [restoredAdminId]
-        );
-        await tx.query(
-          `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, expires_at, created_at, last_used_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
-           ON CONFLICT (id) DO NOTHING`,
-          [
-            preservedSession.id || uuidv4(),
-            restoredAdminId,
-            preservedSession.token_hash,
-            preservedSession.user_agent,
-            preservedSession.ip_address,
-            preservedSession.expires_at,
-            preservedSession.created_at,
-          ]
-        );
+      if (restoredUserRes.rows.length === 0) continue;
+
+      const restoredUserId = restoredUserRes.rows[0].id;
+      await tx.query(
+        `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, expires_at, created_at, last_used_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          sess.id || uuidv4(),
+          restoredUserId,
+          sess.token_hash,
+          sess.user_agent,
+          sess.ip_address,
+          sess.expires_at,
+          sess.created_at,
+        ]
+      );
+      if (actor.sessionTokenHash && sess.token_hash === actor.sessionTokenHash) {
         sessionPreserved = true;
       }
     }
 
-    // 7. Read live restored metrics
+    // 8. Record completion marker so automatic startup bootstrap never re-runs over restored state
+    await tx.query(
+      `INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_at)
+       VALUES ('production_snapshot_v1_bootstrapped', 1, 'PHIVONEX production snapshot v1 initialized', CURRENT_TIMESTAMP)
+       ON CONFLICT (config_key) DO UPDATE SET
+         config_value = EXCLUDED.config_value,
+         description = EXCLUDED.description,
+         updated_at = CURRENT_TIMESTAMP`
+    );
+
+    // 9. Read live restored metrics
     const verifyRes = await tx.query<{
       total_users: number;
       active_users: number;
@@ -563,4 +581,126 @@ export async function importDatabaseSnapshot(
       restoredAt: new Date().toISOString(),
     };
   });
+}
+
+let bootstrapPromise: Promise<void> | null = null;
+let bootstrapCompleted = false;
+
+export function isProductionBootstrapCompleted(): boolean {
+  return bootstrapCompleted;
+}
+
+function resolveBootstrapSnapshotPath(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'src/server/bootstrap/production-snapshot.json.gz'),
+    path.resolve(process.cwd(), 'server/bootstrap/production-snapshot.json.gz'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+/**
+ * Automatically populates an empty or freshly-provisioned Cloud SQL PostgreSQL database
+ * from the baked-in production snapshot on first startup, safely guarded by a PostgreSQL
+ * advisory lock and idempotency checks so already-populated databases (like Studio DB)
+ * are never overwritten.
+ */
+export async function ensureProductionSnapshotBootstrapped(dbOverride?: DatabaseClient): Promise<void> {
+  if (bootstrapCompleted) return;
+
+  if (
+    process.env.NODE_ENV === 'test' ||
+    Boolean(process.env.PGLITE_DATA_DIR?.trim()) ||
+    process.env.SKIP_PRODUCTION_SNAPSHOT_BOOTSTRAP === '1'
+  ) {
+    bootstrapCompleted = true;
+    return;
+  }
+
+  if (bootstrapPromise) {
+    return bootstrapPromise;
+  }
+
+  bootstrapPromise = (async () => {
+    const db = dbOverride || await getDb();
+    let lockAcquired = false;
+
+    try {
+      try {
+        await db.query(`SELECT pg_advisory_lock(84729103)`);
+        lockAcquired = true;
+      } catch {
+        // Non-fatal in PGlite if advisory lock is unavailable
+      }
+
+      const markerRes = await db
+        .query<{ config_value: string }>(
+          `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'production_snapshot_v1_bootstrapped' LIMIT 1`
+        )
+        .catch(() => ({ rows: [] as Array<{ config_value: string }> }));
+
+      if (Number(markerRes.rows[0]?.config_value || 0) >= 1) {
+        bootstrapCompleted = true;
+        return;
+      }
+
+      const stateRes = await db.query<{
+        active_nodes: number;
+        total_users: number;
+      }>(`
+        SELECT
+          (SELECT count(*)::int FROM nodes WHERE status = 'ACTIVE') AS active_nodes,
+          (SELECT count(*)::int FROM users) AS total_users
+      `);
+      const activeNodes = Number(stateRes.rows[0]?.active_nodes || 0);
+      const totalUsers = Number(stateRes.rows[0]?.total_users || 0);
+
+      // Never touch an already-populated environment (Studio DB or previously live prod DB)
+      if (activeNodes >= 30 || totalUsers >= 100) {
+        await db.query(
+          `INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_at)
+           VALUES ('production_snapshot_v1_bootstrapped', 1, 'Existing populated database verified', CURRENT_TIMESTAMP)
+           ON CONFLICT (config_key) DO UPDATE SET
+             config_value = EXCLUDED.config_value,
+             updated_at = CURRENT_TIMESTAMP`
+        );
+        bootstrapCompleted = true;
+        console.log(`[DatabaseSnapshot] Existing populated database preserved (${totalUsers} users, ${activeNodes} active nodes).`);
+        return;
+      }
+
+      const snapshotPath = resolveBootstrapSnapshotPath();
+      if (!snapshotPath) {
+        console.warn('[DatabaseSnapshot] Bootstrap snapshot archive not found; skipping auto-restore.');
+        bootstrapCompleted = true;
+        return;
+      }
+
+      console.log(`[DatabaseSnapshot] Fresh database detected (${totalUsers} users, ${activeNodes} active nodes). Applying automatic production snapshot bootstrap...`);
+      const compressed = fs.readFileSync(snapshotPath);
+      const jsonStr = zlib.gunzipSync(compressed).toString('utf-8');
+      const payload = JSON.parse(jsonStr) as DatabaseSnapshotPayload;
+
+      const result = await importDatabaseSnapshot(payload, {
+        email: 'system-bootstrap@phivonex.online',
+        dbClient: db,
+      });
+
+      bootstrapCompleted = true;
+      console.log(
+        `[DatabaseSnapshot] Production bootstrap completed: ${result.summary.totalUsers} users, ${result.summary.activeNodes} active nodes, ${result.summary.totalPhivoEarned} PHIVO restored across ${result.restoredTables} tables (${result.restoredRows} rows).`
+      );
+    } catch (err: any) {
+      console.error('[DatabaseSnapshot] Automatic production bootstrap error:', err?.message || err);
+    } finally {
+      if (lockAcquired) {
+        await db.query(`SELECT pg_advisory_unlock(84729103)`).catch(() => {});
+      }
+      bootstrapPromise = null;
+    }
+  })();
+
+  return bootstrapPromise;
 }

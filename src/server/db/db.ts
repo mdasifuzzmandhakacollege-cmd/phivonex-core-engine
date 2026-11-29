@@ -1108,7 +1108,7 @@ async function initSchema(client: DatabaseClient) {
       await client.exec(`
         UPDATE users 
         SET role = 'ADMIN' 
-        WHERE LOWER(email) IN ('md.asifuzzman.dhakacollege@gmail.com', 'admin@phivonex.com');
+        WHERE LOWER(email) IN ('phivonexcore@gmail.com', 'shahjalal639832@gmail.com', 'md.asifuzzman.dhakacollege@gmail.com', 'admin@phivonex.com');
       `);
     } catch {
       // Column may already exist or table empty
@@ -2008,7 +2008,7 @@ async function restoreUsersFromFirestore(client: DatabaseClient) {
         const userId = u.id || u.uid || doc.id;
         const publicId = u.publicId || `PHX-${Math.floor(100000 + Math.random() * 900000)}`;
         const referralCode = u.referralCode || `PHX${Math.floor(10000 + Math.random() * 90000)}`;
-        const role = (email === 'md.asifuzzman.dhakacollege@gmail.com' || email === 'mdasifuzzman.official@gmail.com' || email === 'admin@phivonex.com') ? 'ADMIN' : (u.role || 'USER');
+        const role = (email === 'phivonexcore@gmail.com' || email === 'shahjalal639832@gmail.com' || email === 'md.asifuzzman.dhakacollege@gmail.com' || email === 'mdasifuzzman.official@gmail.com' || email === 'admin@phivonex.com') ? 'ADMIN' : (u.role || 'USER');
 
         await client.query(`
           INSERT INTO users (

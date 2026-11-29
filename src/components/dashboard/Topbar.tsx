@@ -41,6 +41,7 @@ export const Topbar: React.FC<TopbarProps> = ({
       user.isAdmin === true ||
       (user.role || '').toUpperCase() === 'ADMIN' ||
       (user.role || '').toUpperCase() === 'SUPER_ADMIN' ||
+      user.email?.toLowerCase().trim() === 'phivonexcore@gmail.com' ||
       user.email?.toLowerCase().trim() === 'md.asifuzzman.dhakacollege@gmail.com' ||
       user.email?.toLowerCase().trim() === 'admin@phivonex.com'
     )

@@ -35,6 +35,7 @@ export interface AuthRequest extends Request {
 
 export const ADMIN_EMAILS = [
   PRIMARY_SUPER_ADMIN_EMAIL,
+  'shahjalal639832@gmail.com',
   'md.asifuzzman.dhakacollege@gmail.com',
   'mdasifuzzman.official@gmail.com',
   'admin@phivonex.com',
@@ -84,10 +85,16 @@ export function buildSessionCookieOptions(req: Request, persistent = true): Reco
 }
 
 export function setSessionCookie(req: Request, res: Response, rawToken: string, persistent = true): void {
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Vary', 'Cookie, Authorization');
   res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, persistent));
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Vary', 'Cookie, Authorization');
   const opts = buildSessionCookieOptions(req, false);
   delete opts.maxAge;
   delete opts.expires;

@@ -49,6 +49,10 @@ import {
 import { healthRouter } from './src/server/routes/healthRoutes';
 import { legacyRouter } from './src/server/routes/legacyRoutes';
 import { getDb, closeDb } from './src/server/db/db';
+import {
+  ensureProductionSnapshotBootstrapped,
+  isProductionBootstrapCompleted,
+} from './src/server/services/databaseSnapshotService';
 import { startMatchingScheduler } from './src/server/services/binaryMatchingScheduler';
 import { startWeeklyReportScheduler } from './src/server/services/emailReportingService';
 import { startDailyAuditScheduler } from './src/server/services/reconciliationService';
@@ -105,14 +109,24 @@ async function startServer() {
   });
   app.use(cookieParser());
 
-  // 3. CSRF & untrusted origin protection for state-changing operations
+  // 3. Disable CDN/browser caching on dynamic / authenticated API responses + enforce CSRF protection
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Vary', 'Cookie, Authorization');
+    next();
+  });
   app.use('/api', csrfOriginProtection);
 
-  // Database readiness middleware for all API requests
+  // Database readiness & one-time bootstrap gate for all API requests (never blocks health probes)
   app.use(async (req, res, next) => {
     if (req.path.startsWith('/api/') && !req.path.startsWith('/api/health') && !req.path.startsWith('/api/diagnostics')) {
       try {
-        await getDb();
+        const db = await getDb();
+        if (!isProductionBootstrapCompleted()) {
+          await ensureProductionSnapshotBootstrapped(db);
+        }
         next();
       } catch (dbErr) {
         console.error(`[Server] Database unavailable on ${req.method} ${req.path}:`, dbErr);
@@ -250,9 +264,11 @@ async function startServer() {
   process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 
-  // Initialize Database Schema and background schedulers asynchronously
+  // Initialize Database Schema, one-time production snapshot bootstrap, and background schedulers
   getDb().then(async (db) => {
     console.log('[Server] Database and referral migrations initialized.');
+
+    await ensureProductionSnapshotBootstrapped(db);
 
     const resetMarkerRes = await db
       .query<{ config_value: string }>(

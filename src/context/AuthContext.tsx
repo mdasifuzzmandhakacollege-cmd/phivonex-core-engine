@@ -2,6 +2,8 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { auth, db, googleAuthProvider } from '../lib/firebase';
 import {
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut as fbSignOut,
 } from 'firebase/auth';
 import { doc, setDoc, onSnapshot } from 'firebase/firestore';
@@ -182,6 +184,8 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const userRef = useRef<UserProfile | null>(null);
+  userRef.current = user;
   const refreshInFlightRef = useRef(false);
   const authEpochRef = useRef(0);
   const meAbortRef = useRef<AbortController | null>(null);
@@ -249,8 +253,84 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  // Keep same-origin /api fetches carrying credentials and reacting immediately to 401 session rejection
   useEffect(() => {
-    refreshUser();
+    if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+    const nativeFetch = window.fetch.bind(window);
+    const AUTH_FORM_PATHS = [
+      '/api/auth/login',
+      '/api/auth/register',
+      '/api/auth/google',
+      '/api/auth/forgot-password',
+      '/api/auth/reset-password',
+      '/api/auth/verify-email',
+      '/api/auth/resend-verification',
+      '/api/auth/logout',
+    ];
+
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      let isSameOriginApi = false;
+      let pathname = urlStr;
+      try {
+        const parsed = new URL(urlStr, window.location.origin);
+        isSameOriginApi = parsed.origin === window.location.origin && parsed.pathname.startsWith('/api/');
+        pathname = parsed.pathname;
+      } catch {
+        isSameOriginApi = urlStr.startsWith('/api/');
+      }
+
+      if (!isSameOriginApi) {
+        return nativeFetch(input, init);
+      }
+
+      const nextInit: RequestInit = {
+        ...init,
+        credentials: init?.credentials ?? 'include',
+      };
+      const res = await nativeFetch(input, nextInit);
+
+      if (
+        res.status === 401 &&
+        userRef.current &&
+        !AUTH_FORM_PATHS.some((p) => pathname.startsWith(p))
+      ) {
+        notifySessionExpired();
+      }
+      return res;
+    };
+
+    return () => {
+      window.fetch = nativeFetch;
+    };
+  }, []);
+
+  // Complete any pending mobile Google redirect login on mount, then verify session
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const redirectCred = await getRedirectResult(auth);
+        if (active && redirectCred?.user) {
+          const idToken = await redirectCred.user.getIdToken();
+          const { res, data: result } = await fetchJsonWithRetry('/api/auth/google', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ idToken }),
+          });
+          if (res.ok && result?.user) {
+            settleAuthenticatedUser(result.user);
+            return;
+          }
+        }
+      } catch (redirectErr) {
+        console.warn('[Google Redirect Auth Notice]:', redirectErr);
+      }
+      if (active) {
+        refreshUser();
+      }
+    })();
 
     const handleProfileUpdate = (e: any) => {
       const detail = e?.detail;
@@ -295,12 +375,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
+      active = false;
       window.removeEventListener('phivonex:profile-updated', handleProfileUpdate);
       window.removeEventListener('phivonex:session-expired', handleSessionExpired);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
-  }, [refreshUser]);
+  }, [refreshUser, settleAuthenticatedUser]);
 
   // Real-time Firestore sync for user KYC status & instant admin updates (< seconds)
   useEffect(() => {
@@ -429,36 +510,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return result.user;
   };
 
-  // 3. Login with Google (Firebase Auth + backend PostgreSQL fallback)
+  // 3. Login with Google (Cryptographically verified Firebase ID token)
   const loginWithGoogle = async (referralCode?: string): Promise<UserProfile> => {
     let fbUser: any = null;
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       fbUser = cred.user;
     } catch (fbErr: any) {
-      console.warn('[Firebase Auth Popup Warning, falling back to secure Google direct auth]:', fbErr?.message || fbErr);
-      const emailInput = window.prompt('Enter your Google Account Email to continue with Google Sign-In:');
-      if (!emailInput || !emailInput.includes('@')) {
-        throw new Error('Google Sign-In cancelled or invalid email provided.');
+      const code = String(fbErr?.code || '');
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        await signInWithRedirect(auth, googleAuthProvider);
+        throw new Error('Redirecting to Google Sign-In...');
       }
-      const trimmedEmail = emailInput.trim().toLowerCase();
-      const nameInput = trimmedEmail.split('@')[0];
-      fbUser = {
-        email: trimmedEmail,
-        displayName: nameInput.charAt(0).toUpperCase() + nameInput.slice(1) + ' (Google User)',
-        uid: 'google_' + Date.now(),
-      };
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Google Sign-In was cancelled.');
+      }
+      if (code === 'auth/unauthorized-domain') {
+        throw new Error('Google Sign-In popup is not authorized for this domain yet. Please sign in with your email and password.');
+      }
+      throw new Error(fbErr?.message || 'Unable to launch Google Sign-In. Please sign in with your email and password.');
     }
 
     try {
+      const idToken = await fbUser.getIdToken();
       const { res, data: result } = await fetchJsonWithRetry('/api/auth/google', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          email: fbUser.email,
-          fullName: fbUser.displayName || 'Google User',
-          uid: fbUser.uid,
+          idToken,
           referralCode,
         }),
       });

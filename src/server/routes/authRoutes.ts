@@ -708,15 +708,38 @@ router.post('/register', registrationLimiter, async (req: Request, res: Response
  */
 router.post('/google', authLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { email, fullName, uid, referralCode } = req.body;
+    const { idToken, referralCode } = req.body || {};
 
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      res.status(400).json({ error: 'INVALID_EMAIL', message: 'Valid Google email is required.' });
+    if (!idToken || typeof idToken !== 'string') {
+      res.status(401).json({
+        error: 'MISSING_GOOGLE_TOKEN',
+        message: 'Verified Google Sign-In token is required. Please sign in with Google or use your email and password.',
+      });
+      return;
+    }
+
+    let decodedToken: any;
+    try {
+      const { adminAuth } = await import('../../lib/firebase-admin');
+      decodedToken = await adminAuth.verifyIdToken(idToken);
+    } catch (verifyErr: any) {
+      console.warn('[Auth API] Firebase ID token verification failed:', verifyErr?.message || verifyErr);
+      res.status(401).json({
+        error: 'INVALID_GOOGLE_TOKEN',
+        message: 'Google Sign-In verification expired or invalid. Please try again or sign in with email and password.',
+      });
+      return;
+    }
+
+    const email = decodedToken?.email;
+    if (!email || typeof email !== 'string' || !email.includes('@') || decodedToken?.email_verified === false) {
+      res.status(401).json({ error: 'INVALID_EMAIL', message: 'A verified Google account email is required.' });
       return;
     }
 
     const db = await getDb();
     const normalizedEmail = email.trim().toLowerCase();
+    const fullName = decodedToken?.name;
     const displayName = fullName && typeof fullName === 'string' && fullName.trim().length > 0 
       ? fullName.trim() 
       : normalizedEmail.split('@')[0];

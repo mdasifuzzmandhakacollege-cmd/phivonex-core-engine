@@ -31,6 +31,7 @@ import {
 import { PhivoCoinIcon } from '../brand/CryptoIcons';
 import { getTransactionDisplayLabel, getTransactionUserDescription } from '../../utils/transactionDisplay';
 import { EcosystemWalletTransferCard } from './EcosystemWalletTransferCard';
+import { notifySessionExpired } from '../../context/AuthContext';
 
 export interface WalletBreakdown {
   referral: number;
@@ -136,6 +137,11 @@ export const WalletSection: React.FC<WalletSectionProps> = ({ onNavigateTab }) =
             { credentials: 'include' }
           ),
         ]);
+
+        if (sumRes.status === 401 || txRes.status === 401) {
+          notifySessionExpired();
+          return;
+        }
 
         if (!sumRes.ok) {
           throw new Error(`HTTP ${sumRes.status}: Failed to load wallet summary`);

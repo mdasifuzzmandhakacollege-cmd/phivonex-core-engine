@@ -337,6 +337,9 @@ var init_firebase_admin = __esm({
           }
         }
         return null;
+      },
+      verifyIdToken: async (idToken) => {
+        return await rawAuth.verifyIdToken(idToken);
       }
     };
     adminMessaging = rawMessaging;
@@ -533,55 +536,24 @@ var systemConfigBroadcaster_exports = {};
 __export(systemConfigBroadcaster_exports, {
   broadcastSystemConfigChange: () => broadcastSystemConfigChange
 });
+function withShortTimeout(promise, ms = 3e3) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Firestore sync timed out after ${ms}ms`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 async function broadcastSystemConfigChange(key, value, category = "SYSTEM") {
   const timestamp = (/* @__PURE__ */ new Date()).toISOString();
   const normalizedKey = key.toUpperCase();
-  if (process.env.NODE_ENV === "test" || process.env.APP_ENV === "test") {
-    try {
-      publicNetworkEventEmitter.emit("networkEvent", {
-        type: "system_config",
-        key: normalizedKey,
-        value,
-        category,
-        updatedAt: timestamp
-      });
-    } catch (sseErr) {
-      console.warn("[SystemConfigBroadcaster] SSE broadcast warning:", sseErr);
-    }
-    return;
-  }
-  try {
-    await adminFirestore.collection("system_settings").doc("configs").set(
-      {
-        [normalizedKey]: value,
-        updatedAt: timestamp,
-        lastUpdatedKey: normalizedKey
-      },
-      { merge: true }
-    );
-    if (normalizedKey.includes("WITHDRAWAL")) {
-      await adminFirestore.collection("system_settings").doc("withdrawals").set(
-        {
-          [normalizedKey]: value,
-          minWithdrawalAmount: normalizedKey === "MIN_WITHDRAWAL_AMOUNT" ? Number(value) : void 0,
-          autoWithdrawalEnabled: normalizedKey === "AUTO_WITHDRAWAL_ENABLED" ? Boolean(value) : void 0,
-          updatedAt: timestamp
-        },
-        { merge: true }
-      );
-    }
-    if (normalizedKey.includes("COIN") || normalizedKey.includes("PRICE") || normalizedKey.includes("NODE")) {
-      await adminFirestore.collection("system_settings").doc("economic").set(
-        {
-          [normalizedKey]: value,
-          updatedAt: timestamp
-        },
-        { merge: true }
-      );
-    }
-  } catch (fsErr) {
-    console.warn("[SystemConfigBroadcaster] Firestore real-time sync warning:", fsErr);
-  }
   try {
     publicNetworkEventEmitter.emit("networkEvent", {
       type: "system_config",
@@ -593,6 +565,61 @@ async function broadcastSystemConfigChange(key, value, category = "SYSTEM") {
   } catch (sseErr) {
     console.warn("[SystemConfigBroadcaster] SSE broadcast warning:", sseErr);
   }
+  if (process.env.NODE_ENV === "test" || process.env.APP_ENV === "test") {
+    return;
+  }
+  void (async () => {
+    try {
+      const writes = [
+        withShortTimeout(
+          adminFirestore.collection("system_settings").doc("configs").set(
+            {
+              [normalizedKey]: value,
+              updatedAt: timestamp,
+              lastUpdatedKey: normalizedKey
+            },
+            { merge: true }
+          ),
+          3e3
+        )
+      ];
+      if (normalizedKey.includes("WITHDRAWAL")) {
+        const withdrawalPayload = {
+          [normalizedKey]: value,
+          updatedAt: timestamp
+        };
+        if (normalizedKey === "MIN_WITHDRAWAL_AMOUNT") {
+          withdrawalPayload.minWithdrawalAmount = Number(value);
+        }
+        if (normalizedKey === "AUTO_WITHDRAWAL_ENABLED") {
+          withdrawalPayload.autoWithdrawalEnabled = Boolean(value);
+        }
+        writes.push(
+          withShortTimeout(
+            adminFirestore.collection("system_settings").doc("withdrawals").set(withdrawalPayload, { merge: true }),
+            3e3
+          )
+        );
+      }
+      if (normalizedKey.includes("COIN") || normalizedKey.includes("PRICE") || normalizedKey.includes("NODE")) {
+        writes.push(
+          withShortTimeout(
+            adminFirestore.collection("system_settings").doc("economic").set(
+              {
+                [normalizedKey]: value,
+                updatedAt: timestamp
+              },
+              { merge: true }
+            ),
+            3e3
+          )
+        );
+      }
+      await Promise.allSettled(writes);
+    } catch (fsErr) {
+      console.warn("[SystemConfigBroadcaster] Background Firestore sync notice:", fsErr);
+    }
+  })();
 }
 var init_systemConfigBroadcaster = __esm({
   "src/server/services/systemConfigBroadcaster.ts"() {
@@ -2078,7 +2105,13 @@ async function settleTradingYieldForDate(targetUtcDateStr, options) {
         completedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
     }
-    await recordTradingSettlementCycle(db, effectiveTargetDate, "RUNNING");
+    const shouldRecordCycle = options?.catchUp !== true || await db.query(
+      `SELECT status FROM ecosystem_yield_settlement_cycles WHERE epoch_date = $1::date AND engine_type = 'TRADING_POOL' LIMIT 1`,
+      [effectiveTargetDate]
+    ).then((r) => r.rows[0]?.status !== "COMPLETED");
+    if (shouldRecordCycle) {
+      await recordTradingSettlementCycle(db, effectiveTargetDate, "RUNNING");
+    }
     if (isExplicitDate && !targetIsTradingDay && options?.catchUp !== true) {
       await recordTradingSettlementCycle(db, effectiveTargetDate, "COMPLETED");
       return {
@@ -2132,7 +2165,7 @@ async function settleTradingYieldForDate(targetUtcDateStr, options) {
           candidateDates = [effectiveTargetDate];
         } else if (catchUpStartDate <= effectiveTargetDate) {
           candidateDates = buildUtcDateRange(catchUpStartDate, effectiveTargetDate);
-        } else if (isExplicitDate) {
+        } else if (isExplicitDate && options?.catchUp !== true && effectiveTargetDate >= activatedDateStr) {
           candidateDates = [effectiveTargetDate];
         }
         for (const tradingDate of candidateDates) {
@@ -2269,7 +2302,9 @@ async function settleTradingYieldForDate(targetUtcDateStr, options) {
       for (const settledDate of settledDatesSet) {
         await recordTradingSettlementCycle(db, settledDate, "COMPLETED");
       }
-      await recordTradingSettlementCycle(db, effectiveTargetDate, "COMPLETED");
+      if (shouldRecordCycle || payoutsCreated > 0) {
+        await recordTradingSettlementCycle(db, effectiveTargetDate, "COMPLETED");
+      }
       if (payoutsCreated > 0) {
         try {
           const { processPendingUnilevelYieldEvents: processPendingUnilevelYieldEvents2 } = await Promise.resolve().then(() => (init_roiGenerationService(), roiGenerationService_exports));
@@ -2391,22 +2426,48 @@ async function getTradingPoolOverview(userId) {
 function startTradingYieldScheduler() {
   if (schedulerStarted) return;
   schedulerStarted = true;
+  let isRunning2 = false;
   const runScheduledCheck = async () => {
+    if (isRunning2) return;
+    isRunning2 = true;
     try {
       const latestCompletedUtcDate = getLatestCompletedUtcDateStr(/* @__PURE__ */ new Date());
       await settleTradingYieldForDate(latestCompletedUtcDate, { catchUp: true });
     } catch (err) {
+      const { isTransientDbConnectionError: isTransientDbConnectionError2, sanitizeDbErrorMessage: sanitizeDbErrorMessage2 } = await Promise.resolve().then(() => (init_db(), db_exports));
+      if (isTransientDbConnectionError2(err)) {
+        console.warn(
+          "[TradingYieldScheduler] Transient DB connection notice; retrying after backoff:",
+          sanitizeDbErrorMessage2(err?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          const latestCompletedUtcDate = getLatestCompletedUtcDateStr(/* @__PURE__ */ new Date());
+          await settleTradingYieldForDate(latestCompletedUtcDate, { catchUp: true });
+          return;
+        } catch (retryErr) {
+          console.warn(
+            "[TradingYieldScheduler] Deferred to next cycle after transient DB retry:",
+            sanitizeDbErrorMessage2(retryErr?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error("[TradingYieldScheduler] Error during scheduled check:", err);
+    } finally {
+      isRunning2 = false;
     }
   };
-  runScheduledCheck().catch(
-    (err) => console.error("[TradingYieldScheduler] Initial catch-up error:", err)
-  );
+  setTimeout(() => {
+    runScheduledCheck().catch(
+      (err) => console.error("[TradingYieldScheduler] Initial catch-up error:", err)
+    );
+  }, 8e3).unref?.();
   schedulerIntervalHandle = setInterval(() => {
     runScheduledCheck().catch(
       (err) => console.error("[TradingYieldScheduler] Interval check error:", err)
     );
-  }, 6e4);
+  }, 9e4);
   if (schedulerIntervalHandle && typeof schedulerIntervalHandle.unref === "function") {
     schedulerIntervalHandle.unref();
   }
@@ -3748,21 +3809,46 @@ async function getUserUnilevelRoyaltyOverview(userId, options) {
 function startUnilevelRoyaltyScheduler() {
   if (unilevelRoyaltySchedulerStarted) return;
   unilevelRoyaltySchedulerStarted = true;
+  let isRunning2 = false;
   const runSweep = async () => {
+    if (isRunning2) return;
+    isRunning2 = true;
     try {
       await processPendingUnilevelYieldEvents(200);
     } catch (err) {
+      const { isTransientDbConnectionError: isTransientDbConnectionError2, sanitizeDbErrorMessage: sanitizeDbErrorMessage2 } = await Promise.resolve().then(() => (init_db(), db_exports));
+      if (isTransientDbConnectionError2(err)) {
+        console.warn(
+          "[UnilevelRoyaltyScheduler] Transient DB connection notice; retrying after backoff:",
+          sanitizeDbErrorMessage2(err?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          await processPendingUnilevelYieldEvents(200);
+          return;
+        } catch (retryErr) {
+          console.warn(
+            "[UnilevelRoyaltyScheduler] Deferred to next cycle after transient DB retry:",
+            sanitizeDbErrorMessage2(retryErr?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error("[UnilevelRoyaltyScheduler] Error processing pending yield events:", err);
+    } finally {
+      isRunning2 = false;
     }
   };
-  runSweep().catch(
-    (err) => console.error("[UnilevelRoyaltyScheduler] Initial sweep error:", err)
-  );
+  setTimeout(() => {
+    runSweep().catch(
+      (err) => console.error("[UnilevelRoyaltyScheduler] Initial sweep error:", err)
+    );
+  }, 36e3).unref?.();
   unilevelRoyaltyIntervalHandle = setInterval(() => {
     runSweep().catch(
       (err) => console.error("[UnilevelRoyaltyScheduler] Interval sweep error:", err)
     );
-  }, 6e4);
+  }, 9e4);
   if (unilevelRoyaltyIntervalHandle && typeof unilevelRoyaltyIntervalHandle.unref === "function") {
     unilevelRoyaltyIntervalHandle.unref();
   }
@@ -5304,8 +5390,8 @@ async function runWithUserLock(userId, fn) {
     }
   }
 }
-async function getUserCoinBalance(userId) {
-  const db = await getDb();
+async function getUserCoinBalance(userId, dbClient) {
+  const db = dbClient || await getDb();
   const rewardsRes = await db.query(
     `
     SELECT status, COALESCE(SUM(amount), 0) AS total
@@ -5415,7 +5501,7 @@ async function executeCoinToUsdtSwap(params) {
       );
       if (existingRes.rows.length > 0) {
         const row = existingRes.rows[0];
-        const currentBal2 = await getUserCoinBalance(userId);
+        const currentBal = await getUserCoinBalance(userId);
         return {
           success: true,
           swap: {
@@ -5432,7 +5518,7 @@ async function executeCoinToUsdtSwap(params) {
             completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : null
           },
           balances: {
-            remainingCoinBalance: currentBal2.availableCoinBalance,
+            remainingCoinBalance: currentBal.availableCoinBalance,
             usdtCredited: Number(row.usdt_amount)
           }
         };
@@ -5471,58 +5557,87 @@ async function executeCoinToUsdtSwap(params) {
       throw err;
     }
     const rateVersion = coinConfig.version;
-    const currentBal = await getUserCoinBalance(userId);
-    if (coinAmount > currentBal.availableCoinBalance) {
-      const err = new Error(
-        `INSUFFICIENT_COIN_BALANCE: Requested swap of ${coinAmount} PHIVO exceeds available balance of ${currentBal.availableCoinBalance} PHIVO.`
+    const { swapRow, usdtAmount, newBalance } = await db.transaction(async (trx) => {
+      await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+      const currentBal = await getUserCoinBalance(userId, trx);
+      if (coinAmount > currentBal.availableCoinBalance) {
+        const err = new Error(
+          `INSUFFICIENT_COIN_BALANCE: Requested swap of ${coinAmount} PHIVO exceeds available balance of ${currentBal.availableCoinBalance} PHIVO.`
+        );
+        err.code = "INSUFFICIENT_COIN_BALANCE";
+        throw err;
+      }
+      const computedUsdtAmount = Number((coinAmount * rateUsdt).toFixed(4));
+      if (computedUsdtAmount <= 0) {
+        throw new Error("INVALID_SWAP_CALCULATION: Resulting USDT amount must be greater than zero.");
+      }
+      const id = uuidv48();
+      const publicSwapId = generateSwapPublicId();
+      const now = /* @__PURE__ */ new Date();
+      const insertRes = await trx.query(
+        `
+        INSERT INTO coin_swap_transactions (
+          id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
+          status, rate_version, idempotency_key, created_at, completed_at, direction
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'COIN_TO_USDT')
+        RETURNING *
+        `,
+        [
+          id,
+          publicSwapId,
+          userId,
+          coinAmount,
+          rateUsdt,
+          computedUsdtAmount,
+          rateVersion,
+          idempotencyKey ? idempotencyKey.trim() : null,
+          now
+        ]
       );
-      err.code = "INSUFFICIENT_COIN_BALANCE";
-      throw err;
-    }
-    const usdtAmount = Number((coinAmount * rateUsdt).toFixed(4));
-    if (usdtAmount <= 0) {
-      throw new Error("INVALID_SWAP_CALCULATION: Resulting USDT amount must be greater than zero.");
-    }
-    const id = uuidv48();
-    const publicSwapId = generateSwapPublicId();
-    const now = /* @__PURE__ */ new Date();
-    const insertRes = await db.query(
-      `
-      INSERT INTO coin_swap_transactions (
-        id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
-        status, rate_version, idempotency_key, created_at, completed_at, direction
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'COIN_TO_USDT')
-      RETURNING *
-      `,
-      [
-        id,
-        publicSwapId,
+      const createdSwapRow = insertRes.rows[0];
+      const claimedRes = await trx.query(
+        `
+        UPDATE node_rewards
+        SET status = 'CLAIMED', claimed_at = $1
+        WHERE owner_user_id = $2 AND status = 'ACCRUED'
+        RETURNING node_id, amount
+        `,
+        [now, userId]
+      );
+      const claimedByNode = /* @__PURE__ */ new Map();
+      for (const r of claimedRes.rows) {
+        if (r.node_id) {
+          claimedByNode.set(r.node_id, (claimedByNode.get(r.node_id) || 0) + Number(r.amount || 0));
+        }
+      }
+      for (const [nodeId, claimedAmt] of claimedByNode.entries()) {
+        await trx.query(
+          `
+          UPDATE nodes
+          SET
+            accrued_phivo = GREATEST(0.00000000, COALESCE(accrued_phivo, 0.00000000) - $1::numeric(20,8)),
+            claimed_phivo = COALESCE(claimed_phivo, 0.00000000) + $1::numeric(20,8),
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = $2
+          `,
+          [claimedAmt.toFixed(8), nodeId]
+        );
+      }
+      await postLedgerCredit({
         userId,
-        coinAmount,
-        rateUsdt,
-        usdtAmount,
-        rateVersion,
-        idempotencyKey ? idempotencyKey.trim() : null,
-        now
-      ]
-    );
-    const swapRow = insertRes.rows[0];
-    await db.query(
-      `UPDATE node_rewards SET status = 'CLAIMED', claimed_at = $1 WHERE owner_user_id = $2 AND status = 'ACCRUED'`,
-      [now, userId]
-    );
-    await postLedgerCredit({
-      userId,
-      sourceType: "COIN_SWAP",
-      sourceId: swapRow.id,
-      sourceRef: swapRow.public_swap_id,
-      amount: usdtAmount,
-      currency: "USDT",
-      description: `Internal Coin Swap - ${coinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT (${publicSwapId})`,
-      createdAt: now
+        sourceType: "COIN_SWAP",
+        sourceId: createdSwapRow.id,
+        sourceRef: createdSwapRow.public_swap_id,
+        amount: computedUsdtAmount,
+        currency: "USDT",
+        description: `Internal Coin Swap - ${coinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT (${publicSwapId})`,
+        createdAt: now,
+        dbClient: trx
+      });
+      const updatedCoinBal = await getUserCoinBalance(userId, trx);
+      return { swapRow: createdSwapRow, usdtAmount: computedUsdtAmount, newBalance: updatedCoinBal };
     });
-    const newBalance = await getUserCoinBalance(userId);
     try {
       await notifyPhivoSwapCompleted({
         userId,
@@ -5669,55 +5784,62 @@ async function executeUsdtToCoinSwap(params) {
       throw err;
     }
     const { getWalletSummary: getWalletSummary2, postLedgerDebit: postLedgerDebit2 } = await Promise.resolve().then(() => (init_walletLedgerService(), walletLedgerService_exports));
-    const wallet = await getWalletSummary2(userId);
-    if (usdtAmount > wallet.availableBalance) {
-      const err = new Error(
-        `INSUFFICIENT_USDT_BALANCE: Requested swap of $${usdtAmount.toFixed(2)} USDT exceeds available balance of $${wallet.availableBalance.toFixed(2)} USDT.`
-      );
-      err.code = "INSUFFICIENT_USDT_BALANCE";
-      throw err;
-    }
-    const coinAmount = Number((usdtAmount / rateUsdt).toFixed(4));
-    if (coinAmount <= 0) {
-      throw new Error("INVALID_SWAP_CALCULATION: Resulting coin amount must be greater than zero.");
-    }
-    const id = uuidv48();
-    const publicSwapId = generateSwapPublicId();
-    const now = /* @__PURE__ */ new Date();
-    await postLedgerDebit2({
-      userId,
-      sourceType: "COIN_SWAP",
-      sourceId: id,
-      sourceRef: publicSwapId,
-      amount: usdtAmount,
-      currency: "USDT",
-      description: `Internal Swap USDT -> PHIVO (${coinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT)`,
-      createdAt: now
-    });
-    const insertRes = await db.query(
-      `
-      INSERT INTO coin_swap_transactions (
-        id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
-        status, rate_version, idempotency_key, created_at, completed_at, direction
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'USDT_TO_COIN')
-      RETURNING *
-      `,
-      [
-        id,
-        publicSwapId,
+    const { swapRow, coinAmount, updatedWallet } = await db.transaction(async (trx) => {
+      await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+      const wallet = await getWalletSummary2(userId, trx);
+      if (usdtAmount > wallet.mainWalletBalance) {
+        const err = new Error(
+          `INSUFFICIENT_USDT_BALANCE: Requested swap of $${usdtAmount.toFixed(2)} USDT exceeds available Main USDT balance of $${wallet.mainWalletBalance.toFixed(2)} USDT.`
+        );
+        err.code = "INSUFFICIENT_USDT_BALANCE";
+        throw err;
+      }
+      const computedCoinAmount = Number((usdtAmount / rateUsdt).toFixed(4));
+      if (computedCoinAmount <= 0) {
+        throw new Error("INVALID_SWAP_CALCULATION: Resulting coin amount must be greater than zero.");
+      }
+      const id = uuidv48();
+      const publicSwapId = generateSwapPublicId();
+      const now = /* @__PURE__ */ new Date();
+      await postLedgerDebit2({
         userId,
-        coinAmount,
-        rateUsdt,
-        usdtAmount,
-        coinConfig.version,
-        idempotencyKey ? idempotencyKey.trim() : null,
-        now
-      ]
-    );
-    const updatedWallet = await getWalletSummary2(userId);
-    const updatedCoinBal = await getUserCoinBalance(userId);
-    const swapRow = insertRes.rows[0];
+        sourceType: "COIN_SWAP",
+        sourceId: id,
+        sourceRef: publicSwapId,
+        amount: usdtAmount,
+        currency: "USDT",
+        description: `Internal Swap USDT -> PHIVO (${computedCoinAmount} PHIVO @ $${rateUsdt.toFixed(2)} USDT)`,
+        createdAt: now,
+        dbClient: trx
+      });
+      const insertRes = await trx.query(
+        `
+        INSERT INTO coin_swap_transactions (
+          id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount,
+          status, rate_version, idempotency_key, created_at, completed_at, direction
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $9, 'USDT_TO_COIN')
+        RETURNING *
+        `,
+        [
+          id,
+          publicSwapId,
+          userId,
+          computedCoinAmount,
+          rateUsdt,
+          usdtAmount,
+          coinConfig.version,
+          idempotencyKey ? idempotencyKey.trim() : null,
+          now
+        ]
+      );
+      const postWallet = await getWalletSummary2(userId, trx);
+      return {
+        swapRow: insertRes.rows[0],
+        coinAmount: computedCoinAmount,
+        updatedWallet: postWallet
+      };
+    });
     return {
       success: true,
       swap: {
@@ -8668,10 +8790,27 @@ async function executeAdminWalletAdjustment(params) {
       };
     }
   }
-  return await db.transaction(async (txClient) => {
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const trimmedTarget = String(params.targetUserId || "").trim();
+  let resolvedTargetUserId = null;
+  if (uuidPattern.test(trimmedTarget)) {
+    resolvedTargetUserId = trimmedTarget;
+  } else {
+    const lookupRes = await db.query(
+      `SELECT id FROM users WHERE public_id = $1 LIMIT 1`,
+      [trimmedTarget]
+    );
+    resolvedTargetUserId = lookupRes.rows[0]?.id || null;
+  }
+  if (!resolvedTargetUserId) {
+    const err = new Error(`Target user '${params.targetUserId}' not found.`);
+    err.statusCode = 404;
+    throw err;
+  }
+  const committedResult = await db.transaction(async (txClient) => {
     const targetUserRes = await txClient.query(
-      `SELECT id, public_id, full_name, email, status, COALESCE(role, 'USER') AS role FROM users WHERE id::text = $1 OR public_id = $1 FOR UPDATE`,
-      [params.targetUserId]
+      `SELECT id, public_id, full_name, email, status, COALESCE(role, 'USER') AS role FROM users WHERE id = $1 FOR UPDATE`,
+      [resolvedTargetUserId]
     );
     if (targetUserRes.rows.length === 0) {
       const err = new Error(`Target user '${params.targetUserId}' not found.`);
@@ -8681,11 +8820,40 @@ async function executeAdminWalletAdjustment(params) {
     const targetUser = targetUserRes.rows[0];
     let currentBalance = 0;
     if (cleanAsset === "USDT") {
-      const usdtSummary = await getWalletSummary(targetUser.id);
-      currentBalance = usdtSummary.availableBalance;
+      const balRes = await txClient.query(
+        `
+        SELECT
+          GREATEST(0, COALESCE(SUM(CASE
+            WHEN entry_type = 'CREDIT' THEN amount
+            WHEN entry_type = 'DEBIT' THEN -amount
+            WHEN entry_type = 'REVERSAL' AND source_type = 'WITHDRAWAL' THEN amount
+            WHEN entry_type = 'REVERSAL' THEN -amount
+            ELSE 0
+          END), 0)) AS available_balance
+        FROM financial_ledger_entries
+        WHERE user_id = $1
+          AND (status = 'SETTLED' OR status IS NULL)
+          AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '')
+        `,
+        [targetUser.id]
+      );
+      currentBalance = Number(balRes.rows[0]?.available_balance || 0);
     } else {
-      const phivoSummary = await getUserCoinBalance(targetUser.id);
-      currentBalance = phivoSummary.availableCoinBalance;
+      const phivoRes = await txClient.query(
+        `
+        SELECT GREATEST(0,
+          COALESCE((SELECT SUM(amount) FROM node_rewards WHERE owner_user_id = $1 AND status IN ('ACCRUED', 'CLAIMED')), 0)
+          + COALESCE((SELECT SUM(coin_amount) FROM coin_swap_transactions WHERE user_id = $1 AND status = 'COMPLETED' AND direction = 'USDT_TO_COIN' AND coin_amount > 0), 0)
+          - COALESCE((SELECT SUM(coin_amount) FROM coin_swap_transactions WHERE user_id = $1 AND status = 'COMPLETED' AND (direction = 'COIN_TO_USDT' OR direction IS NULL) AND coin_amount > 0), 0)
+          + COALESCE((SELECT SUM(CASE WHEN entry_type = 'CREDIT' THEN amount WHEN entry_type IN ('DEBIT', 'REVERSAL') THEN -amount ELSE 0 END)
+                      FROM financial_ledger_entries
+                      WHERE user_id = $1 AND currency = 'PHIVO' AND status = 'SETTLED'
+                        AND source_type IN ('ADMIN_ADJUSTMENT', 'UNILEVEL_ROYALTY', 'P2P_TRANSFER_SENT', 'P2P_TRANSFER_RECEIVED')), 0)
+        ) AS available_balance
+        `,
+        [targetUser.id]
+      );
+      currentBalance = Number(Number(phivoRes.rows[0]?.available_balance || 0).toFixed(6));
     }
     if (cleanDirection === "DEBIT" && currentBalance < numAmount) {
       const err = new Error(
@@ -8696,7 +8864,7 @@ async function executeAdminWalletAdjustment(params) {
     }
     const ledgerId = uuidv412();
     const sourceId = uuidv412();
-    const publicTxnId = generateLedgerTransactionPublicId();
+    const publicTxnId2 = generateLedgerTransactionPublicId();
     const sourceRef = idempotencyKey || params.adminPublicId;
     const description = `Admin Adjustment (${cleanDirection}): ${cleanReason}`;
     await txClient.query(
@@ -8707,9 +8875,11 @@ async function executeAdminWalletAdjustment(params) {
       )
       VALUES ($1, $2, $3, $4, 'ADMIN_ADJUSTMENT', $5, $6, $7, $8, $9, 'SETTLED', CURRENT_TIMESTAMP)
       `,
-      [ledgerId, publicTxnId, targetUser.id, cleanDirection, sourceId, sourceRef, description, numAmount, cleanAsset]
+      [ledgerId, publicTxnId2, targetUser.id, cleanDirection, sourceId, sourceRef, description, numAmount, cleanAsset]
     );
-    const newBalance = cleanDirection === "CREDIT" ? currentBalance + numAmount : currentBalance - numAmount;
+    const newBalance2 = Number(
+      (cleanDirection === "CREDIT" ? currentBalance + numAmount : currentBalance - numAmount).toFixed(8)
+    );
     await txClient.query(
       `
       INSERT INTO admin_audit_logs (
@@ -8733,38 +8903,19 @@ async function executeAdminWalletAdjustment(params) {
           direction: cleanDirection,
           amount: numAmount,
           reason: cleanReason,
-          publicTxnId,
+          publicTxnId: publicTxnId2,
           idempotencyKey,
           previousBalance: currentBalance,
-          newBalance
+          newBalance: newBalance2
         }),
         params.ipAddress || null
       ]
     );
-    createNotification({
-      userId: targetUser.id,
-      type: "SECURITY_ALERT",
-      title: cleanDirection === "CREDIT" ? "Account Credit" : "Account Debit",
-      message: `An ${cleanDirection === "CREDIT" ? "account credit" : "account debit"} of ${numAmount} ${cleanAsset} was applied to your balance.`,
-      sourceType: "ADMIN_ADJUSTMENT",
-      sourceId: publicTxnId
-    }).catch(console.error);
-    try {
-      notificationEmitter.emit(`notification:${targetUser.id}`, {
-        type: "WALLET_UPDATED",
-        asset: cleanAsset,
-        direction: cleanDirection,
-        amount: numAmount,
-        newBalance,
-        publicTxnId
-      });
-    } catch {
-    }
     return {
       success: true,
       isDuplicate: false,
       transaction: {
-        publicTxnId,
+        publicTxnId: publicTxnId2,
         targetUserId: targetUser.id,
         targetPublicId: targetUser.public_id,
         asset: cleanAsset,
@@ -8772,11 +8923,32 @@ async function executeAdminWalletAdjustment(params) {
         amount: numAmount,
         reason: cleanReason,
         previousBalance: currentBalance,
-        newBalance,
+        newBalance: newBalance2,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       }
     };
   });
+  const { targetUserId, publicTxnId, newBalance } = committedResult.transaction;
+  void createNotification({
+    userId: targetUserId,
+    type: "SECURITY_ALERT",
+    title: cleanDirection === "CREDIT" ? "Account Credit" : "Account Debit",
+    message: `An ${cleanDirection === "CREDIT" ? "account credit" : "account debit"} of ${numAmount} ${cleanAsset} was applied to your balance.`,
+    sourceType: "ADMIN_ADJUSTMENT",
+    sourceId: publicTxnId
+  }).catch((err) => console.warn("[AdminWalletAdjustment] Post-commit notification warning:", err));
+  try {
+    notificationEmitter.emit(`notification:${targetUserId}`, {
+      type: "WALLET_UPDATED",
+      asset: cleanAsset,
+      direction: cleanDirection,
+      amount: numAmount,
+      newBalance,
+      publicTxnId
+    });
+  } catch {
+  }
+  return committedResult;
 }
 async function setUserAccountStatus(params) {
   const db = await getDb();
@@ -11684,9 +11856,9 @@ async function reconcileAllUserBalances(dbClient) {
   }
   return synced;
 }
-async function getWalletSummary(userId) {
-  await syncUserLedger(userId);
-  const db = await getDb();
+async function getWalletSummary(userId, dbClient) {
+  const db = dbClient || await getDb();
+  await syncUserLedger(userId, db);
   const aggRes = await db.query(
     `
     SELECT 
@@ -12043,7 +12215,7 @@ async function executeEcosystemWalletTransfer(userId, fromVault, toVault, amount
   const db = await getDb();
   return await db.transaction(async (trx) => {
     await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
-    const walletSummary = await getWalletSummary(userId);
+    const walletSummary = await getWalletSummary(userId, trx);
     const available = fromVault === "MAIN_WALLET" ? walletSummary.mainWalletBalance : walletSummary.availableBalance;
     if (available < amount) {
       throw new Error(`INSUFFICIENT_BALANCE: Available balance of $${available.toFixed(2)} USDT is insufficient for $${amount.toFixed(2)} USDT transfer.`);
@@ -12648,9 +12820,8 @@ async function evaluateUserRankPromotion(userId, dbClient) {
 async function evaluateUserRankPromotionInternal(userId, dbClient) {
   const db = dbClient || await getDb();
   await ensurePromotionTables(db);
-  await db.query("BEGIN");
-  try {
-    await db.query(
+  const txOutcome = await db.transaction(async (trx) => {
+    await trx.query(
       `
       INSERT INTO user_promotion_states (
         id, user_id, current_rank, current_rank_order, next_rank, next_rank_order,
@@ -12664,58 +12835,48 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
       `,
       [uuidv416(), userId]
     );
-    const lockedRes = await db.query(
+    const lockedRes = await trx.query(
       `SELECT * FROM user_promotion_states WHERE user_id = $1 FOR UPDATE`,
       [userId]
     );
     const state = lockedRes.rows[0];
-    const currentRank = state.current_rank;
+    const currentRank2 = state.current_rank;
     const nextRank = state.next_rank;
     const currentOrder = Number(state.current_rank_order);
     const nextOrder = state.next_rank_order !== null ? Number(state.next_rank_order) : null;
     if (!nextRank || nextOrder === null || currentOrder >= 6) {
-      await db.query("COMMIT");
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: "EARLY",
         evaluatedRank: null,
-        previousRank: currentRank,
-        currentRank,
-        reason: "TOP_RANK_ALREADY_ACHIEVED",
-        event: null,
-        state: currentState
+        previousRank: currentRank2,
+        currentRank: currentRank2,
+        reason: "TOP_RANK_ALREADY_ACHIEVED"
       };
     }
-    const ruleRes = await db.query(
+    const ruleRes = await trx.query(
       `SELECT * FROM promotion_rules WHERE rank_key = $1 AND status = 'ACTIVE'`,
       [nextRank]
     );
     if (ruleRes.rows.length === 0) {
-      await db.query("COMMIT");
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: "EARLY",
         evaluatedRank: nextRank,
-        previousRank: currentRank,
-        currentRank,
-        reason: `TARGET_RULE_INACTIVE_OR_NOT_FOUND (${nextRank})`,
-        event: null,
-        state: currentState
+        previousRank: currentRank2,
+        currentRank: currentRank2,
+        reason: `TARGET_RULE_INACTIVE_OR_NOT_FOUND (${nextRank})`
       };
     }
-    const targetRule = ruleRes.rows[0];
-    const targetOrder = Number(targetRule.rank_order);
+    const targetRule2 = ruleRes.rows[0];
+    const targetOrder = Number(targetRule2.rank_order);
     if (targetOrder !== currentOrder + 1) {
-      await db.query("ROLLBACK");
-      throw new Error(`Integrity violation: Attempted to evaluate non-sequential rank ${nextRank} (order ${targetOrder}) for user at rank ${currentRank} (order ${currentOrder}).`);
+      throw new Error(`Integrity violation: Attempted to evaluate non-sequential rank ${nextRank} (order ${targetOrder}) for user at rank ${currentRank2} (order ${currentOrder}).`);
     }
     if (currentOrder > 0) {
-      const lowerCountRes = await db.query(
+      const lowerCountRes = await trx.query(
         `SELECT COUNT(*)::int AS count FROM user_promotion_events WHERE user_id = $1 AND status = 'COMPLETED' AND rank_order <= $2`,
         [userId, currentOrder]
       );
       if (Number(lowerCountRes.rows[0].count) !== currentOrder) {
-        await db.query("ROLLBACK");
         throw new Error(`Sequential integrity violation: User has missing completed previous promotion events.`);
       }
     }
@@ -12725,8 +12886,8 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
     let actualLeft = 0;
     let actualRight = 0;
     let qualifyingLeadersData = null;
-    if (targetRule.qualification_type === "MATCHING") {
-      const volumeRes = await db.query(
+    if (targetRule2.qualification_type === "MATCHING") {
+      const volumeRes = await trx.query(
         `
         SELECT 
           COALESCE(SUM(CASE WHEN side = 'LEFT' THEN volume_units ELSE 0 END), 0)::int AS left_units,
@@ -12742,36 +12903,35 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
       const cumConsumedRight = Number(state.cumulative_consumed_right || 0);
       actualLeft = Math.max(0, totalActiveLeft - cumConsumedLeft);
       actualRight = Math.max(0, totalActiveRight - cumConsumedRight);
-      const reqLeft = Number(targetRule.required_left);
-      const reqRight = Number(targetRule.required_right);
+      const reqLeft = Number(targetRule2.required_left);
+      const reqRight = Number(targetRule2.required_right);
       isQualified = actualLeft >= reqLeft && actualRight >= reqRight;
       if (isQualified) {
         consumedLeft = reqLeft;
         consumedRight = reqRight;
       }
-    } else if (targetRule.qualification_type === "LEADERSHIP") {
-      const requiredLeaderRank = targetRule.required_leader_rank;
+    } else if (targetRule2.qualification_type === "LEADERSHIP") {
+      const requiredLeaderRank = targetRule2.required_leader_rank;
       if (!requiredLeaderRank) {
-        await db.query("ROLLBACK");
         throw new Error(`Rule configuration defect: Leadership rank ${nextRank} requires leader rank definition.`);
       }
-      const leaderData = await getDownlineLeaderCounts(userId, requiredLeaderRank, db);
+      const leaderData = await getDownlineLeaderCounts(userId, requiredLeaderRank, trx);
       actualLeft = leaderData.leftLeaders;
       actualRight = leaderData.rightLeaders;
       qualifyingLeadersData = {
         leftLeaders: leaderData.leftLeaderDetails.map((l) => l.userId),
         rightLeaders: leaderData.rightLeaderDetails.map((l) => l.userId)
       };
-      const reqLeft = Number(targetRule.required_left);
-      const reqRight = Number(targetRule.required_right);
-      if (targetRule.leg_balance_rule === "FLEXIBLE") {
+      const reqLeft = Number(targetRule2.required_left);
+      const reqRight = Number(targetRule2.required_right);
+      if (targetRule2.leg_balance_rule === "FLEXIBLE") {
         isQualified = actualLeft >= reqLeft && actualRight >= reqRight || actualLeft >= reqRight && actualRight >= reqLeft;
       } else {
         isQualified = actualLeft >= reqLeft && actualRight >= reqRight;
       }
     }
     if (!isQualified) {
-      await db.query(
+      await trx.query(
         `
         UPDATE user_promotion_states
         SET 
@@ -12783,7 +12943,7 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
         `,
         [actualLeft, actualRight, userId]
       );
-      await db.query(
+      await trx.query(
         `
         INSERT INTO promotion_audit_logs (
           id, user_id, action, from_rank, to_rank, details_json, actor_type, reason, created_at
@@ -12793,38 +12953,34 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
         [
           uuidv416(),
           userId,
-          currentRank,
+          currentRank2,
           nextRank,
           JSON.stringify({
             actualLeft,
             actualRight,
-            requiredLeft: targetRule.required_left,
-            requiredRight: targetRule.required_right,
-            qualificationType: targetRule.qualification_type
+            requiredLeft: targetRule2.required_left,
+            requiredRight: targetRule2.required_right,
+            qualificationType: targetRule2.qualification_type
           })
         ]
       );
-      await db.query("COMMIT");
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: "EARLY",
         evaluatedRank: nextRank,
-        previousRank: currentRank,
-        currentRank,
-        reason: "QUALIFICATION_INCOMPLETE",
-        event: null,
-        state: currentState
+        previousRank: currentRank2,
+        currentRank: currentRank2,
+        reason: "QUALIFICATION_INCOMPLETE"
       };
     }
     const eventId = uuidv416();
     const publicPromotionId = generatePublicPromotionId();
-    const rewardType = targetRule.reward_type || "USDT";
-    const rewardUsd = rewardType === "NON_CASH" ? 0 : Number(targetRule.reward_usd || 0);
-    const rewardTitle = targetRule.reward_title || null;
-    const rewardDescription = targetRule.reward_description || null;
-    const rewardDisplayValueUsd = targetRule.reward_display_value_usd !== null && targetRule.reward_display_value_usd !== void 0 ? Number(targetRule.reward_display_value_usd) : null;
-    const ruleVersion = Number(targetRule.version || 1);
-    const insertEventRes = await db.query(
+    const rewardType = targetRule2.reward_type || "USDT";
+    const rewardUsd = rewardType === "NON_CASH" ? 0 : Number(targetRule2.reward_usd || 0);
+    const rewardTitle = targetRule2.reward_title || null;
+    const rewardDescription = targetRule2.reward_description || null;
+    const rewardDisplayValueUsd = targetRule2.reward_display_value_usd !== null && targetRule2.reward_display_value_usd !== void 0 ? Number(targetRule2.reward_display_value_usd) : null;
+    const ruleVersion = Number(targetRule2.version || 1);
+    const insertEventRes = await trx.query(
       `
       INSERT INTO user_promotion_events (
         id, public_promotion_id, user_id, rank_key, rank_name, rank_order,
@@ -12849,13 +13005,13 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
         eventId,
         publicPromotionId,
         userId,
-        targetRule.rank_key,
-        targetRule.rank_name,
+        targetRule2.rank_key,
+        targetRule2.rank_name,
         targetOrder,
-        currentRank,
-        targetRule.qualification_type,
-        targetRule.required_left,
-        targetRule.required_right,
+        currentRank2,
+        targetRule2.qualification_type,
+        targetRule2.required_left,
+        targetRule2.required_right,
         actualLeft,
         actualRight,
         consumedLeft,
@@ -12869,27 +13025,23 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
         qualifyingLeadersData ? JSON.stringify(qualifyingLeadersData) : null,
         JSON.stringify({
           evaluatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          qualificationType: targetRule.qualification_type,
+          qualificationType: targetRule2.qualification_type,
           consumedLeft,
           consumedRight
         })
       ]
     );
     if (insertEventRes.rows.length === 0) {
-      await db.query("ROLLBACK");
-      const currentState = await getUserPromotionState(userId, db);
       return {
-        promoted: false,
+        kind: "EARLY",
         evaluatedRank: nextRank,
-        previousRank: currentRank,
-        currentRank: currentState.currentRank,
-        reason: "ALREADY_PROMOTED_CONCURRENTLY",
-        event: null,
-        state: currentState
+        previousRank: currentRank2,
+        currentRank: currentRank2,
+        reason: "ALREADY_PROMOTED_CONCURRENTLY"
       };
     }
-    const createdEventRow = insertEventRes.rows[0];
-    const nextLadderRes = await db.query(
+    const createdEventRow2 = insertEventRes.rows[0];
+    const nextLadderRes = await trx.query(
       `SELECT * FROM promotion_rules WHERE rank_order = $1 AND status = 'ACTIVE'`,
       [targetOrder + 1]
     );
@@ -12900,7 +13052,7 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
     const newReqRight = newNextRule ? Number(newNextRule.required_right) : 0;
     const newCumConsumedLeft = Number(state.cumulative_consumed_left || 0) + consumedLeft;
     const newCumConsumedRight = Number(state.cumulative_consumed_right || 0) + consumedRight;
-    await db.query(
+    await trx.query(
       `
       UPDATE user_promotion_states
       SET 
@@ -12921,7 +13073,7 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
       WHERE user_id = $10
       `,
       [
-        targetRule.rank_key,
+        targetRule2.rank_key,
         targetOrder,
         newNextRank,
         newNextOrder,
@@ -12933,7 +13085,7 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
         userId
       ]
     );
-    await db.query(
+    await trx.query(
       `
       INSERT INTO promotion_audit_logs (
         id, user_id, action, from_rank, to_rank, details_json, actor_type, reason, created_at
@@ -12943,13 +13095,13 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
       [
         uuidv416(),
         userId,
-        currentRank,
-        targetRule.rank_key,
+        currentRank2,
+        targetRule2.rank_key,
         JSON.stringify({
           eventId,
           publicPromotionId,
-          rankKey: targetRule.rank_key,
-          rankName: targetRule.rank_name,
+          rankKey: targetRule2.rank_key,
+          rankName: targetRule2.rank_name,
           rankOrder: targetOrder,
           consumedLeft,
           consumedRight,
@@ -12963,13 +13115,13 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
     );
     if (rewardType === "USDT" && rewardUsd > 0) {
       let milestoneKey = `RANK_${targetOrder}`;
-      if (targetRule.rank_key === "NODE_BUILDER") milestoneKey = "20/20";
-      else if (targetRule.rank_key === "NODE_MASTER") milestoneKey = "50/50";
-      else if (targetRule.rank_key === "NODE_CAPTAIN") milestoneKey = "100/100";
+      if (targetRule2.rank_key === "NODE_BUILDER") milestoneKey = "20/20";
+      else if (targetRule2.rank_key === "NODE_MASTER") milestoneKey = "50/50";
+      else if (targetRule2.rank_key === "NODE_CAPTAIN") milestoneKey = "100/100";
       try {
         const bonusId = uuidv416();
         const publicBonusId = generatePromotionBonusPublicId();
-        await db.query(
+        await trx.query(
           `
           INSERT INTO promotion_bonuses (
             id, public_bonus_id, user_id, milestone,
@@ -12987,9 +13139,9 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
           sourceId: bonusId,
           sourceRef: publicBonusId,
           amount: rewardUsd,
-          description: `Promotion Milestone Bonus - ${milestoneKey} (${targetRule.rank_name})`,
+          description: `Promotion Milestone Bonus - ${milestoneKey} (${targetRule2.rank_name})`,
           createdAt: /* @__PURE__ */ new Date(),
-          dbClient: db
+          dbClient: trx
         }).catch((err) => {
           console.warn("[LeadershipRankService] Ledger credit posting notice:", err);
         });
@@ -12997,65 +13149,82 @@ async function evaluateUserRankPromotionInternal(userId, dbClient) {
         console.warn("[LeadershipRankService] Error recording milestone bonus:", bonusErr);
       }
     }
-    try {
+    const postCommitNotify = async () => {
       if (rewardType === "NON_CASH") {
         await notifyPromotionEarned({
           userId,
           bonusUsd: 0,
-          milestoneTitle: `${targetRule.rank_name} Rank Achieved: ${rewardTitle || "Non-Cash Entitlement"}`,
+          milestoneTitle: `${targetRule2.rank_name} Rank Achieved: ${rewardTitle || "Non-Cash Entitlement"}`,
           bonusId: eventId
         });
       } else {
         await notifyPromotionEarned({
           userId,
           bonusUsd: rewardUsd,
-          milestoneTitle: `${targetRule.rank_name} Rank Achieved`,
+          milestoneTitle: `${targetRule2.rank_name} Rank Achieved`,
           bonusId: eventId
         });
       }
-    } catch (notifErr) {
-    }
-    await db.query("COMMIT");
-    const updatedState = await getUserPromotionState(userId, db);
-    const eventResult = {
-      id: createdEventRow.id,
-      publicPromotionId: createdEventRow.public_promotion_id,
-      userId: createdEventRow.user_id,
-      rankKey: createdEventRow.rank_key,
-      rankName: createdEventRow.rank_name,
-      rankOrder: Number(createdEventRow.rank_order),
-      previousRank: createdEventRow.previous_rank,
-      qualificationType: createdEventRow.qualification_type,
-      requiredLeft: Number(createdEventRow.required_left),
-      requiredRight: Number(createdEventRow.required_right),
-      actualLeft: Number(createdEventRow.actual_left),
-      actualRight: Number(createdEventRow.actual_right),
-      consumedLeft: Number(createdEventRow.consumed_left),
-      consumedRight: Number(createdEventRow.consumed_right),
-      ruleVersion: Number(createdEventRow.rule_version),
-      rewardType: createdEventRow.reward_type || "USDT",
-      rewardUsd: Number(createdEventRow.reward_usd || 0),
-      rewardTitle: createdEventRow.reward_title || null,
-      rewardDescription: createdEventRow.reward_description || null,
-      rewardDisplayValueUsd: createdEventRow.reward_display_value_usd !== null && createdEventRow.reward_display_value_usd !== void 0 ? Number(createdEventRow.reward_display_value_usd) : null,
-      qualifyingLeaderIds: createdEventRow.qualifying_leader_ids_json ? JSON.parse(createdEventRow.qualifying_leader_ids_json) : null,
-      status: "COMPLETED",
-      completedAt: new Date(createdEventRow.completed_at).toISOString(),
-      createdAt: new Date(createdEventRow.created_at).toISOString()
     };
     return {
-      promoted: true,
-      evaluatedRank: targetRule.rank_key,
-      previousRank: currentRank,
-      currentRank: targetRule.rank_key,
-      reason: "PROMOTION_SUCCESS",
-      event: eventResult,
-      state: updatedState
+      kind: "PROMOTED",
+      targetRule: targetRule2,
+      currentRank: currentRank2,
+      createdEventRow: createdEventRow2,
+      postCommitNotify
     };
-  } catch (err) {
-    await db.query("ROLLBACK");
-    throw err;
+  });
+  if (txOutcome.kind === "EARLY") {
+    const currentState = await getUserPromotionState(userId, db);
+    return {
+      promoted: false,
+      evaluatedRank: txOutcome.evaluatedRank,
+      previousRank: txOutcome.previousRank,
+      currentRank: txOutcome.reason === "ALREADY_PROMOTED_CONCURRENTLY" ? currentState.currentRank : txOutcome.currentRank,
+      reason: txOutcome.reason,
+      event: null,
+      state: currentState
+    };
   }
+  void txOutcome.postCommitNotify().catch(() => {
+  });
+  const { createdEventRow, targetRule, currentRank } = txOutcome;
+  const updatedState = await getUserPromotionState(userId, db);
+  const eventResult = {
+    id: createdEventRow.id,
+    publicPromotionId: createdEventRow.public_promotion_id,
+    userId: createdEventRow.user_id,
+    rankKey: createdEventRow.rank_key,
+    rankName: createdEventRow.rank_name,
+    rankOrder: Number(createdEventRow.rank_order),
+    previousRank: createdEventRow.previous_rank,
+    qualificationType: createdEventRow.qualification_type,
+    requiredLeft: Number(createdEventRow.required_left),
+    requiredRight: Number(createdEventRow.required_right),
+    actualLeft: Number(createdEventRow.actual_left),
+    actualRight: Number(createdEventRow.actual_right),
+    consumedLeft: Number(createdEventRow.consumed_left),
+    consumedRight: Number(createdEventRow.consumed_right),
+    ruleVersion: Number(createdEventRow.rule_version),
+    rewardType: createdEventRow.reward_type || "USDT",
+    rewardUsd: Number(createdEventRow.reward_usd || 0),
+    rewardTitle: createdEventRow.reward_title || null,
+    rewardDescription: createdEventRow.reward_description || null,
+    rewardDisplayValueUsd: createdEventRow.reward_display_value_usd !== null && createdEventRow.reward_display_value_usd !== void 0 ? Number(createdEventRow.reward_display_value_usd) : null,
+    qualifyingLeaderIds: createdEventRow.qualifying_leader_ids_json ? JSON.parse(createdEventRow.qualifying_leader_ids_json) : null,
+    status: "COMPLETED",
+    completedAt: new Date(createdEventRow.completed_at).toISOString(),
+    createdAt: new Date(createdEventRow.created_at).toISOString()
+  };
+  return {
+    promoted: true,
+    evaluatedRank: targetRule.rank_key,
+    previousRank: currentRank,
+    currentRank: targetRule.rank_key,
+    reason: "PROMOTION_SUCCESS",
+    event: eventResult,
+    state: updatedState
+  };
 }
 async function getUserPromotionAuditLogs(userId, dbClient) {
   const db = dbClient || await getDb();
@@ -13101,10 +13270,9 @@ async function adminManualRankCorrection(adminId, adminPublicId, userId, targetR
   }
   const currentState = await getUserPromotionState(userId, db);
   const fromRank = currentState.currentRank;
-  await db.query("BEGIN");
-  try {
+  await db.transaction(async (trx) => {
     const nextRule = ladder.find((r) => r.rankOrder === targetRule.rankOrder + 1);
-    await db.query(
+    await trx.query(
       `
       UPDATE user_promotion_states
       SET 
@@ -13125,7 +13293,7 @@ async function adminManualRankCorrection(adminId, adminPublicId, userId, targetR
         userId
       ]
     );
-    await db.query(
+    await trx.query(
       `
       INSERT INTO promotion_audit_logs (
         id, user_id, action, from_rank, to_rank, details_json, actor_type, actor_id, reason, created_at
@@ -13148,12 +13316,8 @@ async function adminManualRankCorrection(adminId, adminPublicId, userId, targetR
         reason
       ]
     );
-    await db.query("COMMIT");
-    return await getUserPromotionState(userId, db);
-  } catch (err) {
-    await db.query("ROLLBACK");
-    throw err;
-  }
+  });
+  return await getUserPromotionState(userId, db);
 }
 var userEvaluationLocks;
 var init_leadershipRankService = __esm({
@@ -13991,17 +14155,46 @@ var init_unilevelMultiProductMigration = __esm({
 });
 
 // src/server/db/db.ts
+var db_exports = {};
+__export(db_exports, {
+  closeDb: () => closeDb,
+  getDb: () => getDb,
+  getDbPoolStats: () => getDbPoolStats,
+  getEffectiveDatabaseUrl: () => getEffectiveDatabaseUrl,
+  isTransientDbConnectionError: () => isTransientDbConnectionError,
+  sanitizeDbErrorMessage: () => sanitizeDbErrorMessage
+});
 import { PGlite } from "@electric-sql/pglite";
 import { Pool } from "pg";
 import fs from "fs";
 import path from "path";
 import { v4 as uuidv417 } from "uuid";
+function sanitizeDbErrorMessage(input) {
+  if (!input) return "";
+  return String(input).replace(/(postgres(?:ql)?:\/\/[^:]+:)[^@]+(@)/gi, "$1***$2").replace(/(password\s*=\s*)(['"]?)[^\s;'"\\]+\2/gi, "$1***").replace(/([?&](?:password|secret|token|apiKey)=)[^&]+/gi, "$1***");
+}
+function isTransientDbConnectionError(err) {
+  if (!err) return false;
+  const anyErr = err;
+  const parts = [
+    anyErr?.message,
+    anyErr?.code,
+    anyErr?.cause?.message,
+    anyErr?.cause?.code
+  ].filter(Boolean).map((v) => String(v));
+  const combined = parts.join(" | ");
+  const combinedLower = combined.toLowerCase();
+  return combinedLower.includes("connection terminated") || combinedLower.includes("query read timeout") || combinedLower.includes("timed out") || combinedLower.includes("timeout exceeded when trying to connect") || combinedLower.includes("cannot use a pool after calling end") || combinedLower.includes("client has encountered a connection error") || combinedLower.includes("socket") || combined.includes("ECONNRESET") || combined.includes("ECONNREFUSED") || combined.includes("ETIMEDOUT") || combined.includes("EPIPE") || combined.includes("57P01") || combined.includes("57P02") || combined.includes("57P03") || combined.includes("08000") || combined.includes("08001") || combined.includes("08003") || combined.includes("08004") || combined.includes("08006");
+}
 function getEffectiveDatabaseUrl() {
   if ((process.env.NODE_ENV || "").toLowerCase() === "test" && process.env.PGLITE_DATA_DIR?.trim()) {
     return void 0;
   }
   if (process.env.DATABASE_URL?.trim()) {
-    return process.env.DATABASE_URL.trim();
+    let cleaned = process.env.DATABASE_URL.trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+    cleaned = cleaned.replace(/^DATABASE_URL\s*=\s*/i, "").trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+    cleaned = cleaned.replace(/^postgresql:\/\//i, "postgresql://").replace(/^postgres:\/\//i, "postgres://");
+    return cleaned;
   }
   if (process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME) {
     const isUnix = process.env.SQL_HOST.startsWith("/");
@@ -14025,78 +14218,119 @@ async function getDb() {
     try {
       const isProduction = (process.env.APP_ENV || "").toLowerCase() === "production" || (process.env.NODE_ENV || "").toLowerCase() === "production";
       const databaseUrl = getEffectiveDatabaseUrl();
-      if (isProduction && (!databaseUrl || databaseUrl.includes("placeholder") || databaseUrl.includes("YOUR_"))) {
-        throw new Error("[DB Fatal Error] DATABASE_URL is strictly required in production mode. Refusing to start with volatile fallback.");
+      const lowerUrl = (databaseUrl || "").toLowerCase();
+      const hasPlaceholder = lowerUrl.includes("placeholder");
+      const hasYourTemplate = (databaseUrl || "").includes("YOUR_");
+      const hasPgScheme = Boolean(
+        databaseUrl && (databaseUrl.startsWith("postgres://") || databaseUrl.startsWith("postgresql://"))
+      );
+      const hasValidPostgresUrl = Boolean(databaseUrl && !hasPlaceholder && !hasYourTemplate && hasPgScheme);
+      if (isProduction && !hasValidPostgresUrl) {
+        let reason = "MISSING_OR_EMPTY";
+        if (databaseUrl) {
+          if (hasPlaceholder) reason = "CONTAINS_PLACEHOLDER";
+          else if (hasYourTemplate) reason = "CONTAINS_TEMPLATE_YOUR_";
+          else if (!hasPgScheme) {
+            const schemeOnly = databaseUrl.includes("://") ? databaseUrl.split("://")[0].slice(0, 24) : "NO_SCHEME";
+            reason = `INVALID_SCHEME (${schemeOnly})`;
+          }
+        }
+        const err = new Error(
+          `[DB Fatal Error] Invalid or missing PostgreSQL DATABASE_URL in production mode [reason=${reason}]. Refusing to start with volatile PGlite fallback.`
+        );
+        err.code = "INVALID_DATABASE_URL";
+        throw err;
       }
       let client = null;
-      if (databaseUrl && !databaseUrl.includes("placeholder") && !databaseUrl.includes("YOUR_") && (databaseUrl.startsWith("postgres://") || databaseUrl.startsWith("postgresql://"))) {
+      if (hasValidPostgresUrl && databaseUrl) {
         try {
+          let parsedUrl = null;
+          let socketHostParam = "";
           let safeHost = "localhost";
-          let safeDbName = "unknown";
+          let safeDbName = "postgres";
+          let sslModeParam = "";
           try {
-            const parsedUrl = new URL(databaseUrl);
-            safeHost = parsedUrl.hostname || "unix-socket";
-            safeDbName = parsedUrl.pathname ? parsedUrl.pathname.replace(/^\//, "") : "default";
+            parsedUrl = new URL(databaseUrl);
+            socketHostParam = (parsedUrl.searchParams.get("host") || "").trim();
+            sslModeParam = (parsedUrl.searchParams.get("sslmode") || "").trim().toLowerCase();
+            safeDbName = (parsedUrl.pathname ? parsedUrl.pathname.replace(/^\//, "") : "postgres") || "postgres";
           } catch {
-            safeHost = "custom-connection";
+            parsedUrl = null;
           }
-          console.log(`[DB Identity] Engine: PostgreSQL (Cloud SQL) | Host: ${safeHost} | Database: ${safeDbName}`);
-          const isUnixSocket = databaseUrl.includes("host=/") || databaseUrl.includes("host=%2F") || databaseUrl.startsWith("/");
+          const isUnixSocket = Boolean(
+            socketHostParam.startsWith("/") || databaseUrl.includes("/cloudsql/") || databaseUrl.includes("host=/") || databaseUrl.includes("host=%2F") || databaseUrl.startsWith("/")
+          );
+          if (isUnixSocket) {
+            safeHost = socketHostParam || "/cloudsql/...";
+          } else if (parsedUrl?.hostname) {
+            safeHost = parsedUrl.hostname;
+          } else {
+            safeHost = "custom-tcp-host";
+          }
+          const preferredSsl = isUnixSocket ? false : sslModeParam === "disable" ? false : { rejectUnauthorized: false };
+          console.log(
+            `[DB Identity] Engine: PostgreSQL (Cloud SQL) | Mode: ${isUnixSocket ? "unix_socket" : "tcp"} | Host: ${safeHost} | Database: ${safeDbName} | SSL: ${preferredSsl ? "enabled" : "disabled"}`
+          );
           let pool = null;
+          let activeSslOption = preferredSsl;
           const poolConfig = {
-            connectionTimeoutMillis: 1e4,
-            idleTimeoutMillis: 3e4,
+            connectionTimeoutMillis: 25e3,
+            idleTimeoutMillis: 2e4,
+            maxLifetimeSeconds: 1800,
+            query_timeout: 25e3,
+            statement_timeout: 2e4,
+            idle_in_transaction_session_timeout: 15e3,
+            options: "-c statement_timeout=20000 -c idle_in_transaction_session_timeout=15000",
             max: 20,
             keepAlive: true,
-            keepAliveInitialDelayMillis: 1e4
+            keepAliveInitialDelayMillis: 5e3
           };
           const buildPgPool = (sslOption) => {
             if (isUnixSocket) {
+              if (parsedUrl && socketHostParam.startsWith("/")) {
+                return new Pool({
+                  host: socketHostParam,
+                  user: decodeURIComponent(parsedUrl.username || ""),
+                  password: decodeURIComponent(parsedUrl.password || ""),
+                  database: safeDbName,
+                  ssl: false,
+                  ...poolConfig
+                });
+              }
               return new Pool({
                 connectionString: databaseUrl,
                 ssl: false,
                 ...poolConfig
               });
             }
-            try {
-              const url = new URL(databaseUrl);
+            if (parsedUrl) {
               return new Pool({
-                host: url.hostname,
-                port: parseInt(url.port || "5432", 10),
-                user: decodeURIComponent(url.username),
-                password: decodeURIComponent(url.password),
-                database: (url.pathname ? url.pathname.replace(/^\//, "") : "postgres") || "postgres",
-                ssl: sslOption,
-                ...poolConfig
-              });
-            } catch {
-              return new Pool({
-                connectionString: databaseUrl,
+                host: parsedUrl.hostname,
+                port: parseInt(parsedUrl.port || "5432", 10),
+                user: decodeURIComponent(parsedUrl.username || ""),
+                password: decodeURIComponent(parsedUrl.password || ""),
+                database: safeDbName,
                 ssl: sslOption,
                 ...poolConfig
               });
             }
+            return new Pool({
+              connectionString: databaseUrl,
+              ssl: sslOption,
+              ...poolConfig
+            });
           };
           const probePool = async (candidate) => {
             candidate.on("error", (err) => {
-              console.warn("[DB Pool Background Warning]:", err?.message || err);
+              console.warn("[DB Pool Background Warning]:", sanitizeDbErrorMessage(err?.message || String(err)));
             });
             await Promise.race([
               candidate.query("SELECT 1"),
               new Promise(
-                (_, reject) => setTimeout(() => reject(new Error("PostgreSQL connection probe timeout (10000ms)")), 1e4)
+                (_, reject) => setTimeout(() => reject(new Error("PostgreSQL connection probe timeout (18000ms)")), 18e3)
               )
             ]);
           };
-          let preferredSsl = isUnixSocket ? false : { rejectUnauthorized: false };
-          try {
-            const parsedForSsl = new URL(databaseUrl);
-            const sslMode = (parsedForSsl.searchParams.get("sslmode") || "").toLowerCase();
-            if (sslMode === "disable") {
-              preferredSsl = false;
-            }
-          } catch {
-          }
           let lastConnectErr = null;
           const sslCandidates = isUnixSocket ? [false] : preferredSsl === false ? [false, { rejectUnauthorized: false }] : [{ rejectUnauthorized: false }, false];
           for (const sslOpt of sslCandidates) {
@@ -14104,6 +14338,7 @@ async function getDb() {
             try {
               await probePool(candidate);
               pool = candidate;
+              activeSslOption = sslOpt;
               break;
             } catch (probeErr) {
               lastConnectErr = probeErr;
@@ -14117,9 +14352,10 @@ async function getDb() {
               }
               const retryCandidate = buildPgPool(sslOpt);
               try {
-                await new Promise((r) => setTimeout(r, 400));
+                await new Promise((r) => setTimeout(r, 600));
                 await probePool(retryCandidate);
                 pool = retryCandidate;
+                activeSslOption = sslOpt;
                 break;
               } catch (retryErr) {
                 lastConnectErr = retryErr;
@@ -14132,81 +14368,187 @@ async function getDb() {
           if (!pool) {
             throw lastConnectErr || new Error("Failed to connect to PostgreSQL");
           }
-          const activePool = pool;
-          async function executeQueryWithRetry(queryFn, maxRetries = 2, delayMs = 300) {
+          let currentPool = pool;
+          let lastPoolRecycleAt = 0;
+          const recycleStalePool = (reason) => {
+            const now = Date.now();
+            const isPoolEnded = reason.toLowerCase().includes("after calling end");
+            if (!isPoolEnded && now - lastPoolRecycleAt < 5e3) return;
+            lastPoolRecycleAt = now;
+            console.warn(`[DB Self-Heal] Recycling stale PostgreSQL pool due to: ${sanitizeDbErrorMessage(reason)}`);
+            const oldPool = currentPool;
+            const freshPool = buildPgPool(activeSslOption);
+            freshPool.on("error", (err) => {
+              console.warn("[DB Pool Background Warning]:", sanitizeDbErrorMessage(err?.message || String(err)));
+            });
+            currentPool = freshPool;
+            globalThis.__phivonexPool = freshPool;
+            const drainTimer = setTimeout(() => {
+              oldPool.end().catch(() => {
+              });
+            }, 15e3);
+            if (typeof drainTimer.unref === "function") {
+              drainTimer.unref();
+            }
+          };
+          const withHardTimeout = (promise, timeoutMs, label) => {
+            return new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+              }, timeoutMs);
+              promise.then(
+                (val) => {
+                  clearTimeout(timer);
+                  resolve(val);
+                },
+                (err) => {
+                  clearTimeout(timer);
+                  reject(err);
+                }
+              );
+            });
+          };
+          async function executeQueryWithRetry(queryFn, maxRetries = 2, delayMs = 600) {
             let attempt = 0;
             while (true) {
               try {
-                return await queryFn();
+                return await withHardTimeout(queryFn(currentPool), 3e4, "PostgreSQL query");
               } catch (err) {
                 attempt++;
-                const msg = err?.message || "";
-                const code = err?.code || "";
-                const isTransient = msg.includes("Connection terminated") || msg.includes("connection terminated") || msg.includes("socket") || msg.includes("ECONNRESET") || msg.includes("EPIPE") || code === "57P01" || code === "57P02" || code === "57P03";
-                if (isTransient && attempt <= maxRetries) {
-                  console.warn(`[DB Retry] Retrying query after connection notice (attempt ${attempt}/${maxRetries}): ${msg}`);
-                  await new Promise((r) => setTimeout(r, delayMs * attempt));
-                  continue;
+                const msg = sanitizeDbErrorMessage(err?.message || "");
+                const code = String(err?.code || "");
+                if (isTransientDbConnectionError(err)) {
+                  recycleStalePool(msg || code || "transient connection error");
+                  if (attempt <= maxRetries) {
+                    console.warn(`[DB Retry] Retrying query on fresh pool (attempt ${attempt}/${maxRetries}): ${msg}`);
+                    await new Promise((r) => setTimeout(r, delayMs * attempt));
+                    continue;
+                  }
                 }
                 throw err;
               }
             }
           }
-          globalThis.__phivonexPool = activePool;
+          globalThis.__phivonexPool = currentPool;
           client = {
             async query(sql, params) {
-              const res = await executeQueryWithRetry(() => activePool.query(sql, params));
+              const res = await executeQueryWithRetry((p) => p.query(sql, params));
               return {
                 rows: res.rows,
                 rowCount: res.rowCount ?? res.rows.length
               };
             },
             async exec(sql) {
-              await executeQueryWithRetry(() => activePool.query(sql));
+              await executeQueryWithRetry((p) => p.query(sql));
             },
             async transaction(callback) {
-              const pgClient = await activePool.connect();
+              let pgClient = null;
+              let onClientError = null;
+              const maxTxConnectAttempts = 3;
+              for (let attempt = 1; attempt <= maxTxConnectAttempts; attempt++) {
+                let candidateClient = null;
+                let candidateErrorHandler = null;
+                try {
+                  candidateClient = await withHardTimeout(
+                    currentPool.connect(),
+                    26e3,
+                    "PostgreSQL pool connect"
+                  );
+                  candidateErrorHandler = (clientErr) => {
+                    console.warn(
+                      "[DB Tx Client Warning]:",
+                      sanitizeDbErrorMessage(clientErr?.message || String(clientErr))
+                    );
+                  };
+                  candidateClient.on("error", candidateErrorHandler);
+                  await withHardTimeout(candidateClient.query("BEGIN"), 12e3, "PostgreSQL BEGIN");
+                  pgClient = candidateClient;
+                  onClientError = candidateErrorHandler;
+                  break;
+                } catch (connErr) {
+                  if (candidateClient) {
+                    if (candidateErrorHandler) {
+                      try {
+                        candidateClient.removeListener("error", candidateErrorHandler);
+                      } catch {
+                      }
+                    }
+                    try {
+                      candidateClient.release(true);
+                    } catch {
+                    }
+                  }
+                  if (attempt < maxTxConnectAttempts && isTransientDbConnectionError(connErr)) {
+                    const reason = sanitizeDbErrorMessage(connErr?.message || "tx connect/begin transient error");
+                    recycleStalePool(reason);
+                    console.warn(`[DB Tx Retry] Retrying transaction BEGIN (attempt ${attempt}/${maxTxConnectAttempts - 1}): ${reason}`);
+                    await new Promise((r) => setTimeout(r, 600 * attempt));
+                    continue;
+                  }
+                  throw connErr;
+                }
+              }
+              if (!pgClient) {
+                throw new Error("Failed to acquire PostgreSQL transaction client");
+              }
               const trxClient = {
                 async query(sql, params) {
-                  const res = await pgClient.query(sql, params);
+                  const res = await withHardTimeout(pgClient.query(sql, params), 25e3, "PostgreSQL tx query");
                   return {
                     rows: res.rows,
                     rowCount: res.rowCount ?? res.rows.length
                   };
                 },
                 async exec(sql) {
-                  await pgClient.query(sql);
+                  await withHardTimeout(pgClient.query(sql), 25e3, "PostgreSQL tx exec");
                 },
                 async transaction(cb) {
                   return cb(trxClient);
                 }
               };
+              let releaseDestroy = false;
               try {
-                await pgClient.query("BEGIN");
                 const result = await callback(trxClient);
-                await pgClient.query("COMMIT");
+                await withHardTimeout(pgClient.query("COMMIT"), 12e3, "PostgreSQL COMMIT");
                 return result;
               } catch (err) {
+                if (isTransientDbConnectionError(err)) {
+                  releaseDestroy = true;
+                }
                 await pgClient.query("ROLLBACK").catch(() => {
+                  releaseDestroy = true;
                 });
                 throw err;
               } finally {
-                pgClient.release();
+                if (onClientError) {
+                  try {
+                    pgClient.removeListener("error", onClientError);
+                  } catch {
+                  }
+                }
+                try {
+                  pgClient.release(releaseDestroy);
+                } catch {
+                }
               }
             }
           };
           console.log("[DB] Successfully connected to PostgreSQL database.");
         } catch (poolErr) {
-          console.error("[DB] Failed to connect to external PostgreSQL:", poolErr?.message || poolErr);
+          const errCode = poolErr?.code || "PG_CONNECT_ERROR";
+          const safeMsg = sanitizeDbErrorMessage(poolErr?.message || String(poolErr));
+          console.error(`[DB] Failed to connect to external PostgreSQL (${errCode}):`, safeMsg);
           if (globalThis.__phivonexPool) {
             await globalThis.__phivonexPool.end().catch(() => {
             });
             globalThis.__phivonexPool = void 0;
           }
           if (isProduction) {
-            throw poolErr;
+            const wrappedErr = new Error(`[DB Connection Error (${errCode})] ${safeMsg}`);
+            wrappedErr.code = errCode;
+            throw wrappedErr;
           }
-          console.warn(`[DB] External PostgreSQL connection attempt failed: ${poolErr?.message || poolErr}. Falling back to embedded PGlite.`);
+          console.warn(`[DB] External PostgreSQL connection attempt failed (${errCode}): ${safeMsg}. Falling back to embedded PGlite.`);
           client = null;
         }
       }
@@ -14283,6 +14625,20 @@ async function getDb() {
     }
   })();
   return globalThis.__phivonexDbPromise;
+}
+function getDbPoolStats() {
+  if (globalThis.__phivonexPool) {
+    return {
+      engine: "pg",
+      totalCount: globalThis.__phivonexPool.totalCount,
+      idleCount: globalThis.__phivonexPool.idleCount,
+      waitingCount: globalThis.__phivonexPool.waitingCount
+    };
+  }
+  if (globalThis.__phivonexPglite) {
+    return { engine: "pglite" };
+  }
+  return { engine: "none" };
 }
 async function closeDb() {
   if (globalThis.__phivonexPool) {
@@ -14788,7 +15144,7 @@ async function initSchema(client) {
       await client.exec(`
         UPDATE users 
         SET role = 'ADMIN' 
-        WHERE LOWER(email) IN ('md.asifuzzman.dhakacollege@gmail.com', 'admin@phivonex.com');
+        WHERE LOWER(email) IN ('phivonexcore@gmail.com', 'shahjalal639832@gmail.com', 'md.asifuzzman.dhakacollege@gmail.com', 'admin@phivonex.com');
       `);
     } catch {
     }
@@ -15614,7 +15970,7 @@ async function restoreUsersFromFirestore(client) {
         const userId = u.id || u.uid || doc.id;
         const publicId = u.publicId || `PHX-${Math.floor(1e5 + Math.random() * 9e5)}`;
         const referralCode = u.referralCode || `PHX${Math.floor(1e4 + Math.random() * 9e4)}`;
-        const role = email === "md.asifuzzman.dhakacollege@gmail.com" || email === "mdasifuzzman.official@gmail.com" || email === "admin@phivonex.com" ? "ADMIN" : u.role || "USER";
+        const role = email === "phivonexcore@gmail.com" || email === "shahjalal639832@gmail.com" || email === "md.asifuzzman.dhakacollege@gmail.com" || email === "mdasifuzzman.official@gmail.com" || email === "admin@phivonex.com" ? "ADMIN" : u.role || "USER";
         await client.query(`
           INSERT INTO users (
             id, public_id, full_name, email, phone, country, password_hash,
@@ -15961,6 +16317,410 @@ var init_db = __esm({
   }
 });
 
+// src/server/middleware/authMiddleware.ts
+var authMiddleware_exports = {};
+__export(authMiddleware_exports, {
+  ADMIN_EMAILS: () => ADMIN_EMAILS,
+  PRIMARY_SUPER_ADMIN_EMAIL: () => PRIMARY_SUPER_ADMIN_EMAIL,
+  SESSION_COOKIE_NAME: () => SESSION_COOKIE_NAME,
+  SESSION_DURATION_DAYS: () => SESSION_DURATION_DAYS,
+  SESSION_DURATION_MS: () => SESSION_DURATION_MS,
+  SLIDING_RENEWAL_THRESHOLD_MS: () => SLIDING_RENEWAL_THRESHOLD_MS,
+  buildSessionCookieOptions: () => buildSessionCookieOptions,
+  clearSessionCookie: () => clearSessionCookie,
+  isHttpsRequest: () => isHttpsRequest,
+  isReadOnlyAdminHttpMethod: () => isReadOnlyAdminHttpMethod,
+  isUserAdmin: () => isUserAdmin,
+  logBlockedReadOnlyMutation: () => logBlockedReadOnlyMutation,
+  optionalAuth: () => optionalAuth,
+  requireAdmin: () => requireAdmin,
+  requireAuth: () => requireAuth,
+  requireSuperAdmin: () => requireSuperAdmin,
+  resolveAdminAccessLevel: () => resolveAdminAccessLevel,
+  setSessionCookie: () => setSessionCookie
+});
+import { v4 as uuidv418 } from "uuid";
+function isHttpsRequest(req) {
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  const isProdEnv = (process.env.NODE_ENV || "").toLowerCase() === "production" || (process.env.APP_ENV || "").toLowerCase() === "production";
+  return req.secure || proto === "https" || isProdEnv;
+}
+function isCrossSitePreviewContext(req) {
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").toLowerCase();
+  const secFetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  return secFetchDest === "iframe" || secFetchSite === "cross-site" || host.includes("usercontent.goog") || host.includes("aistudio.google.com");
+}
+function buildSessionCookieOptions(req, persistent = true) {
+  const secure = isHttpsRequest(req);
+  const useCrossSite = secure && isCrossSitePreviewContext(req);
+  const options = {
+    httpOnly: true,
+    secure,
+    sameSite: useCrossSite ? "none" : "lax",
+    ...useCrossSite ? { partitioned: true } : {},
+    path: "/"
+  };
+  if (persistent) {
+    options.maxAge = SESSION_DURATION_MS;
+    options.expires = new Date(Date.now() + SESSION_DURATION_MS);
+  }
+  return options;
+}
+function setSessionCookie(req, res, rawToken, persistent = true) {
+  res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Vary", "Cookie, Authorization");
+  res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, persistent));
+}
+function clearSessionCookie(req, res) {
+  res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Vary", "Cookie, Authorization");
+  const opts = buildSessionCookieOptions(req, false);
+  delete opts.maxAge;
+  delete opts.expires;
+  res.clearCookie(SESSION_COOKIE_NAME, opts);
+}
+function isUserAdmin(user) {
+  if (!user) return false;
+  if (user.isAdmin === true) return true;
+  const roleUpper = (user.role || "").toUpperCase().trim();
+  if (roleUpper === "ADMIN" || roleUpper === "SUPER_ADMIN") return true;
+  if (user.email && ADMIN_EMAILS.includes(user.email.toLowerCase().trim())) return true;
+  return false;
+}
+function resolveAdminAccessLevel(user) {
+  if (!isUserAdmin(user)) return null;
+  const normalizedEmail = (user?.email || "").toLowerCase().trim();
+  if (normalizedEmail === PRIMARY_SUPER_ADMIN_EMAIL) {
+    return "SUPER_ADMIN";
+  }
+  return "VIEW_ONLY";
+}
+function isReadOnlyAdminHttpMethod(method) {
+  const upper = (method || "GET").toUpperCase();
+  return upper === "GET" || upper === "HEAD" || upper === "OPTIONS";
+}
+async function logBlockedReadOnlyMutation(req, accessLevel) {
+  try {
+    const db = await getDb();
+    await db.query(
+      `INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, CURRENT_TIMESTAMP)`,
+      [
+        `RBAC-${uuidv418()}`,
+        req.user?.id || null,
+        "BLOCKED_READ_ONLY_ADMIN_MUTATION",
+        "WARN",
+        JSON.stringify({
+          method: req.method,
+          path: req.originalUrl,
+          actorEmail: req.user?.email || null,
+          actorPublicId: req.user?.public_id || null,
+          adminAccessLevel: accessLevel
+        })
+      ]
+    );
+  } catch (err) {
+    console.warn("[RBAC Audit Log Notice] Failed to record blocked read-only mutation:", err);
+  }
+}
+function enforceAdminAccess(req, res, next) {
+  if (!isUserAdmin(req.user)) {
+    res.status(403).json({
+      error: "FORBIDDEN",
+      message: "Access denied. Administrative privileges required."
+    });
+    return;
+  }
+  const accessLevel = resolveAdminAccessLevel(req.user);
+  req.adminAccessLevel = accessLevel;
+  if (req.user) {
+    req.user.adminAccessLevel = accessLevel;
+  }
+  if (isReadOnlyAdminHttpMethod(req.method)) {
+    return next();
+  }
+  if (accessLevel !== "SUPER_ADMIN") {
+    logBlockedReadOnlyMutation(req, accessLevel).catch(() => {
+    });
+    res.status(403).json({
+      success: false,
+      error: "READ_ONLY_ADMIN_FORBIDDEN",
+      message: `View-Only Admin Access: Only the Primary Super Admin (${PRIMARY_SUPER_ADMIN_EMAIL}) can execute changes.`
+    });
+    return;
+  }
+  return next();
+}
+async function requireAuth(req, res, next) {
+  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
+  if (!token) {
+    res.status(401).json({
+      error: "UNAUTHORIZED",
+      message: "Authentication required. No active session found."
+    });
+    return;
+  }
+  try {
+    const db = await getDb();
+    const tokenHash = hashToken(token);
+    const sessionRes = await db.query(
+      `
+      SELECT 
+        s.id AS session_id,
+        s.expires_at,
+        s.revoked_at,
+        u.id AS user_id,
+        u.public_id,
+        u.full_name,
+        u.email,
+        u.phone,
+        u.country,
+        u.status,
+        COALESCE(u.role, 'USER') AS role,
+        u.email_verified_at,
+        COALESCE(u.kyc_status, 'UNVERIFIED') AS kyc_status,
+        u.kyc_reject_reason,
+        u.kyc_verified_at,
+        u.created_at,
+        u.last_login_at
+      FROM sessions s
+      JOIN users u ON s.user_id = u.id
+      WHERE s.token_hash = $1
+      LIMIT 1
+      `,
+      [tokenHash]
+    );
+    if (sessionRes.rows.length === 0) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
+      res.status(401).json({
+        error: "UNAUTHORIZED",
+        message: "Invalid session token."
+      });
+      return;
+    }
+    const row = sessionRes.rows[0];
+    const isRevoked = !!row.revoked_at;
+    const isExpired = new Date(row.expires_at).getTime() <= Date.now();
+    if (isRevoked || isExpired) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
+      res.status(401).json({
+        error: "SESSION_EXPIRED",
+        message: "Session has expired or been revoked."
+      });
+      return;
+    }
+    if (row.status === "SUSPENDED") {
+      res.status(403).json({
+        error: "ACCOUNT_SUSPENDED",
+        message: "Account is suspended. Please contact support."
+      });
+      return;
+    }
+    if (row.status === "LOCKED") {
+      res.status(403).json({
+        error: "ACCOUNT_LOCKED",
+        message: "Account is locked for security reasons."
+      });
+      return;
+    }
+    const remainingMs = new Date(row.expires_at).getTime() - Date.now();
+    if (remainingMs < SLIDING_RENEWAL_THRESHOLD_MS) {
+      db.query(
+        `UPDATE sessions
+         SET expires_at = NOW() + INTERVAL '30 days',
+             last_used_at = CURRENT_TIMESTAMP
+         WHERE token_hash = $1`,
+        [tokenHash]
+      ).catch(console.error);
+      if (req.cookies?.phx_session) {
+        setSessionCookie(req, res, token, true);
+      }
+    } else {
+      db.query(`UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, [tokenHash]).catch(console.error);
+    }
+    let resolvedRole = row.role || "USER";
+    const emailLower = (row.email || "").toLowerCase().trim();
+    const isHardcodedAdmin = ADMIN_EMAILS.includes(emailLower);
+    const isRoleAdmin = resolvedRole.toUpperCase() === "ADMIN" || resolvedRole.toUpperCase() === "SUPER_ADMIN";
+    if (isHardcodedAdmin || isRoleAdmin) {
+      resolvedRole = "ADMIN";
+      if (row.role !== "ADMIN") {
+        db.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [row.user_id]).catch(console.error);
+      }
+    }
+    const adminAccessLevel = resolveAdminAccessLevel({
+      email: row.email,
+      role: resolvedRole
+    });
+    req.user = {
+      id: row.user_id,
+      public_id: row.public_id,
+      fullName: row.full_name,
+      email: row.email,
+      phone: row.phone,
+      country: row.country,
+      status: row.status,
+      role: resolvedRole,
+      adminAccessLevel,
+      emailVerified: !!row.email_verified_at,
+      emailVerifiedAt: row.email_verified_at,
+      kycStatus: row.kyc_status || "UNVERIFIED",
+      kycRejectReason: row.kyc_reject_reason || null,
+      kycVerifiedAt: row.kyc_verified_at || null,
+      created_at: row.created_at,
+      last_login_at: row.last_login_at
+    };
+    req.adminAccessLevel = adminAccessLevel;
+    req.sessionId = row.session_id;
+    req.sessionTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    console.error("[Auth Middleware Error]", err);
+    res.status(500).json({
+      error: "INTERNAL_ERROR",
+      message: "An internal authentication error occurred."
+    });
+  }
+}
+async function requireAdmin(req, res, next) {
+  const adminKey = req.headers["x-admin-key"];
+  const expectedKey = process.env.ADMIN_API_KEY;
+  if (adminKey && expectedKey && adminKey === expectedKey) {
+    req.adminAccessLevel = "SUPER_ADMIN";
+    return next();
+  }
+  if (req.user) {
+    return enforceAdminAccess(req, res, next);
+  }
+  await requireAuth(req, res, () => {
+    enforceAdminAccess(req, res, next);
+  });
+}
+async function requireSuperAdmin(req, res, next) {
+  const adminKey = req.headers["x-admin-key"];
+  const expectedKey = process.env.ADMIN_API_KEY;
+  if (adminKey && expectedKey && adminKey === expectedKey) {
+    req.adminAccessLevel = "SUPER_ADMIN";
+    return next();
+  }
+  const verifySuperAdmin = () => {
+    if (!isUserAdmin(req.user)) {
+      res.status(403).json({
+        error: "FORBIDDEN",
+        message: "Access denied. Administrative privileges required."
+      });
+      return;
+    }
+    const accessLevel = resolveAdminAccessLevel(req.user);
+    req.adminAccessLevel = accessLevel;
+    if (req.user) {
+      req.user.adminAccessLevel = accessLevel;
+    }
+    if (accessLevel !== "SUPER_ADMIN") {
+      logBlockedReadOnlyMutation(req, accessLevel).catch(() => {
+      });
+      res.status(403).json({
+        success: false,
+        error: "READ_ONLY_ADMIN_FORBIDDEN",
+        message: `Super Admin Access Required: Only the Primary Super Admin (${PRIMARY_SUPER_ADMIN_EMAIL}) can perform this operation.`
+      });
+      return;
+    }
+    return next();
+  };
+  if (req.user) {
+    verifySuperAdmin();
+    return;
+  }
+  await requireAuth(req, res, () => {
+    verifySuperAdmin();
+  });
+}
+async function optionalAuth(req, _res, next) {
+  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
+  if (!token) {
+    return next();
+  }
+  try {
+    const db = await getDb();
+    const tokenHash = hashToken(token);
+    const sessionRes = await db.query(
+      `
+      SELECT
+        s.id AS session_id,
+        s.expires_at,
+        s.revoked_at,
+        u.id AS user_id,
+        u.public_id,
+        u.full_name,
+        u.email,
+        u.phone,
+        u.country,
+        u.status,
+        COALESCE(u.role, 'USER') AS role,
+        u.email_verified_at
+      FROM sessions s
+      JOIN users u ON s.user_id = u.id
+      WHERE s.token_hash = $1
+      LIMIT 1
+      `,
+      [tokenHash]
+    );
+    if (sessionRes.rows.length > 0) {
+      const row = sessionRes.rows[0];
+      const isRevoked = !!row.revoked_at;
+      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
+      if (!isRevoked && !isExpired && row.status === "ACTIVE") {
+        const resolvedRole = isUserAdmin({ email: row.email, role: row.role }) ? "ADMIN" : row.role || "USER";
+        const adminAccessLevel = resolveAdminAccessLevel({ email: row.email, role: resolvedRole });
+        req.user = {
+          id: row.user_id,
+          public_id: row.public_id,
+          fullName: row.full_name,
+          email: row.email,
+          phone: row.phone,
+          country: row.country,
+          status: row.status,
+          role: resolvedRole,
+          adminAccessLevel,
+          emailVerified: !!row.email_verified_at,
+          emailVerifiedAt: row.email_verified_at
+        };
+        req.adminAccessLevel = adminAccessLevel;
+      }
+    }
+  } catch {
+  }
+  next();
+}
+var PRIMARY_SUPER_ADMIN_EMAIL, ADMIN_EMAILS, SESSION_COOKIE_NAME, SESSION_DURATION_DAYS, SESSION_DURATION_MS, SLIDING_RENEWAL_THRESHOLD_MS;
+var init_authMiddleware = __esm({
+  "src/server/middleware/authMiddleware.ts"() {
+    init_db();
+    init_crypto();
+    PRIMARY_SUPER_ADMIN_EMAIL = "phivonexcore@gmail.com";
+    ADMIN_EMAILS = [
+      PRIMARY_SUPER_ADMIN_EMAIL,
+      "shahjalal639832@gmail.com",
+      "md.asifuzzman.dhakacollege@gmail.com",
+      "mdasifuzzman.official@gmail.com",
+      "admin@phivonex.com",
+      (process.env.ADMIN_EMAIL || "").toLowerCase().trim()
+    ].filter(Boolean);
+    SESSION_COOKIE_NAME = "phx_session";
+    SESSION_DURATION_DAYS = 30;
+    SESSION_DURATION_MS = SESSION_DURATION_DAYS * 24 * 60 * 60 * 1e3;
+    SLIDING_RENEWAL_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1e3;
+  }
+});
+
 // src/server/services/promotionalService.ts
 var promotionalService_exports = {};
 __export(promotionalService_exports, {
@@ -15980,7 +16740,7 @@ __export(promotionalService_exports, {
   updatePromotionalBanner: () => updatePromotionalBanner,
   updatePromotionalOffer: () => updatePromotionalOffer
 });
-import { v4 as uuidv420 } from "uuid";
+import { v4 as uuidv421 } from "uuid";
 async function getPromotionalOffers(adminOnly = false) {
   const db = await getDb();
   try {
@@ -16069,7 +16829,7 @@ async function getPromotionalOffers(adminOnly = false) {
 }
 async function createPromotionalOffer(adminUserId, adminPublicId, offer) {
   const db = await getDb();
-  const id = uuidv420();
+  const id = uuidv421();
   const now = (/* @__PURE__ */ new Date()).toISOString();
   await db.query(
     `
@@ -16308,7 +17068,7 @@ async function getPromotionalBanners(adminOnly = false) {
 }
 async function createPromotionalBanner(adminUserId, adminPublicId, banner) {
   const db = await getDb();
-  const id = uuidv420();
+  const id = uuidv421();
   await db.query(
     `
     INSERT INTO promotional_banners (id, content, image_url, cta_text, cta_destination, display_order, status, start_date, end_date)
@@ -16559,7 +17319,7 @@ __export(nodeOrderService_exports, {
   purchaseNodeWithDepositBalance: () => purchaseNodeWithDepositBalance,
   settleNodeOrder: () => settleNodeOrder
 });
-import { v4 as uuidv421 } from "uuid";
+import { v4 as uuidv422 } from "uuid";
 async function cleanupExpiredReservations(dbClient) {
   const db = dbClient || await getDb();
   try {
@@ -16751,7 +17511,7 @@ async function executeReservation(db, userId, idempotencyKey, paymentMethod = "S
     if (reserveNodeRes.rows.length === 0) {
       continue;
     }
-    const orderId = uuidv421();
+    const orderId = uuidv422();
     const publicOrderId = generateOrderPublicId();
     const cleanIdempotencyKey = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
     const expiresAt = new Date(Date.now() + RESERVATION_EXPIRY_MINUTES * 60 * 1e3);
@@ -16948,21 +17708,6 @@ async function settleNodeOrder(userId, orderIdentifier, paymentReference, dbClie
   );
   const finalOrder = updatedOrderRes.rows[0];
   const finalNode = activatedNodeRes.rows[0];
-  try {
-    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-    await adminFirestore2.collection("nodes").doc(finalNode.id).set({
-      id: finalNode.id,
-      publicNodeId: finalNode.public_node_id,
-      nodeNumber: finalNode.node_number,
-      ownerUserId: order.user_id,
-      status: "ACTIVE",
-      activatedAt: finalNode.activated_at ? new Date(finalNode.activated_at).toISOString() : (/* @__PURE__ */ new Date()).toISOString(),
-      purchasePriceUsd: basePrice,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    }, { merge: true });
-  } catch (fsErr) {
-    console.warn("[NodeOrderService] Firestore node backup notice:", fsErr);
-  }
   let referralCommission = null;
   try {
     referralCommission = await processNodeActivationCommission(
@@ -17014,7 +17759,7 @@ async function settleNodeOrder(userId, orderIdentifier, paymentReference, dbClie
             VALUES ($1, $2, $3, 'PROMOTIONAL_BONUS', CURRENT_TIMESTAMP, TRUE)
             ON CONFLICT (node_id, user_id) DO UPDATE SET is_current_owner = TRUE, acquired_via = 'PROMOTIONAL_BONUS'
             `,
-            [uuidv421(), bonusNode.id, order.user_id]
+            [uuidv422(), bonusNode.id, order.user_id]
           );
           console.log(`[PromotionEngine] Allocated Free Bonus Promo Node #${bonusNode.node_number} (${bonusNode.public_node_id}) to user ${order.user_id} under offer "${bogoOffer.title}"`);
         }
@@ -17030,7 +17775,7 @@ async function settleNodeOrder(userId, orderIdentifier, paymentReference, dbClie
       VALUES ($1, $2, 'NODE_PURCHASE_COMPLETED', $3, CURRENT_TIMESTAMP)
       `,
       [
-        uuidv421(),
+        uuidv422(),
         order.user_id,
         `Acquired Genesis Node ${finalNode.public_node_id} (Node #${finalNode.node_number}) for $1,000 USD via order ${finalOrder.public_order_id}.`
       ]
@@ -17039,6 +17784,24 @@ async function settleNodeOrder(userId, orderIdentifier, paymentReference, dbClie
     console.warn("[SecurityEvent] Could not log purchase event:", secErr);
   }
   const executePostCommit = async () => {
+    try {
+      const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+      await Promise.race([
+        adminFirestore2.collection("nodes").doc(finalNode.id).set({
+          id: finalNode.id,
+          publicNodeId: finalNode.public_node_id,
+          nodeNumber: finalNode.node_number,
+          ownerUserId: order.user_id,
+          status: "ACTIVE",
+          activatedAt: finalNode.activated_at ? new Date(finalNode.activated_at).toISOString() : (/* @__PURE__ */ new Date()).toISOString(),
+          purchasePriceUsd: basePrice,
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        }, { merge: true }),
+        new Promise((resolve) => setTimeout(resolve, 4e3))
+      ]);
+    } catch (fsErr) {
+      console.warn("[NodeOrderService] Post-commit Firestore node backup notice:", fsErr);
+    }
     try {
       const { evaluateAndPromoteUserAndAncestors: evaluateAndPromoteUserAndAncestors2 } = await Promise.resolve().then(() => (init_unilevelRankService(), unilevelRankService_exports));
       await evaluateAndPromoteUserAndAncestors2(order.user_id);
@@ -17318,7 +18081,7 @@ async function purchaseNodeWithDepositBalance(userId, preferredAsset = "USDT") {
       }
       let reservation;
       try {
-        reservation = await createNodeReservation(userId, `dep_node_${userId}_${uuidv421()}`, `DEPOSIT_${preferredAsset}`, trx);
+        reservation = await createNodeReservation(userId, `dep_node_${userId}_${uuidv422()}`, `DEPOSIT_${preferredAsset}`, trx);
       } catch (err) {
         const existingOrders = await getUserOrders(userId, trx);
         const pending = existingOrders.find((o) => o.status === "PENDING" && o.secondsRemaining > 0);
@@ -17328,7 +18091,7 @@ async function purchaseNodeWithDepositBalance(userId, preferredAsset = "USDT") {
           throw err;
         }
       }
-      const debitTxnId = uuidv421();
+      const debitTxnId = uuidv422();
       const publicTxnId = generateLedgerTransactionPublicId();
       await trx.query(
         `
@@ -17393,7 +18156,7 @@ var init_nodeOrderService = __esm({
 });
 
 // src/server/services/binaryPlacementService.ts
-import { v4 as uuidv424 } from "uuid";
+import { v4 as uuidv425 } from "uuid";
 async function validateNoCycle(db, memberId, targetParentId) {
   if (memberId === targetParentId) {
     const error = new Error("Self-parenting is not permitted.");
@@ -17604,7 +18367,7 @@ async function placeMember(sponsorUserId, memberPublicId, preferredSide, targetP
       VALUES ($1, $2, 'BINARY_MEMBER_PLACED', $3, CURRENT_TIMESTAMP)
       `,
       [
-        uuidv424(),
+        uuidv425(),
         sponsorUserId,
         `Placed member ${member.public_id} into ${finalSide} leg under parent ${parentPublicId}.`
       ]
@@ -17824,7 +18587,7 @@ var init_binaryPlacementService = __esm({
 });
 
 // src/server/services/withdrawalService.ts
-import { v4 as uuidv430 } from "uuid";
+import { v4 as uuidv431 } from "uuid";
 function mapRowToWithdrawalRecord(row, extras) {
   let amountUsd = "0.00000000";
   try {
@@ -17859,7 +18622,7 @@ function mapRowToWithdrawalRecord(row, extras) {
 async function logWithdrawalStateTransition(params) {
   try {
     const db = params.dbClient || await getDb();
-    const id = uuidv430();
+    const id = uuidv431();
     const now = /* @__PURE__ */ new Date();
     let userEmail = params.actorEmail || null;
     let userName = null;
@@ -18159,7 +18922,7 @@ async function createWithdrawalRequest(params) {
       err.availableBalanceUsd = exactBalances.availableBalanceStr;
       throw err;
     }
-    const id = uuidv430();
+    const id = uuidv431();
     const publicWithdrawalId = generateWithdrawalPublicId();
     const now = /* @__PURE__ */ new Date();
     const insertRes = await trx.query(
@@ -18187,7 +18950,7 @@ async function createWithdrawalRequest(params) {
       routingMode,
       isDuplicate: false
     });
-    const ledgerEntryId = uuidv430();
+    const ledgerEntryId = uuidv431();
     const ledgerPublicTxnId = generateLedgerTransactionPublicId();
     const ledgerDescription = `Withdrawal Request [${routingMode}] - ${createdWdr.destinationType} (${createdWdr.destinationReference.slice(0, 12)}...)`;
     await trx.query(
@@ -18240,7 +19003,7 @@ async function createWithdrawalRequest(params) {
       VALUES ($1, $2, $3, 'WITHDRAWAL_REQUEST_CREATED', 'INFO', $4::jsonb, $5)
       `,
       [
-        uuidv430(),
+        uuidv431(),
         cleanIdempotencyKey ? `WDR-IDEMP:${userId}:${cleanIdempotencyKey}` : `WDR-${createdWdr.publicWithdrawalId}`,
         userId,
         JSON.stringify({
@@ -18853,7 +19616,7 @@ async function backfillMissingWithdrawalStateLogs() {
           transition_timestamp, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, NULL, 'PENDING', 'USER', 'Withdrawal requested by user', $7, $8, $9, $10, $10)
       `, [
-        uuidv430(),
+        uuidv431(),
         w.id,
         w.public_withdrawal_id,
         w.user_id,
@@ -18872,7 +19635,7 @@ async function backfillMissingWithdrawalStateLogs() {
             transition_timestamp, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'APPROVED', 'ADMIN', 'Withdrawal request approved', $7, $8, $9, $10, $10)
         `, [
-          uuidv430(),
+          uuidv431(),
           w.id,
           w.public_withdrawal_id,
           w.user_id,
@@ -18893,7 +19656,7 @@ async function backfillMissingWithdrawalStateLogs() {
             transition_timestamp, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'COMPLETED', 'SYSTEM', 'Payout disbursement completed on-chain', $8, $9, $10, $11, $11)
         `, [
-          uuidv430(),
+          uuidv431(),
           w.id,
           w.public_withdrawal_id,
           w.user_id,
@@ -18913,7 +19676,7 @@ async function backfillMissingWithdrawalStateLogs() {
             transition_timestamp, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'REJECTED', 'ADMIN', $7, $8, $9, $10, $11, $11)
         `, [
-          uuidv430(),
+          uuidv431(),
           w.id,
           w.public_withdrawal_id,
           w.user_id,
@@ -18933,7 +19696,7 @@ async function backfillMissingWithdrawalStateLogs() {
             transition_timestamp, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'CANCELLED', 'USER', 'Withdrawal request cancelled by user', $7, $8, $9, $10, $10)
         `, [
-          uuidv430(),
+          uuidv431(),
           w.id,
           w.public_withdrawal_id,
           w.user_id,
@@ -18952,7 +19715,7 @@ async function backfillMissingWithdrawalStateLogs() {
             transition_timestamp, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'FAILED', 'SYSTEM', $7, $8, $9, $10, $11, $11)
         `, [
-          uuidv430(),
+          uuidv431(),
           w.id,
           w.public_withdrawal_id,
           w.user_id,
@@ -19219,7 +19982,7 @@ __export(bscSignerService_exports, {
   setTestBscSignerHook: () => setTestBscSignerHook
 });
 import { ethers as ethers3 } from "ethers";
-import { v4 as uuidv431 } from "uuid";
+import { v4 as uuidv432 } from "uuid";
 function setTestBscSignerHook(hook) {
   activeTestHook = hook;
 }
@@ -19526,7 +20289,7 @@ async function broadcastBlockchainWithdrawal(params) {
       } catch {
       }
       const nonce = await allocatePayoutNonce(activePayoutAddress, BSC_CONFIG.CHAIN_ID, provider, testHook);
-      const bcwId = uuidv431();
+      const bcwId = uuidv432();
       await db.query(
         `
         INSERT INTO blockchain_withdrawals (
@@ -19675,7 +20438,7 @@ async function broadcastBlockchainWithdrawal(params) {
       } catch {
       }
       const nonce = await allocatePayoutNonce(activePayoutAddress, BSC_CONFIG.CHAIN_ID, provider, testHook);
-      const bcwId = uuidv431();
+      const bcwId = uuidv432();
       await db.query(
         `
         INSERT INTO blockchain_withdrawals (
@@ -20088,7 +20851,7 @@ __export(genealogySeedService_exports, {
   seedGenealogyNetworkTree: () => seedGenealogyNetworkTree
 });
 import crypto11 from "crypto";
-import { v4 as uuidv434 } from "uuid";
+import { v4 as uuidv435 } from "uuid";
 function generateDeterministicPhone(index) {
   return `+8801700000${String(100 + index).slice(-3)}`;
 }
@@ -20143,7 +20906,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
         [spec.fullName.trim(), spec.role, userId]
       );
     } else {
-      userId = uuidv434();
+      userId = uuidv435();
       publicId = generatePublicId2(i + 1);
       const phone = generateDeterministicPhone(i + 1);
       const pubCheck = await db.query(`SELECT id FROM users WHERE public_id = $1`, [publicId]);
@@ -20422,7 +21185,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
             `SELECT COALESCE(MAX(node_number), 0)::int AS max_num FROM nodes WHERE node_number < 10000`
           );
           nodeNumber = Math.min(1e4, Math.max(1, (usedNumsRes.rows[0]?.max_num || 0) + 1));
-          nodeId = uuidv434();
+          nodeId = uuidv435();
           activeNodePublicId = `PHX-NODE-${String(nodeNumber).padStart(5, "0")}`;
           const upsertedNode = await db.query(
             `INSERT INTO nodes (
@@ -20450,7 +21213,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
       if (existingOrderRes.rows.length > 0) {
         publicOrderId = existingOrderRes.rows[0].public_order_id;
       } else {
-        const orderId = uuidv434();
+        const orderId = uuidv435();
         publicOrderId = `PHX-ORD-${800100 + i}`;
         const ordCollision = await db.query(
           `SELECT id FROM node_orders WHERE public_order_id = $1`,
@@ -20485,7 +21248,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
          ) VALUES ($1, $2, $3, 'PURCHASE', NOW(), TRUE)
          ON CONFLICT (node_id, user_id) DO UPDATE SET
            is_current_owner = TRUE`,
-        [uuidv434(), nodeId, user.id]
+        [uuidv435(), nodeId, user.id]
       );
       await db.query(
         `
@@ -20498,7 +21261,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
           status = 'SETTLED'
         `,
         [
-          uuidv434(),
+          uuidv435(),
           `PHX-TXN-FND${100 + i}`,
           user.id,
           fundSourceUuid,
@@ -20518,7 +21281,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
           status = 'SETTLED'
         `,
         [
-          uuidv434(),
+          uuidv435(),
           `PHX-TXN-NOD${100 + i}`,
           user.id,
           purchaseSourceUuid,
@@ -20567,7 +21330,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
           status = 'SETTLED'
         `,
         [
-          uuidv434(),
+          uuidv435(),
           `PHX-TXN-SPT${100 + i}`,
           user.id,
           spotSourceUuid,
@@ -20590,7 +21353,7 @@ async function seedGenealogyNetworkTree(customSpecs) {
           status = 'SETTLED'
         `,
         [
-          uuidv434(),
+          uuidv435(),
           `PHX-TXN-EXT${100 + i}`,
           user.id,
           extraBalSourceUuid,
@@ -20742,243 +21505,24 @@ var init_genealogySeedService = __esm({
 });
 
 // server.ts
-import express from "express";
+import express2 from "express";
 import cookieParser from "cookie-parser";
-import path2 from "path";
+import path3 from "path";
 import { fileURLToPath } from "url";
 
 // src/server/routes/authRoutes.ts
 init_db();
 init_crypto();
 init_idGenerator();
+init_authMiddleware();
 import { Router } from "express";
-import { v4 as uuidv419 } from "uuid";
-
-// src/server/middleware/authMiddleware.ts
-init_db();
-init_crypto();
-var ADMIN_EMAILS = [
-  "md.asifuzzman.dhakacollege@gmail.com",
-  "mdasifuzzman.official@gmail.com",
-  "admin@phivonex.com",
-  (process.env.ADMIN_EMAIL || "").toLowerCase().trim()
-].filter(Boolean);
-function isUserAdmin(user) {
-  if (!user) return false;
-  if (user.isAdmin === true) return true;
-  const roleUpper = (user.role || "").toUpperCase().trim();
-  if (roleUpper === "ADMIN" || roleUpper === "SUPER_ADMIN") return true;
-  if (user.email && ADMIN_EMAILS.includes(user.email.toLowerCase().trim())) return true;
-  return false;
-}
-async function requireAuth(req, res, next) {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (!token) {
-    res.status(401).json({
-      error: "UNAUTHORIZED",
-      message: "Authentication required. No active session found."
-    });
-    return;
-  }
-  try {
-    const db = await getDb();
-    const tokenHash = hashToken(token);
-    const sessionRes = await db.query(
-      `
-      SELECT 
-        s.id AS session_id,
-        s.expires_at,
-        s.revoked_at,
-        u.id AS user_id,
-        u.public_id,
-        u.full_name,
-        u.email,
-        u.phone,
-        u.country,
-        u.status,
-        COALESCE(u.role, 'USER') AS role,
-        u.email_verified_at,
-        COALESCE(u.kyc_status, 'UNVERIFIED') AS kyc_status,
-        u.kyc_reject_reason,
-        u.kyc_verified_at,
-        u.created_at,
-        u.last_login_at
-      FROM sessions s
-      JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
-      `,
-      [tokenHash]
-    );
-    if (sessionRes.rows.length === 0) {
-      res.status(401).json({
-        error: "UNAUTHORIZED",
-        message: "Invalid session token."
-      });
-      return;
-    }
-    const row = sessionRes.rows[0];
-    const isRevoked = !!row.revoked_at;
-    const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-    if (isRevoked || isExpired) {
-      res.status(401).json({
-        error: "SESSION_EXPIRED",
-        message: "Session has expired or been revoked."
-      });
-      return;
-    }
-    if (row.status === "SUSPENDED") {
-      res.status(403).json({
-        error: "ACCOUNT_SUSPENDED",
-        message: "Account is suspended. Please contact support."
-      });
-      return;
-    }
-    if (row.status === "LOCKED") {
-      res.status(403).json({
-        error: "ACCOUNT_LOCKED",
-        message: "Account is locked for security reasons."
-      });
-      return;
-    }
-    db.query(`UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, [tokenHash]).catch(console.error);
-    let resolvedRole = row.role || "USER";
-    const emailLower = (row.email || "").toLowerCase().trim();
-    const isHardcodedAdmin = ADMIN_EMAILS.includes(emailLower);
-    const isRoleAdmin = resolvedRole.toUpperCase() === "ADMIN" || resolvedRole.toUpperCase() === "SUPER_ADMIN";
-    if (isHardcodedAdmin || isRoleAdmin) {
-      resolvedRole = "ADMIN";
-      if (row.role !== "ADMIN") {
-        db.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [row.user_id]).catch(console.error);
-      }
-    } else {
-      try {
-        const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-        const userDocSnap = await adminFirestore2.collection("users").doc(row.user_id).get();
-        if (userDocSnap.exists) {
-          const fsData = userDocSnap.data();
-          const fsRole = (fsData?.role || "").toUpperCase().trim();
-          if (fsRole === "ADMIN" || fsRole === "SUPER_ADMIN" || fsData?.isAdmin === true) {
-            resolvedRole = "ADMIN";
-            db.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [row.user_id]).catch(console.error);
-          }
-        }
-      } catch {
-      }
-    }
-    req.user = {
-      id: row.user_id,
-      public_id: row.public_id,
-      fullName: row.full_name,
-      email: row.email,
-      phone: row.phone,
-      country: row.country,
-      status: row.status,
-      role: resolvedRole,
-      emailVerified: !!row.email_verified_at,
-      emailVerifiedAt: row.email_verified_at,
-      kycStatus: row.kyc_status || "UNVERIFIED",
-      kycRejectReason: row.kyc_reject_reason || null,
-      kycVerifiedAt: row.kyc_verified_at || null,
-      created_at: row.created_at,
-      last_login_at: row.last_login_at
-    };
-    req.sessionId = row.session_id;
-    req.sessionTokenHash = tokenHash;
-    next();
-  } catch (err) {
-    console.error("[Auth Middleware Error]", err);
-    res.status(500).json({
-      error: "INTERNAL_ERROR",
-      message: "An internal authentication error occurred."
-    });
-  }
-}
-async function requireAdmin(req, res, next) {
-  const adminKey = req.headers["x-admin-key"];
-  const expectedKey = process.env.ADMIN_API_KEY;
-  if (adminKey && expectedKey && adminKey === expectedKey) {
-    return next();
-  }
-  if (req.user) {
-    if (isUserAdmin(req.user)) {
-      return next();
-    }
-    res.status(403).json({
-      error: "FORBIDDEN",
-      message: "Access denied. Administrative privileges required."
-    });
-    return;
-  }
-  await requireAuth(req, res, () => {
-    if (isUserAdmin(req.user)) {
-      return next();
-    }
-    res.status(403).json({
-      error: "FORBIDDEN",
-      message: "Access denied. Administrative privileges required."
-    });
-  });
-}
-async function optionalAuth(req, _res, next) {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (!token) {
-    return next();
-  }
-  try {
-    const db = await getDb();
-    const tokenHash = hashToken(token);
-    const sessionRes = await db.query(
-      `
-      SELECT
-        s.id AS session_id,
-        s.expires_at,
-        s.revoked_at,
-        u.id AS user_id,
-        u.public_id,
-        u.full_name,
-        u.email,
-        u.phone,
-        u.country,
-        u.status,
-        COALESCE(u.role, 'USER') AS role,
-        u.email_verified_at
-      FROM sessions s
-      JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
-      `,
-      [tokenHash]
-    );
-    if (sessionRes.rows.length > 0) {
-      const row = sessionRes.rows[0];
-      const isRevoked = !!row.revoked_at;
-      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-      if (!isRevoked && !isExpired && row.status === "ACTIVE") {
-        req.user = {
-          id: row.user_id,
-          public_id: row.public_id,
-          fullName: row.full_name,
-          email: row.email,
-          phone: row.phone,
-          country: row.country,
-          status: row.status,
-          role: row.role || "USER",
-          emailVerified: !!row.email_verified_at,
-          emailVerifiedAt: row.email_verified_at
-        };
-      }
-    }
-  } catch {
-  }
-  next();
-}
+import { v4 as uuidv420 } from "uuid";
 
 // src/server/middleware/rateLimiter.ts
 init_db();
 
 // src/server/utils/securityLogger.ts
-import { v4 as uuidv418 } from "uuid";
+import { v4 as uuidv419 } from "uuid";
 function parseUserAgentSummary(uaStr) {
   if (!uaStr) return "Standard Client";
   let browser = "Web Browser";
@@ -21019,7 +21563,7 @@ async function logSecurityEvent(db, params) {
     await db.query(
       `INSERT INTO security_events (id, user_id, event_type, description, user_agent_summary, created_at)
        VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
-      [uuidv418(), params.userId, params.eventType, safeDescription, summary]
+      [uuidv419(), params.userId, params.eventType, safeDescription, summary]
     );
   } catch (err) {
     console.warn("[SecurityLogger] Failed to record security event:", err);
@@ -21132,34 +21676,6 @@ var adminFinancialLimiter = createRateLimiter({
 
 // src/server/routes/authRoutes.ts
 var router = Router();
-var SESSION_COOKIE_NAME = "phx_session";
-var SESSION_DURATION_DAYS = 30;
-function isHttpsRequest(req) {
-  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
-  return req.secure || proto === "https";
-}
-function setSessionCookie(req, res, rawToken, rememberMe = true) {
-  const maxAge = rememberMe ? SESSION_DURATION_DAYS * 24 * 60 * 60 * 1e3 : void 0;
-  const secure = isHttpsRequest(req);
-  res.cookie(SESSION_COOKIE_NAME, rawToken, {
-    httpOnly: true,
-    secure,
-    sameSite: secure ? "none" : "lax",
-    ...secure ? { partitioned: true } : {},
-    maxAge,
-    path: "/"
-  });
-}
-function clearSessionCookie(req, res) {
-  const secure = isHttpsRequest(req);
-  res.clearCookie(SESSION_COOKIE_NAME, {
-    httpOnly: true,
-    secure,
-    sameSite: secure ? "none" : "lax",
-    ...secure ? { partitioned: true } : {},
-    path: "/"
-  });
-}
 async function getUniquePublicId(db) {
   let attempts = 0;
   while (attempts < 10) {
@@ -21168,7 +21684,7 @@ async function getUniquePublicId(db) {
     if (res.rowCount === 0) return candidate;
     attempts++;
   }
-  return `PHX-${uuidv419().slice(0, 6).toUpperCase()}`;
+  return `PHX-${uuidv420().slice(0, 6).toUpperCase()}`;
 }
 async function getUniqueReferralCode(db) {
   let attempts = 0;
@@ -21178,7 +21694,7 @@ async function getUniqueReferralCode(db) {
     if (res.rowCount === 0) return candidate;
     attempts++;
   }
-  return `PHX${uuidv419().slice(0, 6).toUpperCase()}`;
+  return `PHX${uuidv420().slice(0, 6).toUpperCase()}`;
 }
 async function syncUserToFirebase(userData) {
   try {
@@ -21214,7 +21730,7 @@ async function syncUserToFirebase(userData) {
       }
     }
     try {
-      const isSuperAdmin = userData.email.toLowerCase() === "md.asifuzzman.dhakacollege@gmail.com" || userData.email.toLowerCase() === "mdasifuzzman.official@gmail.com" || userData.email.toLowerCase() === "admin@phivonex.com";
+      const isSuperAdmin = ADMIN_EMAILS.includes(userData.email.toLowerCase().trim());
       await adminFirestore2.collection("users").doc(userData.id).set({
         id: userData.id,
         uid: userData.id,
@@ -21386,7 +21902,7 @@ router.post("/register/verify-email", registrationLimiter, async (req, res) => {
       });
       return;
     }
-    const verificationToken = uuidv419();
+    const verificationToken = uuidv420();
     await db.query(
       `UPDATE pending_registrations SET
         is_verified = TRUE,
@@ -21437,7 +21953,7 @@ router.post("/register/complete", registrationLimiter, async (req, res) => {
       res.status(409).json({ error: "EMAIL_EXISTS", message: "An account with this email address already exists." });
       return;
     }
-    const userId = uuidv419();
+    const userId = uuidv420();
     const publicId = await getUniquePublicId(db);
     const newReferralCode = await getUniqueReferralCode(db);
     await db.query(
@@ -21470,12 +21986,11 @@ router.post("/register/complete", registrationLimiter, async (req, res) => {
     await db.query(`DELETE FROM pending_registrations WHERE email = $1`, [normalizedEmail]);
     const rawSessionToken = generateRandomToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_DAYS * 24 * 60 * 60 * 1e3);
     const userAgent = req.headers["user-agent"] || "";
     await db.query(
       `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [uuidv419(), userId, sessionTokenHash, userAgent, sessionExpiresAt]
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [uuidv420(), userId, sessionTokenHash, userAgent]
     );
     await logSecurityEvent(db, {
       userId,
@@ -21508,6 +22023,9 @@ router.post("/register/complete", registrationLimiter, async (req, res) => {
     } catch (emailErr) {
       console.error("[Auth API] Failed to queue welcome/sponsor emails:", emailErr);
     }
+    const assignedRole = ADMIN_EMAILS.includes(normalizedEmail) ? "ADMIN" : "USER";
+    const userIsAdmin = assignedRole === "ADMIN";
+    const adminAccessLevel = resolveAdminAccessLevel({ email: normalizedEmail, role: assignedRole, isAdmin: userIsAdmin });
     syncUserToFirebase({
       id: userId,
       email: normalizedEmail,
@@ -21518,7 +22036,7 @@ router.post("/register/complete", registrationLimiter, async (req, res) => {
       status: "ACTIVE",
       passwordHash: data.passwordHash,
       referralCode: newReferralCode,
-      role: normalizedEmail === "md.asifuzzman.dhakacollege@gmail.com" || normalizedEmail === "mdasifuzzman.official@gmail.com" || normalizedEmail === "admin@phivonex.com" ? "ADMIN" : "USER"
+      role: assignedRole
     }).catch(() => {
     });
     setSessionCookie(req, res, rawSessionToken, true);
@@ -21533,6 +22051,9 @@ router.post("/register/complete", registrationLimiter, async (req, res) => {
         phone: data.phone,
         country: data.country,
         status: "ACTIVE",
+        role: assignedRole,
+        isAdmin: userIsAdmin,
+        adminAccessLevel,
         emailVerified: true
       }
     });
@@ -21588,7 +22109,7 @@ router.post("/register", registrationLimiter, async (req, res) => {
       }
     }
     const passwordHash = await hashPassword(password);
-    const userId = uuidv419();
+    const userId = uuidv420();
     const publicId = await getUniquePublicId(db);
     const newReferralCode = await getUniqueReferralCode(db);
     await db.query(
@@ -21620,12 +22141,11 @@ router.post("/register", registrationLimiter, async (req, res) => {
     );
     const rawSessionToken = generateRandomToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_DAYS * 24 * 60 * 60 * 1e3);
     const userAgent = req.headers["user-agent"] || "";
     await db.query(
       `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [uuidv419(), userId, sessionTokenHash, userAgent, sessionExpiresAt]
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [uuidv420(), userId, sessionTokenHash, userAgent]
     );
     await logSecurityEvent(db, {
       userId,
@@ -21633,6 +22153,9 @@ router.post("/register", registrationLimiter, async (req, res) => {
       description: "Account successfully registered and authenticated directly.",
       userAgent
     });
+    const assignedRole = ADMIN_EMAILS.includes(normalizedEmail) ? "ADMIN" : "USER";
+    const userIsAdmin = assignedRole === "ADMIN";
+    const adminAccessLevel = resolveAdminAccessLevel({ email: normalizedEmail, role: assignedRole, isAdmin: userIsAdmin });
     syncUserToFirebase({
       id: userId,
       email: normalizedEmail,
@@ -21644,7 +22167,7 @@ router.post("/register", registrationLimiter, async (req, res) => {
       password,
       passwordHash,
       referralCode: newReferralCode,
-      role: normalizedEmail === "md.asifuzzman.dhakacollege@gmail.com" || normalizedEmail === "mdasifuzzman.official@gmail.com" || normalizedEmail === "admin@phivonex.com" ? "ADMIN" : "USER"
+      role: assignedRole
     }).catch(() => {
     });
     setSessionCookie(req, res, rawSessionToken, true);
@@ -21659,6 +22182,9 @@ router.post("/register", registrationLimiter, async (req, res) => {
         phone: cleanPhone,
         country: country.trim(),
         status: "ACTIVE",
+        role: assignedRole,
+        isAdmin: userIsAdmin,
+        adminAccessLevel,
         emailVerified: false
       }
     });
@@ -21669,16 +22195,37 @@ router.post("/register", registrationLimiter, async (req, res) => {
 });
 router.post("/google", authLimiter, async (req, res) => {
   try {
-    const { email, fullName, uid, referralCode } = req.body;
-    if (!email || typeof email !== "string" || !email.includes("@")) {
-      res.status(400).json({ error: "INVALID_EMAIL", message: "Valid Google email is required." });
+    const { idToken, referralCode } = req.body || {};
+    if (!idToken || typeof idToken !== "string") {
+      res.status(401).json({
+        error: "MISSING_GOOGLE_TOKEN",
+        message: "Verified Google Sign-In token is required. Please sign in with Google or use your email and password."
+      });
+      return;
+    }
+    let decodedToken;
+    try {
+      const { adminAuth: adminAuth2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+      decodedToken = await adminAuth2.verifyIdToken(idToken);
+    } catch (verifyErr) {
+      console.warn("[Auth API] Firebase ID token verification failed:", verifyErr?.message || verifyErr);
+      res.status(401).json({
+        error: "INVALID_GOOGLE_TOKEN",
+        message: "Google Sign-In verification expired or invalid. Please try again or sign in with email and password."
+      });
+      return;
+    }
+    const email = decodedToken?.email;
+    if (!email || typeof email !== "string" || !email.includes("@") || decodedToken?.email_verified === false) {
+      res.status(401).json({ error: "INVALID_EMAIL", message: "A verified Google account email is required." });
       return;
     }
     const db = await getDb();
     const normalizedEmail = email.trim().toLowerCase();
+    const fullName = decodedToken?.name;
     const displayName = fullName && typeof fullName === "string" && fullName.trim().length > 0 ? fullName.trim() : normalizedEmail.split("@")[0];
     const existing = await db.query(
-      `SELECT id, public_id, full_name, email, phone, country, status, email_verified_at 
+      `SELECT id, public_id, full_name, email, phone, country, status, COALESCE(role, 'USER') AS role, email_verified_at 
        FROM users WHERE LOWER(TRIM(email)) = $1`,
       [normalizedEmail]
     );
@@ -21696,7 +22243,7 @@ router.post("/google", authLimiter, async (req, res) => {
       }
       await db.query(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1`, [userId]);
     } else {
-      userId = uuidv419();
+      userId = uuidv420();
       const publicId = await getUniquePublicId(db);
       const newReferralCode = await getUniqueReferralCode(db);
       let sponsorUserId = null;
@@ -21735,17 +22282,17 @@ router.post("/google", authLimiter, async (req, res) => {
         phone: null,
         country: "Global",
         status: "ACTIVE",
+        role: ADMIN_EMAILS.includes(normalizedEmail) ? "ADMIN" : "USER",
         email_verified_at: /* @__PURE__ */ new Date()
       };
     }
     const rawSessionToken = generateRandomToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_DAYS * 24 * 60 * 60 * 1e3);
     const userAgent = req.headers["user-agent"] || "";
     await db.query(
       `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [uuidv419(), userId, sessionTokenHash, userAgent, sessionExpiresAt]
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [uuidv420(), userId, sessionTokenHash, userAgent]
     );
     syncUserToFirebase({
       id: userId,
@@ -21757,6 +22304,13 @@ router.post("/google", authLimiter, async (req, res) => {
     }).catch(() => {
     });
     setSessionCookie(req, res, rawSessionToken, true);
+    const googleUserIsAdmin = isUserAdmin({ email: userRecord.email, role: userRecord.role });
+    const googleResolvedRole = googleUserIsAdmin ? "ADMIN" : userRecord.role || "USER";
+    const googleAdminAccessLevel = resolveAdminAccessLevel({
+      email: userRecord.email,
+      role: googleResolvedRole,
+      isAdmin: googleUserIsAdmin
+    });
     res.status(200).json({
       message: "Authenticated successfully with Google",
       user: {
@@ -21767,6 +22321,9 @@ router.post("/google", authLimiter, async (req, res) => {
         phone: userRecord.phone,
         country: userRecord.country,
         status: userRecord.status,
+        role: googleResolvedRole,
+        isAdmin: googleUserIsAdmin,
+        adminAccessLevel: googleAdminAccessLevel,
         emailVerified: true
       }
     });
@@ -21790,7 +22347,7 @@ router.post("/login", loginLimiter, async (req, res) => {
     const cleanIdentifier = String(rawIdentifier).trim().toLowerCase();
     const trimmedPhone = String(rawIdentifier).trim();
     const result = await db.query(
-      `SELECT u.id, u.public_id, u.full_name, u.email, u.phone, u.country, u.password_hash, u.status, u.email_verified_at, r.referral_code
+      `SELECT u.id, u.public_id, u.full_name, u.email, u.phone, u.country, u.password_hash, u.status, COALESCE(u.role, 'USER') AS role, u.email_verified_at, r.referral_code
        FROM users u
        LEFT JOIN user_referrals r ON u.id = r.user_id
        WHERE LOWER(TRIM(u.email)) = $1 OR TRIM(COALESCE(u.phone, '')) = $2
@@ -21812,7 +22369,7 @@ router.post("/login", loginLimiter, async (req, res) => {
           const restoredPasswordHash = docData.passwordHash;
           const restoredPublicId = docData.publicId || `PHX-${Math.floor(1e5 + Math.random() * 9e5)}`;
           const restoredReferralCode = docData.referralCode || `PHX${Math.floor(1e4 + Math.random() * 9e4)}`;
-          const isSuperAdmin = cleanIdentifier === "md.asifuzzman.dhakacollege@gmail.com" || cleanIdentifier === "mdasifuzzman.official@gmail.com" || cleanIdentifier === "admin@phivonex.com";
+          const isSuperAdmin = ADMIN_EMAILS.includes(cleanIdentifier);
           const restoredRole = isSuperAdmin ? "ADMIN" : docData.role || "USER";
           const passwordValid = Boolean(restoredPasswordHash) && await verifyPassword(restoredPasswordHash, password);
           if (passwordValid) {
@@ -21853,6 +22410,7 @@ router.post("/login", loginLimiter, async (req, res) => {
               country: docData.country || "Global",
               password_hash: freshHash,
               status: docData.status || "ACTIVE",
+              role: restoredRole,
               email_verified_at: /* @__PURE__ */ new Date(),
               referral_code: restoredReferralCode
             };
@@ -21863,6 +22421,9 @@ router.post("/login", loginLimiter, async (req, res) => {
       }
     }
     if (!user) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       logSecurityEvent(db, {
         userId: null,
         eventType: "FAILED_LOGIN",
@@ -21877,6 +22438,9 @@ router.post("/login", loginLimiter, async (req, res) => {
       return;
     }
     if (user.status === "SUSPENDED" || user.status === "LOCKED") {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       res.status(403).json({
         error: "ACCOUNT_SUSPENDED",
         message: "This account has been suspended or locked. Please contact security support."
@@ -21884,6 +22448,9 @@ router.post("/login", loginLimiter, async (req, res) => {
       return;
     }
     if (!user.password_hash) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       res.status(401).json({
         error: "GOOGLE_AUTH_ACCOUNT",
         message: 'This account was registered using Google Sign-In. Please click "Continue with Google" below to sign in.'
@@ -21892,6 +22459,9 @@ router.post("/login", loginLimiter, async (req, res) => {
     }
     const isValid = await verifyPassword(user.password_hash, password);
     if (!isValid) {
+      if (req.cookies?.phx_session) {
+        clearSessionCookie(req, res);
+      }
       logSecurityEvent(db, {
         userId: user.id,
         eventType: "FAILED_LOGIN",
@@ -21906,16 +22476,15 @@ router.post("/login", loginLimiter, async (req, res) => {
       return;
     }
     try {
-      await db.query(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1`, [user.id]);
-      const durationDays = rememberMe ? SESSION_DURATION_DAYS : 1;
+      db.query(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1`, [user.id]).catch(() => {
+      });
       const rawSessionToken = generateRandomToken(32);
       const sessionTokenHash = hashToken(rawSessionToken);
-      const sessionExpiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1e3);
       const userAgent = (req.headers["user-agent"] || "").slice(0, 500);
       await db.query(
         `INSERT INTO sessions (id, user_id, token_hash, user_agent, expires_at, created_at, last_used_at)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-        [uuidv419(), user.id, sessionTokenHash, userAgent, sessionExpiresAt]
+         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+        [uuidv420(), user.id, sessionTokenHash, userAgent]
       );
       logSecurityEvent(db, {
         userId: user.id,
@@ -21924,7 +22493,14 @@ router.post("/login", loginLimiter, async (req, res) => {
         userAgent
       }).catch(() => {
       });
-      setSessionCookie(req, res, rawSessionToken, rememberMe);
+      setSessionCookie(req, res, rawSessionToken, true);
+      const loginUserIsAdmin = isUserAdmin({ email: user.email, role: user.role });
+      const loginResolvedRole = loginUserIsAdmin ? "ADMIN" : user.role || "USER";
+      const loginAdminAccessLevel = resolveAdminAccessLevel({
+        email: user.email,
+        role: loginResolvedRole,
+        isAdmin: loginUserIsAdmin
+      });
       res.status(200).json({
         message: "Logged in successfully",
         user: {
@@ -21936,6 +22512,9 @@ router.post("/login", loginLimiter, async (req, res) => {
           phone: user.phone,
           country: user.country,
           status: user.status,
+          role: loginResolvedRole,
+          isAdmin: loginUserIsAdmin,
+          adminAccessLevel: loginAdminAccessLevel,
           emailVerified: Boolean(user.email_verified_at)
         }
       });
@@ -21961,6 +22540,7 @@ router.get("/me", requireAuth, async (req, res) => {
       [user.id]
     );
     const referralCode = refRes.rowCount > 0 ? refRes.rows[0].referral_code : null;
+    const resolvedAdminAccessLevel = req.adminAccessLevel ?? resolveAdminAccessLevel(user);
     res.status(200).json({
       user: {
         id: user.id,
@@ -21973,6 +22553,7 @@ router.get("/me", requireAuth, async (req, res) => {
         status: user.status,
         role: user.role,
         isAdmin: isUserAdmin(user),
+        adminAccessLevel: resolvedAdminAccessLevel,
         emailVerified: user.emailVerified,
         kycStatus: user.kycStatus || "UNVERIFIED",
         kycRejectReason: user.kycRejectReason || null,
@@ -22088,7 +22669,7 @@ router.post("/change-password", requireAuth, async (req, res) => {
         userId: user.id,
         title: "Security Alert: Password Changed",
         message: "Your account password was updated. All other active sessions have been terminated.",
-        sourceId: `pwd-rot-${uuidv419()}`
+        sourceId: `pwd-rot-${uuidv420()}`
       });
     } catch {
     }
@@ -22288,7 +22869,7 @@ router.post("/resend-verification", async (req, res) => {
       await db.query(
         `INSERT INTO auth_tokens (id, user_id, type, token_hash, expires_at, created_at)
          VALUES ($1, $2, 'EMAIL_VERIFY', $3, $4, CURRENT_TIMESTAMP)`,
-        [uuidv419(), targetUserId, verifyTokenHash, expiresAt]
+        [uuidv420(), targetUserId, verifyTokenHash, expiresAt]
       );
       await logSecurityEvent(db, {
         userId: targetUserId,
@@ -22340,12 +22921,12 @@ router.post("/forgot-password", passwordResetLimiter, async (req, res) => {
       await db.query(
         `INSERT INTO auth_tokens (id, user_id, type, token_hash, expires_at, created_at)
          VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
-        [uuidv419(), user.id, "PASSWORD_RESET", otpHash, expiresAt]
+        [uuidv420(), user.id, "PASSWORD_RESET", otpHash, expiresAt]
       );
       await db.query(
         `INSERT INTO auth_tokens (id, user_id, type, token_hash, expires_at, created_at)
          VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
-        [uuidv419(), user.id, "PASSWORD_RESET", tokenHash, expiresAt]
+        [uuidv420(), user.id, "PASSWORD_RESET", tokenHash, expiresAt]
       );
       const { sendPasswordResetOtpEmail: sendPasswordResetOtpEmail2 } = await Promise.resolve().then(() => (init_emailService(), emailService_exports));
       await sendPasswordResetOtpEmail2(normalizedEmail, rawOtp);
@@ -22505,8 +23086,9 @@ var authRoutes_default = router;
 
 // src/server/routes/referralRoutes.ts
 init_db();
-import { Router as Router2 } from "express";
+init_authMiddleware();
 init_idGenerator();
+import { Router as Router2 } from "express";
 var router2 = Router2();
 router2.get("/resolve/:code", async (req, res) => {
   try {
@@ -22693,6 +23275,7 @@ var referralRoutes_default = router2;
 
 // src/server/routes/userRoutes.ts
 init_db();
+init_authMiddleware();
 import { Router as Router3 } from "express";
 init_idGenerator();
 var router3 = Router3();
@@ -22920,14 +23503,15 @@ var userRoutes_default = router3;
 
 // src/server/routes/nodeRoutes.ts
 init_db();
-import { Router as Router4 } from "express";
+init_authMiddleware();
 init_nodeConfig();
 init_nodeOrderService();
+import { Router as Router4 } from "express";
 
 // src/server/services/nodeRewardService.ts
 init_db();
 init_idGenerator();
-import { v4 as uuidv422 } from "uuid";
+import { v4 as uuidv423 } from "uuid";
 
 // src/server/config/rewardConfig.ts
 var REWARD_CURRENCY = "PHIVO";
@@ -23012,7 +23596,7 @@ async function createRewardEpoch(params) {
   );
   const epochNumber = Number(maxRes.rows[0]?.next_num || 1);
   const publicEpochId = generateEpochPublicId(epochNumber);
-  const id = uuidv422();
+  const id = uuidv423();
   const baseDate = params?.startAt || /* @__PURE__ */ new Date();
   const utcDateStr = params?.businessDateStr || getUtcBusinessDate(baseDate);
   const [year, month, day] = utcDateStr.split("-").map(Number);
@@ -23139,9 +23723,9 @@ async function closeAndSettleEpoch(epochId, options) {
   const excludeLumpSumRange = options?.excludeLumpSumRange === true;
   await db.query(
     `UPDATE reward_epochs 
-     SET status = 'COMPLETED', reward_per_node = $1, reward_rate_used = $1, economic_config_version = $2, settled_at = $3 
-     WHERE id = $4`,
-    [effectiveRate, configVersion, settleTime, epochId]
+     SET reward_per_node = $1, reward_rate_used = $1, economic_config_version = $2 
+     WHERE id = $3`,
+    [effectiveRate, configVersion, epochId]
   );
   const activeNodesRes = await db.query(
     `
@@ -23238,7 +23822,7 @@ async function closeAndSettleEpoch(epochId, options) {
         return { outcome: "ALREADY_MATURED" };
       }
       const actualEmissionStr = formatScaledBigInt(actualEmissionScaled);
-      const rewardId = uuidv422();
+      const rewardId = uuidv423();
       const publicRewardId = generateRewardPublicId();
       const insRes = await trx.query(
         `
@@ -23299,6 +23883,17 @@ async function closeAndSettleEpoch(epochId, options) {
             businessDate
           ]
         );
+        await postLedgerCredit({
+          userId: lockedNode.owner_user_id,
+          sourceType: "NODE_REWARD",
+          sourceId: createdRewardId,
+          sourceRef: createdPublicRewardId,
+          amount: createdAmountNum,
+          currency: "PHIVO",
+          description: `Genesis Node Mining Reward (Epoch #${epochNumber}, Node ${lockedNode.public_node_id})`,
+          createdAt: settleTime,
+          dbClient: trx
+        });
         const roiCalc = calculateTokenRoiUsdExact(actualEmissionStr, currentPhivoUsdPrice);
         await enqueueUnilevelYieldEvent(trx, {
           sourceProductType: "GENESIS_NODE",
@@ -23327,6 +23922,17 @@ async function closeAndSettleEpoch(epochId, options) {
         const exId = existing.rows[0].id;
         const exPubId = existing.rows[0].public_reward_id;
         const exAmountStr = existing.rows[0].amount;
+        await postLedgerCredit({
+          userId: lockedNode.owner_user_id,
+          sourceType: "NODE_REWARD",
+          sourceId: exId,
+          sourceRef: exPubId,
+          amount: Number(exAmountStr),
+          currency: "PHIVO",
+          description: `Genesis Node Mining Reward (Epoch #${epochNumber}, Node ${lockedNode.public_node_id})`,
+          createdAt: settleTime,
+          dbClient: trx
+        });
         const roiCalc = calculateTokenRoiUsdExact(exAmountStr, currentPhivoUsdPrice);
         await enqueueUnilevelYieldEvent(trx, {
           sourceProductType: "GENESIS_NODE",
@@ -23350,25 +23956,12 @@ async function closeAndSettleEpoch(epochId, options) {
       continue;
     }
     const actualRewardId = txResult.actualRewardId;
-    const actualPublicRewardId = txResult.actualPublicRewardId;
     const actualAmount = txResult.actualAmount;
     if (txResult.outcome === "CREATED") {
       rewardsCreated++;
       totalDistributed += actualAmount;
       totalUsdEquivalentScaled += txResult.usdEquivalentScaled;
     }
-    await postLedgerCredit({
-      userId: node.owner_user_id,
-      sourceType: "NODE_REWARD",
-      sourceId: actualRewardId,
-      sourceRef: actualPublicRewardId,
-      amount: actualAmount,
-      currency: "PHIVO",
-      description: `Genesis Node Mining Reward (Epoch #${epochNumber}, Node ${node.public_node_id})`,
-      createdAt: settleTime
-    }).catch((ledgerErr) => {
-      console.warn("[NodeReward] Error posting ledger credit:", ledgerErr);
-    });
     try {
       await notifyPhivoReward({
         userId: node.owner_user_id,
@@ -23403,6 +23996,12 @@ async function closeAndSettleEpoch(epochId, options) {
       });
     }
   }
+  await db.query(
+    `UPDATE reward_epochs
+     SET status = 'COMPLETED', reward_per_node = $1, reward_rate_used = $1, economic_config_version = $2, settled_at = $3
+     WHERE id = $4`,
+    [effectiveRate, configVersion, settleTime, epochId]
+  );
   try {
     const cycleAggRes = await db.query(
       `
@@ -23713,7 +24312,7 @@ async function setRewardAutomationConfig(mode, scheduledTimeUtc = "00:00", admin
       updated_by_admin_public_id = EXCLUDED.updated_by_admin_public_id,
       updated_at = CURRENT_TIMESTAMP
     `,
-    [uuidv422(), JSON.stringify(updated), adminUserId, adminPublicId]
+    [uuidv423(), JSON.stringify(updated), adminUserId, adminPublicId]
   );
   broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updated, "REWARDS");
   console.log(`[RewardAutomation] Daily reward distribution mode set to ${mode} by ${adminPublicId}`);
@@ -23771,7 +24370,7 @@ async function executeManualDailyRewardDistribution(adminUserId, adminPublicId) 
         updated_by_admin_public_id = EXCLUDED.updated_by_admin_public_id,
         updated_at = CURRENT_TIMESTAMP
       `,
-      [uuidv422(), JSON.stringify(updatedConfig), adminUserId, adminPublicId]
+      [uuidv423(), JSON.stringify(updatedConfig), adminUserId, adminPublicId]
     );
     broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updatedConfig, "REWARDS");
     return {
@@ -23917,7 +24516,11 @@ async function reconcileNodeRewardsConsistency() {
   await db.query(
     `
     WITH agg AS (
-      SELECT node_id, COALESCE(SUM(amount), 0) AS total_amt
+      SELECT
+        node_id,
+        COALESCE(SUM(amount), 0) AS total_amt,
+        COALESCE(SUM(CASE WHEN status = 'ACCRUED' THEN amount ELSE 0 END), 0) AS accrued_amt,
+        COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN amount ELSE 0 END), 0) AS claimed_amt
       FROM node_rewards
       WHERE status != 'REVERSED'
       GROUP BY node_id
@@ -23926,12 +24529,16 @@ async function reconcileNodeRewardsConsistency() {
     SET
       distributed_phivo = COALESCE(agg.total_amt, 0),
       remaining_phivo = GREATEST(0, COALESCE(n.lifetime_phivo_allocation, 10000) - COALESCE(agg.total_amt, 0)),
+      accrued_phivo = COALESCE(agg.accrued_amt, 0),
+      claimed_phivo = COALESCE(agg.claimed_amt, 0),
       updated_at = CURRENT_TIMESTAMP
     FROM agg
     WHERE n.id = agg.node_id
       AND (
         COALESCE(n.distributed_phivo, 0) <> COALESCE(agg.total_amt, 0)
         OR COALESCE(n.remaining_phivo, 0) <> GREATEST(0, COALESCE(n.lifetime_phivo_allocation, 10000) - COALESCE(agg.total_amt, 0))
+        OR COALESCE(n.accrued_phivo, 0) <> COALESCE(agg.accrued_amt, 0)
+        OR COALESCE(n.claimed_phivo, 0) <> COALESCE(agg.claimed_amt, 0)
       )
     `
   );
@@ -23942,150 +24549,186 @@ async function reconcileNodeRewardsConsistency() {
     syncedLedgerCredits
   };
 }
+var lastAutomaticReconcileAt = 0;
+var AUTOMATIC_RECONCILE_INTERVAL_MS = 10 * 60 * 1e3;
+async function runDailyAutomaticRewardCheckCore() {
+  const nowMs = Date.now();
+  if (nowMs - lastAutomaticReconcileAt >= AUTOMATIC_RECONCILE_INTERVAL_MS) {
+    await reconcileNodeRewardsConsistency();
+    lastAutomaticReconcileAt = Date.now();
+  }
+  const config = await getRewardAutomationConfig();
+  if (config.mode !== "AUTOMATIC" || !config.autoEnabled) {
+    return;
+  }
+  const [rewardsEnabled, emissionSwitchEnabled] = await Promise.all([
+    isNodeRewardsEnabled(),
+    isFeatureSwitchEnabled("genesis_node_emission_enabled")
+  ]);
+  if (!rewardsEnabled || !emissionSwitchEnabled) {
+    return;
+  }
+  const activeRate = await getNodeRewardRatePerEpoch();
+  if (!activeRate || activeRate <= 0) {
+    return;
+  }
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const todayDate = getUtcBusinessDate(now);
+  const nowHHMM = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
+  const scheduledHHMM = config.scheduledTimeUtc || "00:00";
+  await db.query(
+    `
+    DELETE FROM reward_epochs
+    WHERE status = 'OPEN'
+      AND (reward_per_node IS NULL OR reward_per_node <= 0)
+      AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = reward_epochs.id)
+    `
+  );
+  const preLaunchResetRes = await db.query(
+    `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
+  ).catch(() => ({ rows: [] }));
+  const isPostPreLaunchBackfill = Number(preLaunchResetRes.rows[0]?.config_value || 0) >= 1;
+  const earliestNodeRes = await db.query(
+    `SELECT MIN((COALESCE(activated_at, created_at) AT TIME ZONE 'UTC')::date)::text AS earliest_date FROM nodes WHERE status IN ('ACTIVE', 'EMITTING') AND owner_user_id IS NOT NULL`
+  );
+  const earliestNodeDate = earliestNodeRes.rows[0]?.earliest_date?.slice(0, 10) || todayDate;
+  const dailyCadenceFloor = isPostPreLaunchBackfill ? "2026-11-27" : "2026-11-06";
+  const minAllowedLookback = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1e3).toISOString().split("T")[0];
+  let rangeStartDate = earliestNodeDate > dailyCadenceFloor ? earliestNodeDate : dailyCadenceFloor;
+  if (!isPostPreLaunchBackfill && rangeStartDate < minAllowedLookback) {
+    rangeStartDate = minAllowedLookback;
+  }
+  const candidateDates = rangeStartDate > todayDate ? [] : buildUtcDateRange2(rangeStartDate, todayDate);
+  let latestSettledResult = null;
+  const completedEpochDates = /* @__PURE__ */ new Set();
+  if (candidateDates.length > 0) {
+    const existingDatesRes = await db.query(
+      `
+      SELECT DISTINCT (re.start_at AT TIME ZONE 'UTC')::date::text AS epoch_date
+      FROM reward_epochs re
+      WHERE re.status = 'COMPLETED'
+        AND (re.start_at AT TIME ZONE 'UTC')::date BETWEEN $1::date AND $2::date
+        AND EXISTS (
+          SELECT 1 FROM node_rewards nr
+          WHERE nr.epoch_id = re.id
+            AND nr.status != 'REVERSED'
+            AND nr.public_reward_id NOT LIKE 'RWD-%'
+        )
+      `,
+      [rangeStartDate, todayDate]
+    );
+    for (const row of existingDatesRes.rows) {
+      if (row.epoch_date) {
+        completedEpochDates.add(String(row.epoch_date).slice(0, 10));
+      }
+    }
+  }
+  for (const dateStr of candidateDates) {
+    if (dateStr === todayDate && nowHHMM < scheduledHHMM) {
+      continue;
+    }
+    if (completedEpochDates.has(dateStr)) {
+      continue;
+    }
+    const isCatchup = dateStr < todayDate;
+    const excludeLumpSumRange = isCatchup && dateStr >= "2026-11-06" && dateStr <= "2026-11-15";
+    console.log(`[RewardAutomation] \u23F0 Automatic daily mining reward settlement for UTC date ${dateStr}${isCatchup ? " (catch-up)" : ""}`);
+    let epochId = null;
+    const matchingOpen = await db.query(
+      `SELECT id FROM reward_epochs WHERE status = 'OPEN' AND (start_at AT TIME ZONE 'UTC')::date = $1::date ORDER BY created_at DESC LIMIT 1`,
+      [dateStr]
+    );
+    if (matchingOpen.rows.length > 0) {
+      epochId = matchingOpen.rows[0].id;
+    } else {
+      const emptyCompleted = await db.query(
+        `
+        SELECT re.id
+        FROM reward_epochs re
+        WHERE re.status = 'COMPLETED'
+          AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
+          AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = re.id)
+        ORDER BY re.epoch_number ASC
+        LIMIT 1
+        `,
+        [dateStr]
+      );
+      if (emptyCompleted.rows.length > 0) {
+        epochId = emptyCompleted.rows[0].id;
+        await db.query(`UPDATE reward_epochs SET status = 'OPEN' WHERE id = $1`, [epochId]);
+      }
+    }
+    if (!epochId) {
+      const created = await createRewardEpoch({ businessDateStr: dateStr, rewardPerNode: activeRate });
+      epochId = created.id;
+    }
+    const settleTimestamp = isCatchup ? /* @__PURE__ */ new Date(`${dateStr}T00:05:00.000Z`) : /* @__PURE__ */ new Date();
+    const result = await closeAndSettleEpoch(epochId, {
+      configuredRewardPerNode: activeRate,
+      dedupeByBusinessDate: true,
+      excludeLumpSumRange,
+      settleTimestamp,
+      suppressEmails: isCatchup
+    });
+    if (result.success) {
+      latestSettledResult = result;
+      console.log(`[RewardAutomation] \u2705 Settled ${dateStr} -> Epoch #${result.epochNumber}, Nodes: ${result.eligibleNodesCount}, Credited: ${result.rewardsCreated}, Total: ${result.totalRewardsDistributedUsd} PHIVO`);
+    } else {
+      console.warn(`[RewardAutomation] Aborted settlement for ${dateStr}:`, result.error || result.message);
+      break;
+    }
+  }
+  if (latestSettledResult && latestSettledResult.success) {
+    await reconcileNodeRewardsConsistency().catch(() => {
+    });
+    lastAutomaticReconcileAt = Date.now();
+    const refreshedConfig = await getRewardAutomationConfig();
+    const updated = {
+      ...refreshedConfig,
+      lastSettledAt: (/* @__PURE__ */ new Date()).toISOString(),
+      lastEpochNumber: latestSettledResult.epochNumber,
+      lastSettledBy: "system-auto",
+      lastSettledMode: "AUTOMATIC"
+    };
+    await db.query(
+      `
+      INSERT INTO system_economic_configs (
+        id, config_key, config_value, category, description, status, version, effective_from, updated_by_admin_id, updated_by_admin_public_id, created_at, updated_at
+      )
+      VALUES ($1, 'DAILY_REWARD_AUTOMATION', $2, 'REWARDS', 'Dual-mode daily mining reward distribution automation setting', 'ACTIVE', 1, CURRENT_TIMESTAMP, NULL, 'SYSTEM', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      ON CONFLICT (config_key) DO UPDATE SET
+        config_value = EXCLUDED.config_value,
+        status = 'ACTIVE',
+        updated_at = CURRENT_TIMESTAMP
+      `,
+      [uuidv423(), JSON.stringify(updated)]
+    );
+    broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updated, "REWARDS");
+  }
+}
 async function executeDailyAutomaticRewardCheck() {
   return withRewardSettlementLock(async () => {
     try {
-      await reconcileNodeRewardsConsistency();
-      const config = await getRewardAutomationConfig();
-      if (config.mode !== "AUTOMATIC" || !config.autoEnabled) {
-        return;
-      }
-      const [rewardsEnabled, emissionSwitchEnabled] = await Promise.all([
-        isNodeRewardsEnabled(),
-        isFeatureSwitchEnabled("genesis_node_emission_enabled")
-      ]);
-      if (!rewardsEnabled || !emissionSwitchEnabled) {
-        return;
-      }
-      const activeRate = await getNodeRewardRatePerEpoch();
-      if (!activeRate || activeRate <= 0) {
-        return;
-      }
-      const db = await getDb();
-      const now = /* @__PURE__ */ new Date();
-      const todayDate = getUtcBusinessDate(now);
-      const nowHHMM = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
-      const scheduledHHMM = config.scheduledTimeUtc || "00:00";
-      await db.query(
-        `
-        DELETE FROM reward_epochs
-        WHERE status = 'OPEN'
-          AND (reward_per_node IS NULL OR reward_per_node <= 0)
-          AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = reward_epochs.id)
-        `
-      );
-      const preLaunchResetRes = await db.query(
-        `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
-      ).catch(() => ({ rows: [] }));
-      const isPostPreLaunchBackfill = Number(preLaunchResetRes.rows[0]?.config_value || 0) >= 1;
-      const earliestNodeRes = await db.query(
-        `SELECT MIN((COALESCE(activated_at, created_at) AT TIME ZONE 'UTC')::date)::text AS earliest_date FROM nodes WHERE status IN ('ACTIVE', 'EMITTING') AND owner_user_id IS NOT NULL`
-      );
-      const earliestNodeDate = earliestNodeRes.rows[0]?.earliest_date?.slice(0, 10) || todayDate;
-      const dailyCadenceFloor = isPostPreLaunchBackfill ? "2026-11-27" : "2026-11-06";
-      const minAllowedLookback = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1e3).toISOString().split("T")[0];
-      let rangeStartDate = earliestNodeDate > dailyCadenceFloor ? earliestNodeDate : dailyCadenceFloor;
-      if (!isPostPreLaunchBackfill && rangeStartDate < minAllowedLookback) {
-        rangeStartDate = minAllowedLookback;
-      }
-      const candidateDates = rangeStartDate > todayDate ? [] : buildUtcDateRange2(rangeStartDate, todayDate);
-      let latestSettledResult = null;
-      for (const dateStr of candidateDates) {
-        if (dateStr === todayDate && nowHHMM < scheduledHHMM) {
-          continue;
-        }
-        const existingDateEpoch = await db.query(
-          `
-          SELECT re.id
-          FROM reward_epochs re
-          WHERE re.status = 'COMPLETED'
-            AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
-            AND EXISTS (
-              SELECT 1 FROM node_rewards nr
-              WHERE nr.epoch_id = re.id
-                AND nr.status != 'REVERSED'
-                AND nr.public_reward_id NOT LIKE 'RWD-%'
-            )
-          LIMIT 1
-          `,
-          [dateStr]
-        );
-        if (existingDateEpoch.rows.length > 0) {
-          continue;
-        }
-        const isCatchup = dateStr < todayDate;
-        const excludeLumpSumRange = isCatchup && dateStr >= "2026-11-06" && dateStr <= "2026-11-15";
-        console.log(`[RewardAutomation] \u23F0 Automatic daily mining reward settlement for UTC date ${dateStr}${isCatchup ? " (catch-up)" : ""}`);
-        let epochId = null;
-        const matchingOpen = await db.query(
-          `SELECT id FROM reward_epochs WHERE status = 'OPEN' AND (start_at AT TIME ZONE 'UTC')::date = $1::date ORDER BY created_at DESC LIMIT 1`,
-          [dateStr]
-        );
-        if (matchingOpen.rows.length > 0) {
-          epochId = matchingOpen.rows[0].id;
-        } else {
-          const emptyCompleted = await db.query(
-            `
-            SELECT re.id
-            FROM reward_epochs re
-            WHERE re.status = 'COMPLETED'
-              AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
-              AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = re.id)
-            ORDER BY re.epoch_number ASC
-            LIMIT 1
-            `,
-            [dateStr]
-          );
-          if (emptyCompleted.rows.length > 0) {
-            epochId = emptyCompleted.rows[0].id;
-            await db.query(`UPDATE reward_epochs SET status = 'OPEN' WHERE id = $1`, [epochId]);
-          }
-        }
-        if (!epochId) {
-          const created = await createRewardEpoch({ businessDateStr: dateStr, rewardPerNode: activeRate });
-          epochId = created.id;
-        }
-        const settleTimestamp = isCatchup ? /* @__PURE__ */ new Date(`${dateStr}T00:05:00.000Z`) : /* @__PURE__ */ new Date();
-        const result = await closeAndSettleEpoch(epochId, {
-          configuredRewardPerNode: activeRate,
-          dedupeByBusinessDate: true,
-          excludeLumpSumRange,
-          settleTimestamp,
-          suppressEmails: isCatchup
-        });
-        if (result.success) {
-          latestSettledResult = result;
-          console.log(`[RewardAutomation] \u2705 Settled ${dateStr} -> Epoch #${result.epochNumber}, Nodes: ${result.eligibleNodesCount}, Credited: ${result.rewardsCreated}, Total: ${result.totalRewardsDistributedUsd} PHIVO`);
-        } else {
-          console.warn(`[RewardAutomation] Aborted settlement for ${dateStr}:`, result.error || result.message);
-          break;
-        }
-      }
-      if (latestSettledResult && latestSettledResult.success) {
-        const refreshedConfig = await getRewardAutomationConfig();
-        const updated = {
-          ...refreshedConfig,
-          lastSettledAt: (/* @__PURE__ */ new Date()).toISOString(),
-          lastEpochNumber: latestSettledResult.epochNumber,
-          lastSettledBy: "system-auto",
-          lastSettledMode: "AUTOMATIC"
-        };
-        await db.query(
-          `
-          INSERT INTO system_economic_configs (
-            id, config_key, config_value, category, description, status, version, effective_from, updated_by_admin_id, updated_by_admin_public_id, created_at, updated_at
-          )
-          VALUES ($1, 'DAILY_REWARD_AUTOMATION', $2, 'REWARDS', 'Dual-mode daily mining reward distribution automation setting', 'ACTIVE', 1, CURRENT_TIMESTAMP, NULL, 'SYSTEM', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-          ON CONFLICT (config_key) DO UPDATE SET
-            config_value = EXCLUDED.config_value,
-            status = 'ACTIVE',
-            updated_at = CURRENT_TIMESTAMP
-          `,
-          [uuidv422(), JSON.stringify(updated)]
-        );
-        broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updated, "REWARDS");
-      }
+      await runDailyAutomaticRewardCheckCore();
     } catch (err) {
+      if (isTransientDbConnectionError(err)) {
+        console.warn(
+          "[RewardAutomation] Transient DB connection notice; retrying after backoff:",
+          sanitizeDbErrorMessage(err?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          await runDailyAutomaticRewardCheckCore();
+          return;
+        } catch (retryErr) {
+          console.warn(
+            "[RewardAutomation] Deferred to next cycle after transient DB retry:",
+            sanitizeDbErrorMessage(retryErr?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error("[RewardAutomation] Error in executeDailyAutomaticRewardCheck:", err);
     }
   });
@@ -24465,8 +25108,9 @@ router4.get("/me", requireAuth, async (req, res) => {
 var nodeRoutes_default = router4;
 
 // src/server/routes/orderRoutes.ts
-import { Router as Router5 } from "express";
+init_authMiddleware();
 init_nodeOrderService();
+import { Router as Router5 } from "express";
 
 // src/server/services/nodePurchaseBalanceService.ts
 init_db();
@@ -24475,7 +25119,7 @@ init_economicService();
 init_nodeOrderService();
 init_walletLedgerService();
 init_unilevelConfigService();
-import { v4 as uuidv423 } from "uuid";
+import { v4 as uuidv424 } from "uuid";
 var userLocks = /* @__PURE__ */ new Map();
 function withUserLock(userId, fn) {
   const currentLock = userLocks.get(userId) || Promise.resolve();
@@ -24740,7 +25384,7 @@ async function processNodePurchaseWithAssetBalance(userId, asset = "USDT", idemp
             throw err;
           }
         }
-        const reservationKey = cleanIdempotencyKey || `node_bal_req_${selectedAsset}_${userId}_${uuidv423()}`;
+        const reservationKey = cleanIdempotencyKey || `node_bal_req_${selectedAsset}_${userId}_${uuidv424()}`;
         const reservation = await createNodeReservation(
           userId,
           reservationKey,
@@ -24765,7 +25409,7 @@ async function processNodePurchaseWithAssetBalance(userId, asset = "USDT", idemp
           `SELECT id FROM financial_ledger_entries WHERE source_id = $1 AND source_type = 'NODE_PURCHASE'`,
           [orderId]
         );
-        let debitTxnId = uuidv423();
+        let debitTxnId = uuidv424();
         let publicTxnId = generateLedgerTransactionPublicId();
         if (existingDebitRes.rows.length === 0) {
           await trx.query(
@@ -25117,8 +25761,9 @@ router5.post("/:orderId/cancel", requireAuth, async (req, res) => {
 var orderRoutes_default = router5;
 
 // src/server/routes/commissionRoutes.ts
-import { Router as Router6 } from "express";
+init_authMiddleware();
 init_referralCommissionService();
+import { Router as Router6 } from "express";
 var router6 = Router6();
 router6.get("/me", requireAuth, async (req, res) => {
   try {
@@ -25136,9 +25781,10 @@ router6.get("/me", requireAuth, async (req, res) => {
 var commissionRoutes_default = router6;
 
 // src/server/routes/networkRoutes.ts
-import { Router as Router7 } from "express";
+init_authMiddleware();
 init_binaryPlacementService();
 init_binaryVolumeService();
+import { Router as Router7 } from "express";
 var router7 = Router7();
 router7.post("/place", requireAuth, async (req, res) => {
   try {
@@ -25246,6 +25892,7 @@ router7.get("/volume-history", requireAuth, async (req, res) => {
 var networkRoutes_default = router7;
 
 // src/server/routes/matchingRoutes.ts
+init_authMiddleware();
 import { Router as Router8 } from "express";
 
 // src/server/services/binaryMatchingService.ts
@@ -25255,7 +25902,7 @@ init_walletLedgerService();
 init_notificationService();
 init_timezone();
 init_referralConfig();
-import { v4 as uuidv425 } from "uuid";
+import { v4 as uuidv426 } from "uuid";
 async function getActiveMatchingConfig(dbClient) {
   const db = dbClient || await getDb();
   try {
@@ -25518,9 +26165,8 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
       }))
     };
   }
-  await db.query("BEGIN");
-  try {
-    await db.query(
+  const txResult = await db.transaction(async (trx) => {
+    await trx.query(
       `
       INSERT INTO binary_volume_balances (user_id, carry_left_units, carry_right_units, updated_at)
       VALUES ($1, 0, 0, CURRENT_TIMESTAMP)
@@ -25528,7 +26174,7 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
       `,
       [userId]
     );
-    const balanceRes = await db.query(
+    const balanceRes = await trx.query(
       `
       SELECT carry_left_units, carry_right_units, last_settled_business_date
       FROM binary_volume_balances
@@ -25538,8 +26184,8 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
       [userId]
     );
     const balance = balanceRes.rows[0];
-    const carryLeftBefore = Number(balance?.carry_left_units || 0);
-    const carryRightBefore = Number(balance?.carry_right_units || 0);
+    const carryLeftBefore2 = Number(balance?.carry_left_units || 0);
+    const carryRightBefore2 = Number(balance?.carry_right_units || 0);
     const lastSettledDate = balance?.last_settled_business_date ? typeof balance.last_settled_business_date === "string" ? balance.last_settled_business_date.split("T")[0] : new Date(balance.last_settled_business_date).toISOString().split("T")[0] : null;
     let newVolumeQuery;
     let newVolumeParams;
@@ -25567,21 +26213,21 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
       `;
       newVolumeParams = [userId, businessDate];
     }
-    const volumeRes = await db.query(
+    const volumeRes = await trx.query(
       newVolumeQuery,
       newVolumeParams
     );
     const newLeft = Number(volumeRes.rows[0]?.new_left || 0);
     const newRight = Number(volumeRes.rows[0]?.new_right || 0);
-    const availableLeft = carryLeftBefore + newLeft;
-    const availableRight = carryRightBefore + newRight;
-    const config = await getActiveMatchingConfig(db);
-    const sponsorQualified = await checkSponsorQualification(db, userId);
-    const decomposition = calculateDynamicMatchingDecomposition(availableLeft, availableRight, config, sponsorQualified);
-    const settlementId = uuidv425();
-    const publicSettlementId = generateSettlementPublicId();
-    const settledAt = /* @__PURE__ */ new Date();
-    const insertSettlementRes = await db.query(
+    const availableLeft2 = carryLeftBefore2 + newLeft;
+    const availableRight2 = carryRightBefore2 + newRight;
+    const config = await getActiveMatchingConfig(trx);
+    const sponsorQualified = await checkSponsorQualification(trx, userId);
+    const decomposition2 = calculateDynamicMatchingDecomposition(availableLeft2, availableRight2, config, sponsorQualified);
+    const settlementId2 = uuidv426();
+    const publicSettlementId2 = generateSettlementPublicId();
+    const settledAt2 = /* @__PURE__ */ new Date();
+    const insertSettlementRes = await trx.query(
       `
       INSERT INTO binary_matching_settlements (
         id, public_settlement_id, user_id, business_date,
@@ -25603,29 +26249,28 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
       RETURNING id
       `,
       [
-        settlementId,
-        publicSettlementId,
+        settlementId2,
+        publicSettlementId2,
         userId,
         businessDate,
-        availableLeft,
-        availableRight,
-        decomposition.consumedLeft,
-        decomposition.consumedRight,
-        carryLeftBefore,
-        carryRightBefore,
-        decomposition.carryLeftAfter,
-        decomposition.carryRightAfter,
-        decomposition.totalBonusUsd,
-        settledAt
+        availableLeft2,
+        availableRight2,
+        decomposition2.consumedLeft,
+        decomposition2.consumedRight,
+        carryLeftBefore2,
+        carryRightBefore2,
+        decomposition2.carryLeftAfter,
+        decomposition2.carryRightAfter,
+        decomposition2.totalBonusUsd,
+        settledAt2
       ]
     );
     if (insertSettlementRes.rows.length === 0) {
-      await db.query("ROLLBACK");
-      return settleUserMatchingForDate(db, userId, businessDate);
+      return { conflict: true };
     }
-    for (const comp of decomposition.components) {
-      const compId = uuidv425();
-      await db.query(
+    for (const comp of decomposition2.components) {
+      const compId = uuidv426();
+      await trx.query(
         `
         INSERT INTO binary_matching_components (
           id, settlement_id, tier_units, left_units, right_units,
@@ -25635,7 +26280,7 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
         `,
         [
           compId,
-          settlementId,
+          settlementId2,
           comp.tierUnits,
           comp.leftUnits,
           comp.rightUnits,
@@ -25644,7 +26289,7 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
         ]
       );
     }
-    await db.query(
+    await trx.query(
       `
       UPDATE binary_volume_balances
       SET
@@ -25654,57 +26299,74 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
         updated_at = CURRENT_TIMESTAMP
       WHERE user_id = $4
       `,
-      [decomposition.carryLeftAfter, decomposition.carryRightAfter, businessDate, userId]
+      [decomposition2.carryLeftAfter, decomposition2.carryRightAfter, businessDate, userId]
     );
-    await db.query("COMMIT");
-    if (decomposition.totalBonusUsd > 0) {
-      try {
-        await postLedgerCredit({
-          userId,
-          sourceType: "MATCHING_BONUS",
-          sourceId: settlementId,
-          sourceRef: publicSettlementId,
-          amount: decomposition.totalBonusUsd,
-          description: `Daily Binary Matching Settlement (${businessDate})`,
-          createdAt: settledAt
-        });
-      } catch (ledgErr) {
-        console.warn("[WalletLedger] Error posting matching settlement to ledger:", ledgErr);
-      }
-      try {
-        await notifyMatchingEarned({
-          userId,
-          bonusUsd: decomposition.totalBonusUsd,
-          settlementId
-        });
-      } catch (notifErr) {
-        console.warn("[Notification] Error triggering matching earned notification:", notifErr);
-      }
-    }
     return {
-      id: settlementId,
-      publicSettlementId,
-      userId,
-      businessDate,
-      availableLeft,
-      availableRight,
-      consumedLeft: decomposition.consumedLeft,
-      consumedRight: decomposition.consumedRight,
-      carryLeftBefore,
-      carryRightBefore,
-      carryLeftAfter: decomposition.carryLeftAfter,
-      carryRightAfter: decomposition.carryRightAfter,
-      totalBonusUsd: decomposition.totalBonusUsd,
-      status: "COMPLETED",
-      settledAt: settledAt.toISOString(),
-      createdAt: settledAt.toISOString(),
-      components: decomposition.components
+      conflict: false,
+      settlementId: settlementId2,
+      publicSettlementId: publicSettlementId2,
+      availableLeft: availableLeft2,
+      availableRight: availableRight2,
+      carryLeftBefore: carryLeftBefore2,
+      carryRightBefore: carryRightBefore2,
+      decomposition: decomposition2,
+      settledAt: settledAt2
     };
-  } catch (err) {
-    await db.query("ROLLBACK");
-    console.error(`[BinaryMatching] Error settling user ${userId} for date ${businessDate}:`, err);
-    throw err;
+  });
+  if (txResult.conflict) {
+    return settleUserMatchingForDate(db, userId, businessDate);
   }
+  const {
+    settlementId,
+    publicSettlementId,
+    availableLeft,
+    availableRight,
+    carryLeftBefore,
+    carryRightBefore,
+    decomposition,
+    settledAt
+  } = txResult;
+  if (decomposition.totalBonusUsd > 0) {
+    try {
+      await postLedgerCredit({
+        userId,
+        sourceType: "MATCHING_BONUS",
+        sourceId: settlementId,
+        sourceRef: publicSettlementId,
+        amount: decomposition.totalBonusUsd,
+        description: `Daily Binary Matching Settlement (${businessDate})`,
+        createdAt: settledAt
+      });
+    } catch (ledgErr) {
+      console.warn("[WalletLedger] Error posting matching settlement to ledger:", ledgErr);
+    }
+    void notifyMatchingEarned({
+      userId,
+      bonusUsd: decomposition.totalBonusUsd,
+      settlementId
+    }).catch((notifErr) => {
+      console.warn("[Notification] Error triggering matching earned notification:", notifErr);
+    });
+  }
+  return {
+    id: settlementId,
+    publicSettlementId,
+    userId,
+    businessDate,
+    availableLeft,
+    availableRight,
+    consumedLeft: decomposition.consumedLeft,
+    consumedRight: decomposition.consumedRight,
+    carryLeftBefore,
+    carryRightBefore,
+    carryLeftAfter: decomposition.carryLeftAfter,
+    carryRightAfter: decomposition.carryRightAfter,
+    totalBonusUsd: decomposition.totalBonusUsd,
+    status: "COMPLETED",
+    settledAt: settledAt.toISOString(),
+    createdAt: settledAt.toISOString(),
+    components: decomposition.components
+  };
 }
 async function runDailyMatchingSettlementCycle(targetBusinessDate) {
   const startTime = Date.now();
@@ -26004,11 +26666,10 @@ async function getUserMatchingHistory(userId, page = 1, limit = 10) {
 async function updateMatchingConfig(adminUserId, params) {
   const db = await getDb();
   const currentConfig = await getActiveMatchingConfig(db);
-  await db.query("BEGIN");
-  try {
+  return await db.transaction(async (trx) => {
     const nextVersion = currentConfig.version + 1;
-    const configId = uuidv425();
-    await db.query(
+    const configId = uuidv426();
+    await trx.query(
       `
       INSERT INTO binary_matching_config (
         id, matching_enabled, daily_max_payout, sponsor_qualification_required,
@@ -26027,8 +26688,8 @@ async function updateMatchingConfig(adminUserId, params) {
         JSON.stringify(params.tiers)
       ]
     );
-    const auditId = uuidv425();
-    await db.query(
+    const auditId = uuidv426();
+    await trx.query(
       `
       INSERT INTO binary_matching_config_audit (
         id, config_id, admin_user_id, old_value_json, new_value_json,
@@ -26054,7 +26715,6 @@ async function updateMatchingConfig(adminUserId, params) {
         nextVersion
       ]
     );
-    await db.query("COMMIT");
     return {
       id: configId,
       matchingEnabled: params.matchingEnabled,
@@ -26065,11 +26725,7 @@ async function updateMatchingConfig(adminUserId, params) {
       version: nextVersion,
       tiers: params.tiers
     };
-  } catch (err) {
-    await db.query("ROLLBACK");
-    console.error("[BinaryMatching] Failed to update matching configuration:", err);
-    throw err;
-  }
+  });
 }
 async function getMatchingConfigAuditLogs() {
   const db = await getDb();
@@ -26125,7 +26781,7 @@ router8.get("/history", requireAuth, async (req, res) => {
     });
   }
 });
-router8.post("/settle-cycle", requireAuth, async (req, res) => {
+router8.post("/settle-cycle", requireAdmin, async (req, res) => {
   try {
     const { businessDate } = req.body || {};
     const result = await runDailyMatchingSettlementCycle(businessDate);
@@ -26141,6 +26797,7 @@ router8.post("/settle-cycle", requireAuth, async (req, res) => {
 var matchingRoutes_default = router8;
 
 // src/server/routes/promotionRoutes.ts
+init_authMiddleware();
 import { Router as Router9 } from "express";
 
 // src/server/services/promotionBonusService.ts
@@ -26148,7 +26805,7 @@ init_db();
 init_idGenerator();
 init_walletLedgerService();
 init_notificationService();
-import { v4 as uuidv426 } from "uuid";
+import { v4 as uuidv427 } from "uuid";
 var OFFICIAL_PROMOTIONS = [
   { milestone: "20/20", unitsRequired: 20, bonusUsd: 5e3 },
   { milestone: "50/50", unitsRequired: 50, bonusUsd: 1e4 },
@@ -26187,7 +26844,7 @@ async function evaluateUserPromotions(userId) {
     const isQualified = leftUnits >= promo.unitsRequired && rightUnits >= promo.unitsRequired;
     const isAlreadyEarned = earnedMilestonesSet.has(promo.milestone);
     if (isQualified && !isAlreadyEarned) {
-      const bonusId = uuidv426();
+      const bonusId = uuidv427();
       const publicBonusId = generatePromotionBonusPublicId();
       await db.query(
         `
@@ -26716,14 +27373,15 @@ promotionRouter.post("/admin/settings/popup", requireAuth, requireAdmin, async (
 });
 
 // src/server/routes/walletRoutes.ts
-import { Router as Router10 } from "express";
+init_authMiddleware();
 init_walletLedgerService();
 init_unifiedLedgerService();
+import { Router as Router10 } from "express";
 
 // src/server/services/internalCompoundingService.ts
 init_db();
 init_tradingPoolService();
-import { v4 as uuidv428 } from "uuid";
+import { v4 as uuidv429 } from "uuid";
 
 // src/server/services/chronoVaultService.ts
 init_db();
@@ -26732,7 +27390,7 @@ init_walletLedgerService();
 init_unilevelConfigService();
 init_tradingPoolService();
 import crypto9 from "crypto";
-import { v4 as uuidv427 } from "uuid";
+import { v4 as uuidv428 } from "uuid";
 var VALID_PLAN_CODES = [
   "CHRONO_200D",
   "CHRONO_1Y",
@@ -26880,8 +27538,8 @@ async function subscribeChronoVault(params) {
       err.requiredAmount = amountStr;
       throw err;
     }
-    const positionId = uuidv427();
-    const ledgerEntryId = uuidv427();
+    const positionId = uuidv428();
+    const ledgerEntryId = uuidv428();
     const publicTxnId = generateLedgerTransactionPublicId();
     const effectiveActivatedAt = activatedAt || /* @__PURE__ */ new Date();
     const positionRef = `CVAULT-${positionId.slice(0, 8).toUpperCase()}`;
@@ -27295,7 +27953,7 @@ async function executeInternalReinvest(params) {
       const exactBalancesAfter = await getUserMainUsdtBalanceExact(userId, db);
       const publicRefId = `TP-${tpResult.position.id.substring(0, 8).toUpperCase()}`;
       const reinvestResult = {
-        reinvestId: uuidv428(),
+        reinvestId: uuidv429(),
         userId,
         targetProduct: "TRADING_POOL",
         amountUsd: exactAmountStr,
@@ -27320,7 +27978,7 @@ async function executeInternalReinvest(params) {
         ) VALUES ($1, $2, $3, 'INTERNAL_COMPOUND_REINVEST', 'INFO', $4::jsonb, NOW())
         `,
         [
-          uuidv428(),
+          uuidv429(),
           idempotencyTraceId || `REINVEST-TP-${publicRefId}`,
           userId,
           JSON.stringify(reinvestResult)
@@ -27343,7 +28001,7 @@ async function executeInternalReinvest(params) {
       const exactBalancesAfter = await getUserMainUsdtBalanceExact(userId, db);
       const publicRefId = `CV-${cvResult.position.id.substring(0, 8).toUpperCase()}`;
       const reinvestResult = {
-        reinvestId: uuidv428(),
+        reinvestId: uuidv429(),
         userId,
         targetProduct: "CHRONO_VAULT",
         amountUsd: exactAmountStr,
@@ -27368,7 +28026,7 @@ async function executeInternalReinvest(params) {
         ) VALUES ($1, $2, $3, 'INTERNAL_COMPOUND_REINVEST', 'INFO', $4::jsonb, NOW())
         `,
         [
-          uuidv428(),
+          uuidv429(),
           idempotencyTraceId || `REINVEST-CV-${publicRefId}`,
           userId,
           JSON.stringify(reinvestResult)
@@ -27419,9 +28077,9 @@ async function executeInternalReinvest(params) {
         err.availableBalance = balancesBefore.availableBalanceStr;
         throw err;
       }
-      const transferId = `TRF-${uuidv428().substring(0, 8).toUpperCase()}`;
-      const debitEntryId = uuidv428();
-      const creditEntryId = uuidv428();
+      const transferId = `TRF-${uuidv429().substring(0, 8).toUpperCase()}`;
+      const debitEntryId = uuidv429();
+      const creditEntryId = uuidv429();
       const debitPublicTxnId = generateLedgerTransactionPublicId();
       const creditPublicTxnId = generateLedgerTransactionPublicId();
       const now = /* @__PURE__ */ new Date();
@@ -27464,7 +28122,7 @@ async function executeInternalReinvest(params) {
       const walletBalanceAfterScaled = balancesBefore.availableBalanceScaled - amountScaled;
       const nodeVaultBalanceAfterScaled = balancesBefore.nodeVaultBalanceScaled + amountScaled;
       const reinvestResult = {
-        reinvestId: uuidv428(),
+        reinvestId: uuidv429(),
         userId,
         targetProduct: "NODE_VAULT",
         amountUsd: exactAmountStr,
@@ -27494,7 +28152,7 @@ async function executeInternalReinvest(params) {
         ) VALUES ($1, $2, $3, 'INTERNAL_COMPOUND_REINVEST', 'INFO', $4::jsonb, NOW())
         `,
         [
-          uuidv428(),
+          uuidv429(),
           idempotencyTraceId || `REINVEST-NV-${transferId}`,
           userId,
           JSON.stringify(reinvestResult)
@@ -27514,7 +28172,7 @@ init_tradingPoolService();
 init_unilevelConfigService();
 init_emailService();
 import crypto10 from "crypto";
-import { v4 as uuidv429 } from "uuid";
+import { v4 as uuidv430 } from "uuid";
 var P2pTransferError = class extends Error {
   constructor(code, message, statusCode = 400) {
     super(message);
@@ -27730,7 +28388,7 @@ async function requestP2pTransferOtp(params) {
       INSERT INTO auth_tokens (id, user_id, token_hash, type, expires_at, created_at)
       VALUES ($1, $2, $3, 'P2P_TRANSFER_OTP', $4, NOW())
       `,
-      [uuidv429(), params.senderUserId, tokenHash, expiresAt]
+      [uuidv430(), params.senderUserId, tokenHash, expiresAt]
     );
   });
   const formattedAmt = formatScaledBigInt(amountScaled);
@@ -27983,7 +28641,7 @@ async function executeP2pInternalTransfer(params) {
         );
       }
     }
-    const transferId = uuidv429();
+    const transferId = uuidv430();
     const transferRef = generateTransferRef();
     const insertRes = await trx.query(
       `
@@ -28027,7 +28685,7 @@ async function executeP2pInternalTransfer(params) {
         ($9, $10, $11, 'CREDIT', 'P2P_TRANSFER_RECEIVED', $4, $5, $12, $13::numeric(20,8), $8, 'SETTLED', NOW())
       `,
       [
-        uuidv429(),
+        uuidv430(),
         debitTxnPublicId,
         params.senderUserId,
         transferId,
@@ -28035,7 +28693,7 @@ async function executeP2pInternalTransfer(params) {
         senderDesc,
         grossStr,
         assetType,
-        uuidv429(),
+        uuidv430(),
         creditTxnPublicId,
         recipientProfile.recipientId,
         recipientDesc,
@@ -28401,6 +29059,7 @@ walletRouter.get("/transfer/history", requireAuth, async (req, res) => {
 });
 
 // src/server/routes/rewardRoutes.ts
+init_authMiddleware();
 import { Router as Router11 } from "express";
 var rewardRouter = Router11();
 rewardRouter.get("/me", requireAuth, async (req, res) => {
@@ -28653,8 +29312,9 @@ data: ${JSON.stringify(evt)}
 });
 
 // src/server/routes/withdrawalRoutes.ts
+init_authMiddleware();
 import { Router as Router13 } from "express";
-import { v4 as uuidv432 } from "uuid";
+import { v4 as uuidv433 } from "uuid";
 
 // src/server/middleware/securityMiddleware.ts
 init_db();
@@ -28834,7 +29494,7 @@ withdrawalRouter.post("/request-otp", requireAuth, withdrawalLimiter, async (req
     await db.query(
       `INSERT INTO auth_tokens (id, user_id, type, token_hash, expires_at, created_at)
        VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
-      [uuidv432(), userId, "WITHDRAWAL_OTP", otpHash, expiresAt]
+      [uuidv433(), userId, "WITHDRAWAL_OTP", otpHash, expiresAt]
     );
     const { sendWithdrawalOtpEmail: sendWithdrawalOtpEmail2 } = await Promise.resolve().then(() => (init_emailService(), emailService_exports));
     await sendWithdrawalOtpEmail2(userEmail, rawOtp, {
@@ -29307,18 +29967,19 @@ withdrawalRouter.post("/admin/instant-payout", requireAdmin, adminFinancialLimit
 
 // src/server/routes/adminRoutes.ts
 init_db();
-import { Router as Router14 } from "express";
+init_authMiddleware();
+import express, { Router as Router14 } from "express";
 init_adminService();
 init_withdrawalService();
 
 // src/server/services/reconciliationService.ts
 init_db();
 init_idGenerator();
-import { v4 as uuidv433 } from "uuid";
+import { v4 as uuidv434 } from "uuid";
 import cron from "node-cron";
 async function runFinancialReconciliation(options) {
   const db = await getDb();
-  const runId = uuidv433();
+  const runId = uuidv434();
   const publicRunId = generateReconciliationPublicId();
   const startedAt = /* @__PURE__ */ new Date();
   await db.query(
@@ -29895,7 +30556,7 @@ async function runFinancialReconciliation(options) {
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'DETECTED', $9, $10, CURRENT_TIMESTAMP)
         `,
         [
-          uuidv433(),
+          uuidv434(),
           runId,
           iss.issueType,
           iss.sourceType,
@@ -29971,7 +30632,7 @@ async function runFinancialReconciliation(options) {
         VALUES ($1, $2, $3, 'FINANCIAL_RECONCILIATION_RUN', 'RECONCILIATION_RUN', $4, $5, CURRENT_TIMESTAMP)
         `,
         [
-          uuidv433(),
+          uuidv434(),
           options?.adminUserId || null,
           options?.adminPublicId || "SYSTEM_AUDITOR",
           publicRunId,
@@ -30146,13 +30807,14 @@ function validateProductionConfig() {
     return;
   }
   const missingOrInvalid = [];
-  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const rawDbUrl = process.env.DATABASE_URL?.trim();
+  const databaseUrl = rawDbUrl ? rawDbUrl.replace(/^(['"])(.*)\1$/, "$2").trim() : "";
   if (databaseUrl) {
     if (databaseUrl.includes("placeholder") || databaseUrl.includes("YOUR_") || !databaseUrl.startsWith("postgres://") && !databaseUrl.startsWith("postgresql://")) {
       missingOrInvalid.push("DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://");
     }
   } else {
-    console.log("[IntegrationConfig] DATABASE_URL not set in environment. Running with embedded storage fallback.");
+    missingOrInvalid.push("DATABASE_URL is required in production mode (Cloud SQL PostgreSQL)");
   }
   const xpub = process.env.DEPOSIT_ADDRESS_XPUB?.trim();
   if (xpub) {
@@ -30592,7 +31254,8 @@ async function checkCloudSqlConnection(options = {}) {
       publicErrorCode = "DB_TLS_CERT_CHAIN_INVALID";
       publicErrorMessage = "TLS certificate verification failed. Check Cloud SQL CA configuration.";
     }
-    console.error(`[CloudSQL Diagnostic Error] Code: ${publicErrorCode} | Details: ${sanitizedError}`);
+    const errCode = err?.code || null;
+    console.error(`[CloudSQL Diagnostic Error] Code: ${publicErrorCode} (${errCode || "NO_CODE"}) | Details: ${sanitizedError}`);
     const report = {
       status: "error",
       connected: false,
@@ -30602,7 +31265,8 @@ async function checkCloudSqlConnection(options = {}) {
       ssl: !isUnix,
       requiredCoreTablesVerified: false,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      error: `${publicErrorCode}: ${publicErrorMessage}`,
+      errorCode: errCode,
+      error: `${publicErrorCode}: ${publicErrorMessage}${sanitizedError ? ` (${sanitizedError})` : ""}`,
       credentialExposureAudit: {
         passed: true,
         credentialsExposed: false
@@ -30873,6 +31537,498 @@ async function getNodeGrowthAndVolumeAnalytics(days = 30) {
 
 // src/server/routes/adminRoutes.ts
 init_genealogySeedService();
+
+// src/server/services/databaseSnapshotService.ts
+init_db();
+import fs2 from "fs";
+import path2 from "path";
+import zlib from "zlib";
+import { v4 as uuidv436 } from "uuid";
+var SNAPSHOT_FORMAT = "phivonex-postgres-snapshot-v1";
+var EXCLUDED_SNAPSHOT_TABLES = /* @__PURE__ */ new Set([
+  "sessions",
+  "auth_tokens",
+  "wallet_signing_nonces",
+  "payout_wallet_nonces",
+  "pending_registrations",
+  "user_push_tokens"
+]);
+var VALID_SQL_IDENT_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+function assertSafeIdentifier(ident) {
+  if (!VALID_SQL_IDENT_REGEX.test(ident)) {
+    throw new Error(`Invalid SQL identifier encountered: ${ident}`);
+  }
+  return `"${ident}"`;
+}
+async function getSchemaTopology(client, candidateTables) {
+  const tablesRes = await client.query(
+    `SELECT table_name
+     FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+     ORDER BY table_name ASC`
+  );
+  const allPublicTables = tablesRes.rows.map((r) => r.table_name).filter((t) => !EXCLUDED_SNAPSHOT_TABLES.has(t)).filter((t) => !candidateTables || candidateTables.has(t));
+  const tableSet = new Set(allPublicTables);
+  const colsRes = await client.query(
+    `SELECT table_name, column_name, data_type, udt_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+     ORDER BY table_name ASC, ordinal_position ASC`
+  );
+  const columnsByTable = /* @__PURE__ */ new Map();
+  for (const row of colsRes.rows) {
+    if (!tableSet.has(row.table_name)) continue;
+    const list = columnsByTable.get(row.table_name) || [];
+    list.push({
+      name: row.column_name,
+      dataType: row.data_type,
+      udtName: row.udt_name
+    });
+    columnsByTable.set(row.table_name, list);
+  }
+  const fkRes = await client.query(
+    `SELECT DISTINCT tc.table_name AS child_table, ccu.table_name AS parent_table
+     FROM information_schema.table_constraints tc
+     JOIN information_schema.constraint_column_usage ccu
+       ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+     WHERE tc.constraint_type = 'FOREIGN KEY'
+       AND tc.table_schema = 'public'`
+  );
+  const parentsOf = /* @__PURE__ */ new Map();
+  const childrenOf = /* @__PURE__ */ new Map();
+  for (const t of allPublicTables) {
+    parentsOf.set(t, /* @__PURE__ */ new Set());
+    childrenOf.set(t, /* @__PURE__ */ new Set());
+  }
+  for (const edge of fkRes.rows) {
+    if (edge.child_table === edge.parent_table || !tableSet.has(edge.child_table) || !tableSet.has(edge.parent_table)) {
+      continue;
+    }
+    parentsOf.get(edge.child_table).add(edge.parent_table);
+    childrenOf.get(edge.parent_table).add(edge.child_table);
+  }
+  const inDegree = /* @__PURE__ */ new Map();
+  const queue = [];
+  for (const t of allPublicTables) {
+    const deg = parentsOf.get(t).size;
+    inDegree.set(t, deg);
+    if (deg === 0) {
+      queue.push(t);
+    }
+  }
+  queue.sort();
+  const sorted = [];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    sorted.push(current);
+    const children = Array.from(childrenOf.get(current) || []).sort();
+    for (const child of children) {
+      const nextDeg = (inDegree.get(child) || 0) - 1;
+      inDegree.set(child, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(child);
+        queue.sort();
+      }
+    }
+  }
+  if (sorted.length < allPublicTables.length) {
+    for (const t of allPublicTables) {
+      if (!sorted.includes(t)) {
+        sorted.push(t);
+      }
+    }
+  }
+  return { tableOrder: sorted, columnsByTable };
+}
+function serializeExportValue(value, col) {
+  if (value === null || value === void 0) return null;
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (col.udtName === "jsonb" || col.udtName === "json") {
+    return value;
+  }
+  return value;
+}
+function serializeImportValue(value, col) {
+  if (value === null || value === void 0) return null;
+  if (col.udtName === "jsonb" || col.udtName === "json") {
+    return typeof value === "string" ? value : JSON.stringify(value);
+  }
+  if (col.udtName === "bool") {
+    return Boolean(value);
+  }
+  return value;
+}
+async function exportDatabaseSnapshot(actor, options) {
+  const db = await getDb();
+  const topology = await getSchemaTopology(db);
+  const extraExclude = new Set((options?.excludeTables || []).map((t) => String(t).trim()));
+  const includedTables = topology.tableOrder.filter((t) => !extraExclude.has(t));
+  const tables = {};
+  let totalRows = 0;
+  for (const tableName of includedTables) {
+    const quotedTable = assertSafeIdentifier(tableName);
+    const cols = topology.columnsByTable.get(tableName) || [];
+    if (cols.length === 0) {
+      tables[tableName] = { columns: [], rows: [] };
+      continue;
+    }
+    const colSelectSql = cols.map((c) => assertSafeIdentifier(c.name)).join(", ");
+    const rowsRes = await db.query(
+      `SELECT ${colSelectSql} FROM ${quotedTable}`
+    );
+    const serializedRows = rowsRes.rows.map((row) => {
+      const out = {};
+      for (const col of cols) {
+        out[col.name] = serializeExportValue(row[col.name], col);
+      }
+      return out;
+    });
+    totalRows += serializedRows.length;
+    tables[tableName] = {
+      columns: cols,
+      rows: serializedRows
+    };
+  }
+  const sequences = {};
+  try {
+    const seqRes = await db.query(
+      `SELECT last_value::text FROM bsc_deposit_derivation_index_seq`
+    );
+    if (seqRes.rows[0]?.last_value !== void 0) {
+      sequences.bsc_deposit_derivation_index_seq = Number(seqRes.rows[0].last_value);
+    }
+  } catch {
+  }
+  const metricsRes = await db.query(`
+    SELECT
+      (SELECT count(*)::int FROM users) AS users_cnt,
+      (SELECT count(*)::int FROM nodes WHERE status = 'ACTIVE') AS active_nodes,
+      (SELECT COALESCE(SUM(amount), 0)::text FROM node_rewards WHERE status IN ('ACCRUED', 'CLAIMED')) AS total_phivo
+  `);
+  const metrics = metricsRes.rows[0] || {
+    users_cnt: 0,
+    active_nodes: 0,
+    total_phivo: "0"
+  };
+  try {
+    await db.query(
+      `INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+       VALUES ($1, $2, 'ADMIN_DATABASE_SNAPSHOT_EXPORTED', 'INFO', $3::jsonb, CURRENT_TIMESTAMP)`,
+      [
+        `DB-EXP-${uuidv436()}`,
+        actor.id || null,
+        JSON.stringify({
+          exportedBy: actor.email,
+          actorPublicId: actor.publicId || null,
+          tableCount: includedTables.length,
+          totalRows,
+          usersCount: metrics.users_cnt,
+          activeNodesCount: metrics.active_nodes,
+          totalPhivoEarned: metrics.total_phivo
+        })
+      ]
+    );
+  } catch (err) {
+    console.warn("[DatabaseSnapshot] Non-fatal audit log error on export:", err);
+  }
+  return {
+    format: SNAPSHOT_FORMAT,
+    exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    exportedBy: actor.email,
+    sourceSchema: "public",
+    summary: {
+      tableCount: includedTables.length,
+      totalRows,
+      usersCount: Number(metrics.users_cnt || 0),
+      activeNodesCount: Number(metrics.active_nodes || 0),
+      totalPhivoEarned: String(metrics.total_phivo || "0")
+    },
+    sequences,
+    tableOrder: includedTables,
+    tables
+  };
+}
+async function importDatabaseSnapshot(snapshot, actor) {
+  if (!snapshot || typeof snapshot !== "object") {
+    throw new Error("Invalid snapshot payload.");
+  }
+  if (snapshot.format !== SNAPSHOT_FORMAT) {
+    throw new Error(`Unsupported snapshot format: ${String(snapshot.format || "unknown")}`);
+  }
+  if (!snapshot.tables || typeof snapshot.tables !== "object") {
+    throw new Error("Snapshot payload is missing tables.");
+  }
+  const requiredTables = ["users", "nodes", "user_referrals", "financial_ledger_entries"];
+  for (const reqTable of requiredTables) {
+    if (!snapshot.tables[reqTable] || !Array.isArray(snapshot.tables[reqTable].rows)) {
+      throw new Error(`Snapshot is missing required table '${reqTable}'.`);
+    }
+  }
+  if (snapshot.tables.users.rows.length === 0) {
+    throw new Error("Refusing to restore an empty users table snapshot.");
+  }
+  const db = actor.dbClient || await getDb();
+  return await db.transaction(async (tx) => {
+    await tx.query(`SET LOCAL statement_timeout = '120000'`);
+    const preservedSessionsRes = await tx.query(
+      `SELECT s.id, s.token_hash, s.user_agent, s.ip_address, s.expires_at, s.created_at, u.email AS user_email
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP`
+    );
+    const preservedSessions = preservedSessionsRes.rows;
+    const targetTopology = await getSchemaTopology(tx);
+    const targetTablesToTruncateRes = await tx.query(
+      `SELECT table_name
+       FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+       ORDER BY table_name ASC`
+    );
+    const allTargetTableNames = targetTablesToTruncateRes.rows.map((r) => r.table_name);
+    if (allTargetTableNames.length > 0) {
+      const truncateListSql = allTargetTableNames.map(assertSafeIdentifier).join(", ");
+      await tx.query(`TRUNCATE TABLE ${truncateListSql} RESTART IDENTITY CASCADE`);
+    }
+    let restoredTables = 0;
+    let restoredRows = 0;
+    for (const tableName of targetTopology.tableOrder) {
+      const sourceTableData = snapshot.tables[tableName];
+      if (!sourceTableData || !Array.isArray(sourceTableData.rows) || sourceTableData.rows.length === 0) {
+        continue;
+      }
+      const targetCols = targetTopology.columnsByTable.get(tableName) || [];
+      if (targetCols.length === 0) continue;
+      const sourceColNames = new Set(
+        (sourceTableData.columns || []).map((c) => c.name).filter((n) => VALID_SQL_IDENT_REGEX.test(n))
+      );
+      const activeCols = targetCols.filter(
+        (c) => sourceColNames.size > 0 ? sourceColNames.has(c.name) : Object.prototype.hasOwnProperty.call(sourceTableData.rows[0], c.name)
+      );
+      if (activeCols.length === 0) continue;
+      const quotedTable = assertSafeIdentifier(tableName);
+      const colNamesSql = activeCols.map((c) => assertSafeIdentifier(c.name)).join(", ");
+      const maxBatchByParams = Math.max(1, Math.floor(3e4 / activeCols.length));
+      const batchSize = Math.min(200, maxBatchByParams);
+      for (let offset = 0; offset < sourceTableData.rows.length; offset += batchSize) {
+        const chunk = sourceTableData.rows.slice(offset, offset + batchSize);
+        const params = [];
+        const valueTuples = [];
+        for (const row of chunk) {
+          const placeholders = [];
+          for (const col of activeCols) {
+            params.push(serializeImportValue(row[col.name], col));
+            const idx = params.length;
+            if (col.udtName === "jsonb") {
+              placeholders.push(`$${idx}::jsonb`);
+            } else if (col.udtName === "json") {
+              placeholders.push(`$${idx}::json`);
+            } else {
+              placeholders.push(`$${idx}`);
+            }
+          }
+          valueTuples.push(`(${placeholders.join(", ")})`);
+        }
+        await tx.query(
+          `INSERT INTO ${quotedTable} (${colNamesSql}) VALUES ${valueTuples.join(", ")}`,
+          params
+        );
+      }
+      restoredTables += 1;
+      restoredRows += sourceTableData.rows.length;
+    }
+    await tx.query(
+      `UPDATE users
+       SET role = 'ADMIN'
+       WHERE LOWER(TRIM(email)) IN ('phivonexcore@gmail.com', 'shahjalal639832@gmail.com', 'md.asifuzzman.dhakacollege@gmail.com', 'admin@phivonex.com')
+         AND COALESCE(role, 'USER') <> 'ADMIN'`
+    );
+    const seqVal = Number(snapshot.sequences?.bsc_deposit_derivation_index_seq || 0);
+    if (Number.isFinite(seqVal) && seqVal > 0) {
+      try {
+        await tx.query(
+          `SELECT setval('public.bsc_deposit_derivation_index_seq', GREATEST($1::bigint, 1), true)`,
+          [Math.floor(seqVal)]
+        );
+      } catch {
+      }
+    }
+    let sessionPreserved = false;
+    for (const sess of preservedSessions) {
+      const normalizedEmail = String(sess.user_email || "").trim().toLowerCase();
+      if (!normalizedEmail) continue;
+      const restoredUserRes = await tx.query(
+        `SELECT id FROM users WHERE LOWER(TRIM(email)) = $1 LIMIT 1`,
+        [normalizedEmail]
+      );
+      if (restoredUserRes.rows.length === 0) continue;
+      const restoredUserId = restoredUserRes.rows[0].id;
+      await tx.query(
+        `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip_address, expires_at, created_at, last_used_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          sess.id || uuidv436(),
+          restoredUserId,
+          sess.token_hash,
+          sess.user_agent,
+          sess.ip_address,
+          sess.expires_at,
+          sess.created_at
+        ]
+      );
+      if (actor.sessionTokenHash && sess.token_hash === actor.sessionTokenHash) {
+        sessionPreserved = true;
+      }
+    }
+    await tx.query(
+      `INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_at)
+       VALUES ('production_snapshot_v1_bootstrapped', 1, 'PHIVONEX production snapshot v1 initialized', CURRENT_TIMESTAMP)
+       ON CONFLICT (config_key) DO UPDATE SET
+         config_value = EXCLUDED.config_value,
+         description = EXCLUDED.description,
+         updated_at = CURRENT_TIMESTAMP`
+    );
+    const verifyRes = await tx.query(`
+      SELECT
+        (SELECT count(*)::int FROM users) AS total_users,
+        (SELECT count(*)::int FROM users WHERE status = 'ACTIVE') AS active_users,
+        (SELECT count(*)::int FROM nodes WHERE status = 'ACTIVE') AS active_nodes,
+        (SELECT count(*)::int FROM nodes WHERE status = 'AVAILABLE') AS available_nodes,
+        (SELECT COALESCE(SUM(amount), 0)::text FROM node_rewards WHERE status IN ('ACCRUED', 'CLAIMED')) AS total_phivo,
+        (SELECT count(*)::int FROM financial_ledger_entries) AS ledger_entries,
+        (SELECT count(*)::int FROM node_orders) AS node_orders,
+        (SELECT count(*)::int FROM user_referrals) AS referrals
+    `);
+    const v = verifyRes.rows[0];
+    await tx.query(
+      `INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+       VALUES ($1, $2, 'ADMIN_DATABASE_SNAPSHOT_RESTORED', 'CRITICAL', $3::jsonb, CURRENT_TIMESTAMP)`,
+      [
+        `DB-IMP-${uuidv436()}`,
+        actor.id || null,
+        JSON.stringify({
+          restoredBy: actor.email || "ADMIN_KEY",
+          restoredTables,
+          restoredRows,
+          totalUsers: v.total_users,
+          activeNodes: v.active_nodes,
+          totalPhivoEarned: v.total_phivo,
+          sessionPreserved
+        })
+      ]
+    );
+    return {
+      success: true,
+      restoredTables,
+      restoredRows,
+      summary: {
+        totalUsers: Number(v.total_users || 0),
+        activeUsers: Number(v.active_users || 0),
+        activeNodes: Number(v.active_nodes || 0),
+        availableNodes: Number(v.available_nodes || 0),
+        totalPhivoEarned: String(v.total_phivo || "0"),
+        ledgerEntries: Number(v.ledger_entries || 0),
+        nodeOrders: Number(v.node_orders || 0),
+        referrals: Number(v.referrals || 0)
+      },
+      sessionPreserved,
+      restoredAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  });
+}
+var bootstrapPromise = null;
+var bootstrapCompleted = false;
+function isProductionBootstrapCompleted() {
+  return bootstrapCompleted;
+}
+function resolveBootstrapSnapshotPath() {
+  const candidates = [
+    path2.resolve(process.cwd(), "src/server/bootstrap/production-snapshot.json.gz"),
+    path2.resolve(process.cwd(), "server/bootstrap/production-snapshot.json.gz")
+  ];
+  for (const p of candidates) {
+    if (fs2.existsSync(p)) return p;
+  }
+  return null;
+}
+async function ensureProductionSnapshotBootstrapped(dbOverride) {
+  if (bootstrapCompleted) return;
+  if (process.env.NODE_ENV === "test" || Boolean(process.env.PGLITE_DATA_DIR?.trim()) || process.env.SKIP_PRODUCTION_SNAPSHOT_BOOTSTRAP === "1") {
+    bootstrapCompleted = true;
+    return;
+  }
+  if (bootstrapPromise) {
+    return bootstrapPromise;
+  }
+  bootstrapPromise = (async () => {
+    const db = dbOverride || await getDb();
+    let lockAcquired = false;
+    try {
+      try {
+        await db.query(`SELECT pg_advisory_lock(84729103)`);
+        lockAcquired = true;
+      } catch {
+      }
+      const markerRes = await db.query(
+        `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'production_snapshot_v1_bootstrapped' LIMIT 1`
+      ).catch(() => ({ rows: [] }));
+      if (Number(markerRes.rows[0]?.config_value || 0) >= 1) {
+        bootstrapCompleted = true;
+        return;
+      }
+      const stateRes = await db.query(`
+        SELECT
+          (SELECT count(*)::int FROM nodes WHERE status = 'ACTIVE') AS active_nodes,
+          (SELECT count(*)::int FROM users) AS total_users
+      `);
+      const activeNodes = Number(stateRes.rows[0]?.active_nodes || 0);
+      const totalUsers = Number(stateRes.rows[0]?.total_users || 0);
+      if (activeNodes >= 30 || totalUsers >= 100) {
+        await db.query(
+          `INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_at)
+           VALUES ('production_snapshot_v1_bootstrapped', 1, 'Existing populated database verified', CURRENT_TIMESTAMP)
+           ON CONFLICT (config_key) DO UPDATE SET
+             config_value = EXCLUDED.config_value,
+             updated_at = CURRENT_TIMESTAMP`
+        );
+        bootstrapCompleted = true;
+        console.log(`[DatabaseSnapshot] Existing populated database preserved (${totalUsers} users, ${activeNodes} active nodes).`);
+        return;
+      }
+      const snapshotPath = resolveBootstrapSnapshotPath();
+      if (!snapshotPath) {
+        console.warn("[DatabaseSnapshot] Bootstrap snapshot archive not found; skipping auto-restore.");
+        bootstrapCompleted = true;
+        return;
+      }
+      console.log(`[DatabaseSnapshot] Fresh database detected (${totalUsers} users, ${activeNodes} active nodes). Applying automatic production snapshot bootstrap...`);
+      const compressed = fs2.readFileSync(snapshotPath);
+      const jsonStr = zlib.gunzipSync(compressed).toString("utf-8");
+      const payload = JSON.parse(jsonStr);
+      const result = await importDatabaseSnapshot(payload, {
+        email: "system-bootstrap@phivonex.online",
+        dbClient: db
+      });
+      bootstrapCompleted = true;
+      console.log(
+        `[DatabaseSnapshot] Production bootstrap completed: ${result.summary.totalUsers} users, ${result.summary.activeNodes} active nodes, ${result.summary.totalPhivoEarned} PHIVO restored across ${result.restoredTables} tables (${result.restoredRows} rows).`
+      );
+    } catch (err) {
+      console.error("[DatabaseSnapshot] Automatic production bootstrap error:", err?.message || err);
+    } finally {
+      if (lockAcquired) {
+        await db.query(`SELECT pg_advisory_unlock(84729103)`).catch(() => {
+        });
+      }
+      bootstrapPromise = null;
+    }
+  })();
+  return bootstrapPromise;
+}
+
+// src/server/routes/adminRoutes.ts
 var adminRouter = Router14();
 adminRouter.use(requireAdmin);
 adminRouter.get("/integration-health", async (req, res) => {
@@ -30906,6 +32062,54 @@ adminRouter.get("/diagnostics/cloudsql", async (req, res) => {
     });
   }
 });
+adminRouter.get("/database/snapshot-export", requireSuperAdmin, async (req, res) => {
+  try {
+    const snapshot = await exportDatabaseSnapshot({
+      id: req.user?.id || null,
+      publicId: req.user?.public_id || null,
+      email: req.user?.email || "ADMIN_KEY"
+    });
+    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="phivonex-db-snapshot-${stamp}.json"`);
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).send(JSON.stringify(snapshot));
+  } catch (err) {
+    console.error("[Admin API] Database snapshot export failed:", err);
+    return res.status(500).json({
+      success: false,
+      error: "SNAPSHOT_EXPORT_ERROR",
+      message: err?.message || "Failed to export database snapshot."
+    });
+  }
+});
+adminRouter.post(
+  "/database/snapshot-import",
+  requireSuperAdmin,
+  express.json({ limit: "50mb" }),
+  async (req, res) => {
+    try {
+      const result = await importDatabaseSnapshot(req.body, {
+        id: req.user?.id || null,
+        publicId: req.user?.public_id || null,
+        email: req.user?.email || null,
+        sessionTokenHash: req.sessionTokenHash || null
+      });
+      return res.status(200).json({
+        ...result,
+        message: `Database restored successfully (${result.summary.totalUsers} users, ${result.summary.activeNodes} active nodes).`
+      });
+    } catch (err) {
+      console.error("[Admin API] Database snapshot import failed:", err);
+      const isValidation = /invalid|unsupported|missing|empty/i.test(err?.message || "");
+      return res.status(isValidation ? 400 : 500).json({
+        success: false,
+        error: isValidation ? "INVALID_SNAPSHOT" : "SNAPSHOT_IMPORT_ERROR",
+        message: err?.message || "Failed to restore database snapshot."
+      });
+    }
+  }
+);
 adminRouter.get("/matching-config", async (req, res) => {
   try {
     const config = await getActiveMatchingConfig();
@@ -31782,12 +32986,8 @@ adminRouter.post("/users/:userId/impersonate", async (req, res) => {
       details: `Admin ${admin.public_id} (${admin.email}) impersonated user ${targetUser.public_id} (${targetUser.email}).`,
       ipAddress: req.headers["x-forwarded-for"] || req.ip
     });
-    res.cookie("phx_session", rawSessionToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 24 * 60 * 60 * 1e3
-    });
+    const { setSessionCookie: setSessionCookie2 } = await Promise.resolve().then(() => (init_authMiddleware(), authMiddleware_exports));
+    setSessionCookie2(req, res, rawSessionToken, true);
     return res.status(200).json({
       success: true,
       message: `Successfully impersonated user ${targetUser.full_name} (${targetUser.public_id})`,
@@ -31882,13 +33082,14 @@ adminRouter.post("/users/:userId/actions/credit-reward", async (req, res) => {
 });
 
 // src/server/routes/depositRoutes.ts
+init_authMiddleware();
 import { Router as Router15 } from "express";
 
 // src/server/services/bscKeyService.ts
 init_bscConfig();
 init_db();
 import { ethers as ethers6 } from "ethers";
-import { v4 as uuidv435 } from "uuid";
+import { v4 as uuidv437 } from "uuid";
 async function getOrCreateUserDepositAddress(userId, requestedAsset = "USDT") {
   const db = await getDb();
   const assetName = requestedAsset.toUpperCase() === "BNB" ? "BNB" : "USDT";
@@ -31928,7 +33129,7 @@ async function getOrCreateUserDepositAddress(userId, requestedAsset = "USDT") {
     derivationReference = "direct-treasury";
     derivationIndex = 0;
   }
-  const id = uuidv435();
+  const id = uuidv437();
   await db.query(
     `
     INSERT INTO user_deposit_addresses (
@@ -31990,7 +33191,7 @@ async function findUserByDepositAddress(address, chainId) {
 init_db();
 init_bscConfig();
 init_idGenerator();
-import { v4 as uuidv436 } from "uuid";
+import { v4 as uuidv438 } from "uuid";
 init_walletLedgerService();
 init_notificationService();
 init_bscRpcProvider();
@@ -32085,7 +33286,7 @@ async function processBlockchainDepositEvent(params) {
     let depositRow;
     const now = /* @__PURE__ */ new Date();
     if (existing.rows.length === 0) {
-      const id = uuidv436();
+      const id = uuidv438();
       const publicDepositId = generateDepositPublicId();
       const initialStatus = isMatured ? "CONFIRMED" : confirmations > 0 ? "CONFIRMING" : "DETECTED";
       const confirmedAt = isMatured ? now : null;
@@ -32352,7 +33553,7 @@ init_idGenerator();
 init_notificationService();
 init_unilevelConfigService();
 import { ethers as ethers9 } from "ethers";
-import { v4 as uuidv437 } from "uuid";
+import { v4 as uuidv439 } from "uuid";
 var DepositTransactionError = class extends Error {
   constructor(code, statusCode, message) {
     super(message);
@@ -32709,7 +33910,7 @@ depositRouter.post("/submit-txhash", requireAuth, depositLimiter, async (req, re
     let actualPublicDepositId = "";
     try {
       await db.transaction(async (trx) => {
-        const depositId = uuidv437();
+        const depositId = uuidv439();
         const publicDepositId = generateDepositPublicId();
         const insertRes = await trx.query(
           `
@@ -32746,7 +33947,7 @@ depositRouter.post("/submit-txhash", requireAuth, depositLimiter, async (req, re
         if (actualUserId !== userId) {
           throw new DepositTransactionError("DUPLICATE_TX_USER_MISMATCH", 409, "Transaction already linked to another user account.");
         }
-        const ledgerId = uuidv437();
+        const ledgerId = uuidv439();
         const publicTxnId = generateLedgerTransactionPublicId();
         const ledgerRes = await trx.query(
           `
@@ -32831,6 +34032,7 @@ depositRouter.post("/submit-txhash", requireAuth, depositLimiter, async (req, re
 });
 
 // src/server/routes/economicRoutes.ts
+init_authMiddleware();
 import { Router as Router16 } from "express";
 init_economicService();
 init_adminService();
@@ -33079,6 +34281,7 @@ economicRouter.get("/audit-logs", async (req, res) => {
 });
 
 // src/server/routes/swapRoutes.ts
+init_authMiddleware();
 import { Router as Router17 } from "express";
 init_coinSwapService();
 var swapRouter = Router17();
@@ -33242,8 +34445,9 @@ swapRouter.post("/usdt-to-coin", requireAuth, swapLimiter, async (req, res) => {
 });
 
 // src/server/routes/notificationRoutes.ts
-import { Router as Router18 } from "express";
+init_authMiddleware();
 init_notificationService();
+import { Router as Router18 } from "express";
 var notificationRouter = Router18();
 var testPushTimestamps = /* @__PURE__ */ new Map();
 notificationRouter.get("/events", requireAuth, (req, res) => {
@@ -33648,7 +34852,7 @@ async function verifyLedgerSynchronization() {
     return {
       status: missingTables.length === 0 ? "synchronized" : "warning",
       timestamp,
-      databaseEngine: process.env.DATABASE_URL ? "PostgreSQL (Cloud SQL)" : "Embedded PGlite (Persistent)",
+      databaseEngine: getDbPoolStats().engine === "pg" ? "PostgreSQL (Cloud SQL)" : "Embedded PGlite (Volatile Fallback)",
       metrics: {
         totalUsers,
         totalNodes,
@@ -33774,6 +34978,7 @@ diagnosticRouter.get("/health", async (req, res) => {
 });
 
 // src/server/routes/supportRoutes.ts
+init_authMiddleware();
 import { Router as Router21 } from "express";
 
 // src/server/services/aiConciergeService.ts
@@ -34009,7 +35214,7 @@ ${cleanMessage}`;
 init_db();
 init_notificationService();
 init_walletLedgerService();
-import { v4 as uuidv438 } from "uuid";
+import { v4 as uuidv440 } from "uuid";
 function generateTicketPublicId() {
   const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
   let rand = "";
@@ -34022,7 +35227,7 @@ async function createSupportTicket(params) {
   const { userId, subject, category = "GENERAL", priority = "MEDIUM", dbClient } = params;
   const message = (params.message || params.userMessage || "").trim();
   const db = dbClient || await getDb();
-  const ticketId = uuidv438();
+  const ticketId = uuidv440();
   const publicTicketId = generateTicketPublicId();
   const now = /* @__PURE__ */ new Date();
   await db.query(
@@ -34034,7 +35239,7 @@ async function createSupportTicket(params) {
     `,
     [ticketId, publicTicketId, userId, subject.trim(), String(category).toUpperCase(), String(priority).toUpperCase(), now]
   );
-  let messageId = uuidv438();
+  let messageId = uuidv440();
   if (message) {
     await db.query(
       `
@@ -34177,7 +35382,7 @@ async function addTicketMessage(params) {
   if (!ticket) {
     throw new Error("Ticket not found");
   }
-  const messageId = uuidv438();
+  const messageId = uuidv440();
   const now = /* @__PURE__ */ new Date();
   await db.query(
     `
@@ -34357,7 +35562,7 @@ router9.get("/tickets", requireAuth, async (req, res) => {
 });
 router9.get("/tickets/:id", requireAuth, async (req, res) => {
   try {
-    const userId = req.user.role === "ADMIN" ? void 0 : req.user.id;
+    const userId = isUserAdmin(req.user) ? void 0 : req.user.id;
     const ticket = await getSupportTicketDetails(req.params.id, userId);
     if (!ticket) {
       return res.status(404).json({ error: "Ticket not found" });
@@ -34375,11 +35580,24 @@ router9.post("/tickets/:id/messages", requireAuth, async (req, res) => {
     if (!message || !message.trim()) {
       return res.status(400).json({ error: "Message is required" });
     }
-    const ticket = await getSupportTicketDetails(req.params.id, req.user.role === "ADMIN" ? void 0 : userId);
+    const actorIsAdmin = isUserAdmin(req.user);
+    if (actorIsAdmin) {
+      const accessLevel = resolveAdminAccessLevel(req.user);
+      if (accessLevel !== "SUPER_ADMIN") {
+        logBlockedReadOnlyMutation(req, accessLevel).catch(() => {
+        });
+        return res.status(403).json({
+          success: false,
+          error: "READ_ONLY_ADMIN_FORBIDDEN",
+          message: `View-Only Admin Access: Only the Primary Super Admin (${PRIMARY_SUPER_ADMIN_EMAIL}) can execute changes.`
+        });
+      }
+    }
+    const ticket = await getSupportTicketDetails(req.params.id, actorIsAdmin ? void 0 : userId);
     if (!ticket) {
       return res.status(404).json({ error: "Ticket not found" });
     }
-    const senderRole = req.user.role === "ADMIN" ? "ADMIN" : "USER";
+    const senderRole = actorIsAdmin ? "ADMIN" : "USER";
     const msg = await addTicketMessage({
       ticketIdentifier: ticket.id,
       senderId: userId,
@@ -34425,12 +35643,13 @@ router9.patch("/admin/tickets/:id/status", requireAdmin, async (req, res) => {
 var supportRouter = router9;
 
 // src/server/routes/kycRoutes.ts
+init_authMiddleware();
 import { Router as Router22 } from "express";
 
 // src/server/services/kycService.ts
 init_db();
 init_adminService();
-import { v4 as uuidv439 } from "uuid";
+import { v4 as uuidv441 } from "uuid";
 async function submitUserKYC(userId, input) {
   const db = await getDb();
   if (!input.fullLegalName || input.fullLegalName.trim().length < 2) {
@@ -34449,7 +35668,7 @@ async function submitUserKYC(userId, input) {
     `SELECT id, status FROM kyc_verifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`,
     [userId]
   );
-  let recordId = uuidv439();
+  let recordId = uuidv441();
   const now = (/* @__PURE__ */ new Date()).toISOString();
   if (existingRes.rows.length > 0) {
     recordId = existingRes.rows[0].id;
@@ -34550,7 +35769,7 @@ async function submitUserKYC(userId, input) {
       VALUES ($1, $2, 'SECURITY_ALERT', 'Identity Verification Submitted', 
               'Your KYC documents (Front, Back, and Live Selfie) were received and are under active security verification.', CURRENT_TIMESTAMP)
       `,
-      [uuidv439(), userId]
+      [uuidv441(), userId]
     );
   } catch {
   }
@@ -34783,7 +36002,7 @@ async function reviewKYCSubmission(adminUserId, adminPublicId, submissionId, dec
         VALUES ($1, $2, 'SECURITY_ALERT', 'KYC Verification Approved!', 
                 'Congratulations! Your identity has been verified with Binance-grade Level 1 status. Full withdrawal limits and priority node services are unlocked.', CURRENT_TIMESTAMP)
         `,
-        [uuidv439(), targetUserId]
+        [uuidv441(), targetUserId]
       );
     } catch {
     }
@@ -34856,7 +36075,7 @@ async function reviewKYCSubmission(adminUserId, adminPublicId, submissionId, dec
         VALUES ($1, $2, 'SECURITY_ALERT', 'KYC Verification Needs Attention', 
                 $3, CURRENT_TIMESTAMP)
         `,
-        [uuidv439(), targetUserId, `Your identity verification was rejected: ${rejectionReason}. Please resubmit with clear photos.`]
+        [uuidv441(), targetUserId, `Your identity verification was rejected: ${rejectionReason}. Please resubmit with clear photos.`]
       );
     } catch {
     }
@@ -35003,8 +36222,9 @@ kycRouter.post("/admin/:id/review", requireAuth, requireAdmin, async (req, res) 
 });
 
 // src/server/routes/unilevelConfigRoutes.ts
-import { Router as Router23 } from "express";
+init_authMiddleware();
 init_unilevelConfigService();
+import { Router as Router23 } from "express";
 var adminUnilevelConfigRouter = Router23();
 var publicUnilevelConfigRouter = Router23();
 var publicEcosystemPromosRouter = Router23();
@@ -35422,13 +36642,14 @@ adminEcosystemPromosRouter.delete("/:id", async (req, res) => {
 });
 
 // src/server/routes/tradingPoolRoutes.ts
-import { Router as Router24 } from "express";
-import crypto13 from "crypto";
+init_authMiddleware();
 init_db();
 init_crypto();
 init_tradingPoolService();
 init_unilevelConfigService();
 init_tradingYieldEpochService();
+import { Router as Router24 } from "express";
+import crypto13 from "crypto";
 var tradingPoolRouter = Router24();
 var adminTradingPoolRouter = Router24();
 async function optionalAuth2(req, _res, next) {
@@ -35624,17 +36845,18 @@ adminTradingPoolRouter.post("/settle-epoch", handleAdminSettleTradingEpoch);
 tradingPoolRouter.post("/admin/settle-epoch", requireAdmin, handleAdminSettleTradingEpoch);
 
 // src/server/routes/chronoVaultRoutes.ts
-import { Router as Router25 } from "express";
-import crypto14 from "crypto";
+init_authMiddleware();
 init_db();
 init_crypto();
+import { Router as Router25 } from "express";
+import crypto14 from "crypto";
 
 // src/server/services/chronoVaultEpochService.ts
 init_db();
 init_idGenerator();
 init_tradingPoolService();
 init_tradingYieldEpochService();
-import { v4 as uuidv440 } from "uuid";
+import { v4 as uuidv442 } from "uuid";
 init_unilevelConfigService();
 init_unilevelYieldEventService();
 var chronoVaultSettlementLock = Promise.resolve();
@@ -35738,7 +36960,13 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
         completedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
     }
-    await recordChronoVaultSettlementCycle(db, effectiveTargetDate, "RUNNING");
+    const shouldRecordCycle = options?.catchUp !== true || await db.query(
+      `SELECT status FROM ecosystem_yield_settlement_cycles WHERE epoch_date = $1::date AND engine_type = 'CHRONO_VAULT' LIMIT 1`,
+      [effectiveTargetDate]
+    ).then((r) => r.rows[0]?.status !== "COMPLETED");
+    if (shouldRecordCycle) {
+      await recordChronoVaultSettlementCycle(db, effectiveTargetDate, "RUNNING");
+    }
     try {
       const positionsRes = await db.query(
         `
@@ -35789,7 +37017,7 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
             effectiveTargetDate,
             remainingDaysCap
           );
-        } else if (isExplicitDate) {
+        } else if (isExplicitDate && options?.catchUp !== true && effectiveTargetDate >= activatedDateStr) {
           candidateDates = [effectiveTargetDate];
         }
         for (const epochDate of candidateDates) {
@@ -35836,7 +37064,7 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
                 newlyMatured = true;
                 if (lockedPos.return_principal_on_maturity && !lockedPos.principal_returned_at) {
                   await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [lockedPos.user_id]);
-                  const matLedgerId = uuidv440();
+                  const matLedgerId = uuidv442();
                   const matPublicTxnId = generateLedgerTransactionPublicId();
                   const matIns = await trx.query(
                     `
@@ -35888,7 +37116,7 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
               lockedPos.principal_amount,
               lockedPos.daily_rate_pct_snapshot
             );
-            const payoutId = uuidv440();
+            const payoutId = uuidv442();
             const payoutIns = await trx.query(
               `
               INSERT INTO vault_yield_payouts (
@@ -35910,7 +37138,7 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
               };
             }
             await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [lockedPos.user_id]);
-            const yieldLedgerId = uuidv440();
+            const yieldLedgerId = uuidv442();
             const yieldPublicTxnId = generateLedgerTransactionPublicId();
             const yieldSourceRef = `CVAULT-YIELD-${epochDate}`;
             const yieldDescription = `PHIVONEX CHRONO VAULTS\u2122 Daily Yield (${lockedPos.plan_name} @ ${Number(lockedPos.daily_rate_pct_snapshot).toFixed(2)}% - ${epochDate})`;
@@ -35946,7 +37174,7 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
             let principalReturnedScaled = 0n;
             if (reachedMaturity) {
               if (lockedPos.return_principal_on_maturity && !lockedPos.principal_returned_at) {
-                const maturityLedgerId = uuidv440();
+                const maturityLedgerId = uuidv442();
                 const maturityPublicTxnId = generateLedgerTransactionPublicId();
                 const maturitySourceRef = `CVAULT-MATURITY-${lockedPos.id.slice(0, 8).toUpperCase()}`;
                 const maturityDescription = `PHIVONEX CHRONO VAULTS\u2122 Maturity Principal Return (${lockedPos.plan_name} - ${durationDays} Days)`;
@@ -36051,7 +37279,9 @@ async function settleChronoVaultsForDate(targetUtcDateStr, options) {
       for (const settledDate of settledDatesSet) {
         await recordChronoVaultSettlementCycle(db, settledDate, "COMPLETED");
       }
-      await recordChronoVaultSettlementCycle(db, effectiveTargetDate, "COMPLETED");
+      if (shouldRecordCycle || payoutsCreated > 0) {
+        await recordChronoVaultSettlementCycle(db, effectiveTargetDate, "COMPLETED");
+      }
       if (payoutsCreated > 0) {
         try {
           const { processPendingUnilevelYieldEvents: processPendingUnilevelYieldEvents2 } = await Promise.resolve().then(() => (init_roiGenerationService(), roiGenerationService_exports));
@@ -36135,22 +37365,48 @@ var chronoSchedulerIntervalHandle = null;
 function startChronoVaultScheduler() {
   if (chronoSchedulerStarted) return;
   chronoSchedulerStarted = true;
+  let isRunning2 = false;
   const runScheduledCheck = async () => {
+    if (isRunning2) return;
+    isRunning2 = true;
     try {
       const latestCompletedUtcDate = getLatestCompletedUtcDateStr(/* @__PURE__ */ new Date());
       await settleChronoVaultsForDate(latestCompletedUtcDate, { catchUp: true });
     } catch (err) {
+      const { isTransientDbConnectionError: isTransientDbConnectionError2, sanitizeDbErrorMessage: sanitizeDbErrorMessage2 } = await Promise.resolve().then(() => (init_db(), db_exports));
+      if (isTransientDbConnectionError2(err)) {
+        console.warn(
+          "[ChronoVaultScheduler] Transient DB connection notice; retrying after backoff:",
+          sanitizeDbErrorMessage2(err?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          const latestCompletedUtcDate = getLatestCompletedUtcDateStr(/* @__PURE__ */ new Date());
+          await settleChronoVaultsForDate(latestCompletedUtcDate, { catchUp: true });
+          return;
+        } catch (retryErr) {
+          console.warn(
+            "[ChronoVaultScheduler] Deferred to next cycle after transient DB retry:",
+            sanitizeDbErrorMessage2(retryErr?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error("[ChronoVaultScheduler] Error during scheduled check:", err);
+    } finally {
+      isRunning2 = false;
     }
   };
-  runScheduledCheck().catch(
-    (err) => console.error("[ChronoVaultScheduler] Initial catch-up error:", err)
-  );
+  setTimeout(() => {
+    runScheduledCheck().catch(
+      (err) => console.error("[ChronoVaultScheduler] Initial catch-up error:", err)
+    );
+  }, 22e3).unref?.();
   chronoSchedulerIntervalHandle = setInterval(() => {
     runScheduledCheck().catch(
       (err) => console.error("[ChronoVaultScheduler] Interval check error:", err)
     );
-  }, 6e4);
+  }, 9e4);
   if (chronoSchedulerIntervalHandle && typeof chronoSchedulerIntervalHandle.unref === "function") {
     chronoSchedulerIntervalHandle.unref();
   }
@@ -36315,10 +37571,11 @@ adminChronoVaultRouter.post("/settle-epoch", handleAdminSettleChronoVaultEpoch);
 chronoVaultRouter.post("/admin/settle-epoch", requireAdmin, handleAdminSettleChronoVaultEpoch);
 
 // src/server/routes/unilevelRoyaltyRoutes.ts
-import { Router as Router26 } from "express";
-import crypto15 from "crypto";
+init_authMiddleware();
 init_db();
 init_roiGenerationService();
+import { Router as Router26 } from "express";
+import crypto15 from "crypto";
 var unilevelRoyaltyRouter = Router26();
 var adminUnilevelRoyaltyRouter = Router26();
 unilevelRoyaltyRouter.get(
@@ -36389,10 +37646,11 @@ adminUnilevelRoyaltyRouter.post(
 );
 
 // src/server/routes/unilevelRankRoutes.ts
-import { Router as Router27 } from "express";
-import crypto16 from "crypto";
+init_authMiddleware();
 init_db();
 init_unilevelRankService();
+import { Router as Router27 } from "express";
+import crypto16 from "crypto";
 var unilevelRankRouter = Router27();
 var adminUnilevelRankRouter = Router27();
 unilevelRankRouter.get(
@@ -36531,9 +37789,9 @@ async function checkEpochFreshness() {
   try {
     const db = await getDb();
     const res = await db.query(
-      `SELECT product_type, MAX(epoch_date) AS last_epoch_date, MAX(created_at) AS last_settled_at
+      `SELECT source_product_type AS product_type, MAX(epoch_date) AS last_epoch_date, MAX(created_at) AS last_settled_at
        FROM unilevel_yield_events
-       GROUP BY product_type`
+       GROUP BY source_product_type`
     );
     const productStatuses = {};
     let isDegraded = false;
@@ -36573,39 +37831,57 @@ var healthRouter = Router28();
 healthRouter.get("/", async (_req, res) => {
   const startedAt = Date.now();
   try {
-    const db = await getDb();
-    const pingRes = await db.query("SELECT 1 AS healthy");
-    const dbConnected = Number(pingRes.rows[0]?.healthy) === 1;
+    const checkPromise = (async () => {
+      const db = await getDb();
+      const pingRes = await db.query("SELECT 1 AS healthy");
+      const dbConnected2 = Number(pingRes.rows[0]?.healthy) === 1;
+      if (!dbConnected2) {
+        return { dbConnected: false, missingTables: [] };
+      }
+      const requiredTables = [
+        "users",
+        "financial_ledger_entries",
+        "user_trading_positions",
+        "user_vault_positions",
+        "email_delivery_logs"
+      ];
+      const tableCheckRes = await db.query(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+        [requiredTables]
+      );
+      const presentTables = new Set(tableCheckRes.rows.map((r) => r.table_name));
+      const missingTables2 = requiredTables.filter((t) => !presentTables.has(t));
+      return { dbConnected: true, missingTables: missingTables2 };
+    })();
+    const { dbConnected, missingTables } = await Promise.race([
+      checkPromise,
+      new Promise(
+        (_, reject) => setTimeout(() => reject(new Error("Health check timed out after 10000ms")), 1e4)
+      )
+    ]);
     if (!dbConnected) {
       res.status(503).json({
         status: "degraded",
         database: "disconnected",
         schemaReady: false,
+        pool: getDbPoolStats(),
         uptimeSeconds: Math.floor(process.uptime()),
         timestamp: (/* @__PURE__ */ new Date()).toISOString()
       });
       return;
     }
-    const requiredTables = [
-      "users",
-      "financial_ledger_entries",
-      "user_trading_positions",
-      "user_vault_positions",
-      "email_delivery_logs"
-    ];
-    const tableCheckRes = await db.query(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
-      [requiredTables]
-    );
-    const presentTables = new Set(tableCheckRes.rows.map((r) => r.table_name));
-    const missingTables = requiredTables.filter((t) => !presentTables.has(t));
-    const schemaReady = missingTables.length === 0;
+    const poolStats = getDbPoolStats();
+    const isProduction = (process.env.APP_ENV || "").toLowerCase() === "production" || (process.env.NODE_ENV || "").toLowerCase() === "production";
+    const isVolatileInProd = isProduction && poolStats.engine !== "pg";
+    const schemaReady = missingTables.length === 0 && !isVolatileInProd;
     res.status(schemaReady ? 200 : 503).json({
       status: schemaReady ? "healthy" : "degraded",
       service: "PHIVONEX Core Engine",
-      database: "connected",
+      database: isVolatileInProd ? "volatile_pglite_blocked" : "connected",
       schemaReady,
       ...missingTables.length > 0 ? { missingTables } : {},
+      ...isVolatileInProd ? { error: "PRODUCTION_PGLITE_FORBIDDEN" } : {},
+      pool: poolStats,
       latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
@@ -36615,7 +37891,10 @@ healthRouter.get("/", async (_req, res) => {
       status: "degraded",
       database: "unavailable",
       schemaReady: false,
-      error: err?.message || "HEALTH_CHECK_FAILED",
+      pool: getDbPoolStats(),
+      errorCode: err?.code || null,
+      error: sanitizeCredentials(err?.message || "HEALTH_CHECK_FAILED"),
+      latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
@@ -36670,6 +37949,7 @@ healthRouter.get("/ready", async (_req, res) => {
 });
 
 // src/server/routes/legacyRoutes.ts
+init_authMiddleware();
 import { Router as Router29 } from "express";
 
 // src/server/services/legacyPortfolioService.ts
@@ -36934,7 +38214,7 @@ function startWeeklyReportScheduler() {
 init_tradingYieldEpochService();
 init_roiGenerationService();
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path2.dirname(__filename);
+var __dirname = path3.dirname(__filename);
 process.on("unhandledRejection", (reason) => {
   console.error("[PHIVONEX Unhandled Rejection]:", reason);
 });
@@ -36947,23 +38227,39 @@ async function startServer() {
   } catch (configErr) {
     console.warn("[CONFIG_WARNING] Production configuration note:", configErr);
   }
-  const app = express();
+  const app = express2();
   app.set("trust proxy", 1);
   const isProd = process.env.NODE_ENV === "production";
   const PORT = Number(process.env.PORT) || (isProd ? 8080 : 3e3);
   app.use(securityHeadersMiddleware);
-  app.use(express.json({
+  const standardJsonParser = express2.json({
     limit: "1mb",
     verify: (req, res, buf) => {
       req.rawBody = buf.toString("utf-8");
     }
-  }));
+  });
+  app.use((req, res, next) => {
+    if (req.path === "/api/admin/database/snapshot-import") {
+      return next();
+    }
+    return standardJsonParser(req, res, next);
+  });
   app.use(cookieParser());
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.setHeader("Vary", "Cookie, Authorization");
+    next();
+  });
   app.use("/api", csrfOriginProtection);
   app.use(async (req, res, next) => {
     if (req.path.startsWith("/api/") && !req.path.startsWith("/api/health") && !req.path.startsWith("/api/diagnostics")) {
       try {
-        await getDb();
+        const db = await getDb();
+        if (!isProductionBootstrapCompleted()) {
+          await ensureProductionSnapshotBootstrapped(db);
+        }
         next();
       } catch (dbErr) {
         console.error(`[Server] Database unavailable on ${req.method} ${req.path}:`, dbErr);
@@ -37039,12 +38335,12 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path2.resolve(process.cwd(), "dist");
-    app.use("/assets", express.static(path2.join(distPath, "assets"), {
+    const distPath = path3.resolve(process.cwd(), "dist");
+    app.use("/assets", express2.static(path3.join(distPath, "assets"), {
       maxAge: "1y",
       immutable: true
     }));
-    app.use(express.static(distPath, {
+    app.use(express2.static(distPath, {
       maxAge: "1h",
       setHeaders: (res, filePath) => {
         if (filePath.endsWith(".html")) {
@@ -37058,7 +38354,7 @@ async function startServer() {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
-      res.sendFile(path2.resolve(distPath, "index.html"));
+      res.sendFile(path3.resolve(distPath, "index.html"));
     });
   }
   const httpServer = app.listen(PORT, "0.0.0.0", () => {
@@ -37078,6 +38374,7 @@ async function startServer() {
   process.once("SIGINT", () => gracefulShutdown("SIGINT"));
   getDb().then(async (db) => {
     console.log("[Server] Database and referral migrations initialized.");
+    await ensureProductionSnapshotBootstrapped(db);
     const resetMarkerRes = await db.query(
       `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
     ).catch(() => ({ rows: [] }));
@@ -37123,14 +38420,17 @@ async function startServer() {
     startTradingYieldScheduler();
     startChronoVaultScheduler();
     startUnilevelRoyaltyScheduler();
-    executeDailyAutomaticRewardCheck().catch(
-      (err) => console.error("[RewardScheduler] Startup check error:", err)
-    );
-    setInterval(() => {
-      executeDailyAutomaticRewardCheck().catch(
-        (err) => console.error("[RewardScheduler] Interval error:", err)
-      );
-    }, 6e4);
+    let rewardCheckInFlight = false;
+    const runRewardCheckSafe = () => {
+      if (rewardCheckInFlight) return;
+      rewardCheckInFlight = true;
+      executeDailyAutomaticRewardCheck().catch((err) => console.error("[RewardScheduler] Check error:", err)).finally(() => {
+        rewardCheckInFlight = false;
+      });
+    };
+    setTimeout(runRewardCheckSafe, 5e4).unref?.();
+    const rewardInterval = setInterval(runRewardCheckSafe, 9e4);
+    rewardInterval.unref?.();
   }).catch((err) => {
     console.error("[Server] Initial database connection delay on boot:", err?.message || err);
     setTimeout(() => {
