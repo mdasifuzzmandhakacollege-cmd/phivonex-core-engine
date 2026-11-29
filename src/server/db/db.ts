@@ -28,13 +28,60 @@ declare global {
   var __phivonexPglite: PGlite | undefined;
 }
 
+export function sanitizeDbErrorMessage(input?: string | null): string {
+  if (!input) return '';
+  return String(input)
+    .replace(/(postgres(?:ql)?:\/\/[^:]+:)[^@]+(@)/gi, '$1***$2')
+    .replace(/(password\s*=\s*)(['"]?)[^\s;'"\\]+\2/gi, '$1***')
+    .replace(/([?&](?:password|secret|token|apiKey)=)[^&]+/gi, '$1***');
+}
+
+export function isTransientDbConnectionError(err: unknown): boolean {
+  if (!err) return false;
+  const anyErr = err as any;
+  const parts = [
+    anyErr?.message,
+    anyErr?.code,
+    anyErr?.cause?.message,
+    anyErr?.cause?.code,
+  ]
+    .filter(Boolean)
+    .map((v) => String(v));
+  const combined = parts.join(' | ');
+  const combinedLower = combined.toLowerCase();
+  return (
+    combinedLower.includes('connection terminated') ||
+    combinedLower.includes('query read timeout') ||
+    combinedLower.includes('timed out') ||
+    combinedLower.includes('timeout exceeded when trying to connect') ||
+    combinedLower.includes('cannot use a pool after calling end') ||
+    combinedLower.includes('client has encountered a connection error') ||
+    combinedLower.includes('socket') ||
+    combined.includes('ECONNRESET') ||
+    combined.includes('ECONNREFUSED') ||
+    combined.includes('ETIMEDOUT') ||
+    combined.includes('EPIPE') ||
+    combined.includes('57P01') ||
+    combined.includes('57P02') ||
+    combined.includes('57P03') ||
+    combined.includes('08000') ||
+    combined.includes('08001') ||
+    combined.includes('08003') ||
+    combined.includes('08004') ||
+    combined.includes('08006')
+  );
+}
+
 export function getEffectiveDatabaseUrl(): string | undefined {
   if ((process.env.NODE_ENV || '').toLowerCase() === 'test' && process.env.PGLITE_DATA_DIR?.trim()) {
     return undefined;
   }
   if (process.env.DATABASE_URL?.trim()) {
-    // Strip accidental surrounding quotes from Secret Manager / CI env values
-    return process.env.DATABASE_URL.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+    // Strip accidental surrounding quotes, whitespace, or pasted DATABASE_URL= prefix from Secret Manager
+    let cleaned = process.env.DATABASE_URL.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+    cleaned = cleaned.replace(/^DATABASE_URL\s*=\s*/i, '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+    cleaned = cleaned.replace(/^postgresql:\/\//i, 'postgresql://').replace(/^postgres:\/\//i, 'postgres://');
+    return cleaned;
   }
   if (process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME) {
     const isUnix = process.env.SQL_HOST.startsWith('/');
@@ -69,17 +116,29 @@ export async function getDb(): Promise<DatabaseClient> {
         (process.env.APP_ENV || '').toLowerCase() === 'production' ||
         (process.env.NODE_ENV || '').toLowerCase() === 'production';
       const databaseUrl = getEffectiveDatabaseUrl();
-      const hasValidPostgresUrl = Boolean(
-        databaseUrl &&
-        !databaseUrl.includes('placeholder') &&
-        !databaseUrl.includes('YOUR_') &&
-        (databaseUrl.startsWith('postgres://') || databaseUrl.startsWith('postgresql://'))
+      const lowerUrl = (databaseUrl || '').toLowerCase();
+      const hasPlaceholder = lowerUrl.includes('placeholder');
+      const hasYourTemplate = (databaseUrl || '').includes('YOUR_');
+      const hasPgScheme = Boolean(
+        databaseUrl && (databaseUrl.startsWith('postgres://') || databaseUrl.startsWith('postgresql://'))
       );
+      const hasValidPostgresUrl = Boolean(databaseUrl && !hasPlaceholder && !hasYourTemplate && hasPgScheme);
 
       if (isProduction && !hasValidPostgresUrl) {
-        throw new Error(
-          '[DB Fatal Error] A valid PostgreSQL DATABASE_URL (postgres:// or postgresql://) is strictly required in production mode. Refusing to start with volatile PGlite fallback.'
+        let reason = 'MISSING_OR_EMPTY';
+        if (databaseUrl) {
+          if (hasPlaceholder) reason = 'CONTAINS_PLACEHOLDER';
+          else if (hasYourTemplate) reason = 'CONTAINS_TEMPLATE_YOUR_';
+          else if (!hasPgScheme) {
+            const schemeOnly = databaseUrl.includes('://') ? databaseUrl.split('://')[0].slice(0, 24) : 'NO_SCHEME';
+            reason = `INVALID_SCHEME (${schemeOnly})`;
+          }
+        }
+        const err: any = new Error(
+          `[DB Fatal Error] Invalid or missing PostgreSQL DATABASE_URL in production mode [reason=${reason}]. Refusing to start with volatile PGlite fallback.`
         );
+        err.code = 'INVALID_DATABASE_URL';
+        throw err;
       }
 
       let client: DatabaseClient | null = null;
@@ -131,13 +190,14 @@ export async function getDb(): Promise<DatabaseClient> {
           let pool: Pool | null = null;
           let activeSslOption: false | { rejectUnauthorized: boolean } = preferredSsl;
           const poolConfig = {
-            connectionTimeoutMillis: 10000,
-            idleTimeoutMillis: 30000,
-            query_timeout: 15000,
-            statement_timeout: 15000,
-            idle_in_transaction_session_timeout: 10000,
-            options: '-c statement_timeout=15000 -c idle_in_transaction_session_timeout=10000',
-            max: 25,
+            connectionTimeoutMillis: 25000,
+            idleTimeoutMillis: 20000,
+            maxLifetimeSeconds: 1800,
+            query_timeout: 25000,
+            statement_timeout: 20000,
+            idle_in_transaction_session_timeout: 15000,
+            options: '-c statement_timeout=20000 -c idle_in_transaction_session_timeout=15000',
+            max: 20,
             keepAlive: true,
             keepAliveInitialDelayMillis: 5000,
           };
@@ -180,12 +240,12 @@ export async function getDb(): Promise<DatabaseClient> {
 
           const probePool = async (candidate: Pool): Promise<void> => {
             candidate.on('error', (err) => {
-              console.warn('[DB Pool Background Warning]:', err?.message || err);
+              console.warn('[DB Pool Background Warning]:', sanitizeDbErrorMessage(err?.message || String(err)));
             });
             await Promise.race([
               candidate.query('SELECT 1'),
               new Promise((_, reject) =>
-                setTimeout(() => reject(new Error('PostgreSQL connection probe timeout (8000ms)')), 8000)
+                setTimeout(() => reject(new Error('PostgreSQL connection probe timeout (18000ms)')), 18000)
               ),
             ]);
           };
@@ -220,7 +280,7 @@ export async function getDb(): Promise<DatabaseClient> {
               // For transient network hiccup on first attempt, retry once with same SSL setting
               const retryCandidate = buildPgPool(sslOpt);
               try {
-                await new Promise((r) => setTimeout(r, 400));
+                await new Promise((r) => setTimeout(r, 600));
                 await probePool(retryCandidate);
                 pool = retryCandidate;
                 activeSslOption = sslOpt;
@@ -242,17 +302,24 @@ export async function getDb(): Promise<DatabaseClient> {
 
           const recycleStalePool = (reason: string) => {
             const now = Date.now();
-            if (now - lastPoolRecycleAt < 5000) return;
+            const isPoolEnded = reason.toLowerCase().includes('after calling end');
+            if (!isPoolEnded && now - lastPoolRecycleAt < 5000) return;
             lastPoolRecycleAt = now;
-            console.warn(`[DB Self-Heal] Recycling stale PostgreSQL pool due to: ${reason}`);
+            console.warn(`[DB Self-Heal] Recycling stale PostgreSQL pool due to: ${sanitizeDbErrorMessage(reason)}`);
             const oldPool = currentPool;
             const freshPool = buildPgPool(activeSslOption);
             freshPool.on('error', (err) => {
-              console.warn('[DB Pool Background Warning]:', err?.message || err);
+              console.warn('[DB Pool Background Warning]:', sanitizeDbErrorMessage(err?.message || String(err)));
             });
             currentPool = freshPool;
             globalThis.__phivonexPool = freshPool;
-            oldPool.end().catch(() => {});
+            // Defer oldPool.end() so in-flight sibling queries/transactions can drain gracefully
+            const drainTimer = setTimeout(() => {
+              oldPool.end().catch(() => {});
+            }, 15000);
+            if (typeof drainTimer.unref === 'function') {
+              drainTimer.unref();
+            }
           };
 
           const withHardTimeout = <T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> => {
@@ -275,33 +342,19 @@ export async function getDb(): Promise<DatabaseClient> {
 
           async function executeQueryWithRetry<T>(
             queryFn: (p: Pool) => Promise<T>,
-            maxRetries = 1,
-            delayMs = 300
+            maxRetries = 2,
+            delayMs = 600
           ): Promise<T> {
             let attempt = 0;
             while (true) {
               try {
-                return await withHardTimeout(queryFn(currentPool), 15000, 'PostgreSQL query');
+                return await withHardTimeout(queryFn(currentPool), 30000, 'PostgreSQL query');
               } catch (err: any) {
                 attempt++;
-                const msg = String(err?.message || '');
+                const msg = sanitizeDbErrorMessage(err?.message || '');
                 const code = String(err?.code || '');
-                const isTimeoutOrDeadSocket =
-                  msg.includes('Query read timeout') ||
-                  msg.includes('timed out') ||
-                  msg.includes('timeout exceeded when trying to connect') ||
-                  msg.includes('Connection terminated') ||
-                  msg.includes('connection terminated') ||
-                  msg.includes('socket') ||
-                  msg.includes('ECONNRESET') ||
-                  msg.includes('ETIMEDOUT') ||
-                  msg.includes('EPIPE') ||
-                  code === '57P01' ||
-                  code === '57P02' ||
-                  code === '57P03';
-
-                if (isTimeoutOrDeadSocket) {
-                  recycleStalePool(msg || code);
+                if (isTransientDbConnectionError(err)) {
+                  recycleStalePool(msg || code || 'transient connection error');
                   if (attempt <= maxRetries) {
                     console.warn(`[DB Retry] Retrying query on fresh pool (attempt ${attempt}/${maxRetries}): ${msg}`);
                     await new Promise((r) => setTimeout(r, delayMs * attempt));
@@ -327,23 +380,66 @@ export async function getDb(): Promise<DatabaseClient> {
               await executeQueryWithRetry((p) => p.query(sql));
             },
             async transaction<T>(callback: (client: DatabaseClient) => Promise<T>): Promise<T> {
-              let pgClient: PoolClient;
-              try {
-                pgClient = await withHardTimeout(currentPool.connect(), 10000, 'PostgreSQL pool connect');
-              } catch (connErr: any) {
-                recycleStalePool(connErr?.message || 'pool connect timeout');
-                pgClient = await withHardTimeout(currentPool.connect(), 10000, 'PostgreSQL pool connect retry');
+              let pgClient: PoolClient | null = null;
+              let onClientError: ((e: Error) => void) | null = null;
+              const maxTxConnectAttempts = 3;
+
+              for (let attempt = 1; attempt <= maxTxConnectAttempts; attempt++) {
+                let candidateClient: PoolClient | null = null;
+                let candidateErrorHandler: ((e: Error) => void) | null = null;
+                try {
+                  candidateClient = await withHardTimeout(
+                    currentPool.connect(),
+                    26000,
+                    'PostgreSQL pool connect'
+                  );
+                  candidateErrorHandler = (clientErr: Error) => {
+                    console.warn(
+                      '[DB Tx Client Warning]:',
+                      sanitizeDbErrorMessage(clientErr?.message || String(clientErr))
+                    );
+                  };
+                  candidateClient.on('error', candidateErrorHandler);
+                  await withHardTimeout(candidateClient.query('BEGIN'), 12000, 'PostgreSQL BEGIN');
+                  pgClient = candidateClient;
+                  onClientError = candidateErrorHandler;
+                  break;
+                } catch (connErr: any) {
+                  if (candidateClient) {
+                    if (candidateErrorHandler) {
+                      try {
+                        candidateClient.removeListener('error', candidateErrorHandler);
+                      } catch {}
+                    }
+                    try {
+                      candidateClient.release(true);
+                    } catch {}
+                  }
+                  if (attempt < maxTxConnectAttempts && isTransientDbConnectionError(connErr)) {
+                    const reason = sanitizeDbErrorMessage(connErr?.message || 'tx connect/begin transient error');
+                    recycleStalePool(reason);
+                    console.warn(`[DB Tx Retry] Retrying transaction BEGIN (attempt ${attempt}/${maxTxConnectAttempts - 1}): ${reason}`);
+                    await new Promise((r) => setTimeout(r, 600 * attempt));
+                    continue;
+                  }
+                  throw connErr;
+                }
               }
+
+              if (!pgClient) {
+                throw new Error('Failed to acquire PostgreSQL transaction client');
+              }
+
               const trxClient: DatabaseClient = {
                 async query<R = any>(sql: string, params?: any[]): Promise<QueryResult<R>> {
-                  const res = await withHardTimeout(pgClient.query(sql, params), 15000, 'PostgreSQL tx query');
+                  const res = await withHardTimeout(pgClient!.query(sql, params), 25000, 'PostgreSQL tx query');
                   return {
                     rows: res.rows as R[],
                     rowCount: res.rowCount ?? res.rows.length,
                   };
                 },
                 async exec(sql: string): Promise<void> {
-                  await withHardTimeout(pgClient.query(sql), 15000, 'PostgreSQL tx exec');
+                  await withHardTimeout(pgClient!.query(sql), 25000, 'PostgreSQL tx exec');
                 },
                 async transaction<R>(cb: (c: DatabaseClient) => Promise<R>): Promise<R> {
                   return cb(trxClient);
@@ -352,13 +448,11 @@ export async function getDb(): Promise<DatabaseClient> {
 
               let releaseDestroy = false;
               try {
-                await withHardTimeout(pgClient.query('BEGIN'), 8000, 'PostgreSQL BEGIN');
                 const result = await callback(trxClient);
-                await withHardTimeout(pgClient.query('COMMIT'), 8000, 'PostgreSQL COMMIT');
+                await withHardTimeout(pgClient.query('COMMIT'), 12000, 'PostgreSQL COMMIT');
                 return result;
               } catch (err: any) {
-                const msg = String(err?.message || '');
-                if (msg.includes('timed out') || msg.includes('Connection terminated') || msg.includes('socket')) {
+                if (isTransientDbConnectionError(err)) {
                   releaseDestroy = true;
                 }
                 await pgClient.query('ROLLBACK').catch(() => {
@@ -366,6 +460,11 @@ export async function getDb(): Promise<DatabaseClient> {
                 });
                 throw err;
               } finally {
+                if (onClientError) {
+                  try {
+                    pgClient.removeListener('error', onClientError);
+                  } catch {}
+                }
                 try {
                   pgClient.release(releaseDestroy);
                 } catch {}
@@ -374,7 +473,9 @@ export async function getDb(): Promise<DatabaseClient> {
           };
           console.log('[DB] Successfully connected to PostgreSQL database.');
         } catch (poolErr: any) {
-          console.error('[DB] Failed to connect to external PostgreSQL:', poolErr?.message || poolErr);
+          const errCode = poolErr?.code || 'PG_CONNECT_ERROR';
+          const safeMsg = sanitizeDbErrorMessage(poolErr?.message || String(poolErr));
+          console.error(`[DB] Failed to connect to external PostgreSQL (${errCode}):`, safeMsg);
           if (globalThis.__phivonexPool) {
             await globalThis.__phivonexPool.end().catch(() => {});
             globalThis.__phivonexPool = undefined;
@@ -382,9 +483,11 @@ export async function getDb(): Promise<DatabaseClient> {
           if (isProduction) {
             // Never silently fall back to empty volatile PGlite WASM in production
             // (loses real user records and risks OOM-killing Cloud Run containers).
-            throw poolErr;
+            const wrappedErr: any = new Error(`[DB Connection Error (${errCode})] ${safeMsg}`);
+            wrappedErr.code = errCode;
+            throw wrappedErr;
           }
-          console.warn(`[DB] External PostgreSQL connection attempt failed: ${poolErr?.message || poolErr}. Falling back to embedded PGlite.`);
+          console.warn(`[DB] External PostgreSQL connection attempt failed (${errCode}): ${safeMsg}. Falling back to embedded PGlite.`);
           client = null;
         }
       }

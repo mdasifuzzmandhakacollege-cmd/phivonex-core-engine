@@ -206,7 +206,18 @@ export async function settleChronoVaultsForDate(
       };
     }
 
-    await recordChronoVaultSettlementCycle(db, effectiveTargetDate, 'RUNNING');
+    const shouldRecordCycle =
+      options?.catchUp !== true ||
+      (await db
+        .query<{ status: string }>(
+          `SELECT status FROM ecosystem_yield_settlement_cycles WHERE epoch_date = $1::date AND engine_type = 'CHRONO_VAULT' LIMIT 1`,
+          [effectiveTargetDate]
+        )
+        .then((r) => r.rows[0]?.status !== 'COMPLETED'));
+
+    if (shouldRecordCycle) {
+      await recordChronoVaultSettlementCycle(db, effectiveTargetDate, 'RUNNING');
+    }
 
     try {
       const positionsRes = await db.query<{
@@ -601,7 +612,9 @@ export async function settleChronoVaultsForDate(
       for (const settledDate of settledDatesSet) {
         await recordChronoVaultSettlementCycle(db, settledDate, 'COMPLETED');
       }
-      await recordChronoVaultSettlementCycle(db, effectiveTargetDate, 'COMPLETED');
+      if (shouldRecordCycle || payoutsCreated > 0) {
+        await recordChronoVaultSettlementCycle(db, effectiveTargetDate, 'COMPLETED');
+      }
 
       // Trigger 16-Generation Unilevel ROI-on-ROI payout processing for newly enqueued CHRONO_VAULT yield events
       if (payoutsCreated > 0) {
@@ -719,25 +732,44 @@ export function startChronoVaultScheduler(): void {
       const latestCompletedUtcDate = getLatestCompletedUtcDateStr(new Date());
       await settleChronoVaultsForDate(latestCompletedUtcDate, { catchUp: true });
     } catch (err) {
+      const { isTransientDbConnectionError, sanitizeDbErrorMessage } = await import('../db/db');
+      if (isTransientDbConnectionError(err)) {
+        console.warn(
+          '[ChronoVaultScheduler] Transient DB connection notice; retrying after backoff:',
+          sanitizeDbErrorMessage((err as any)?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          const latestCompletedUtcDate = getLatestCompletedUtcDateStr(new Date());
+          await settleChronoVaultsForDate(latestCompletedUtcDate, { catchUp: true });
+          return;
+        } catch (retryErr) {
+          console.warn(
+            '[ChronoVaultScheduler] Deferred to next cycle after transient DB retry:',
+            sanitizeDbErrorMessage((retryErr as any)?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error('[ChronoVaultScheduler] Error during scheduled check:', err);
     } finally {
       isRunning = false;
     }
   };
 
-  // Staggered initial startup catch-up (10s after boot)
+  // Staggered initial startup catch-up (22s after boot)
   setTimeout(() => {
     runScheduledCheck().catch((err) =>
       console.error('[ChronoVaultScheduler] Initial catch-up error:', err)
     );
-  }, 10000).unref?.();
+  }, 22_000).unref?.();
 
-  // 60-second interval check
+  // 90-second staggered interval check
   chronoSchedulerIntervalHandle = setInterval(() => {
     runScheduledCheck().catch((err) =>
       console.error('[ChronoVaultScheduler] Interval check error:', err)
     );
-  }, 60_000);
+  }, 90_000);
 
   if (chronoSchedulerIntervalHandle && typeof chronoSchedulerIntervalHandle.unref === 'function') {
     chronoSchedulerIntervalHandle.unref();

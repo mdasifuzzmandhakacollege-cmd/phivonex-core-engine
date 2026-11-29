@@ -306,7 +306,7 @@ async function startServer() {
     startChronoVaultScheduler();
     startUnilevelRoyaltyScheduler();
 
-    // Stagger initial automatic daily reward catch-up (20s after boot) and guard against overlapping runs
+    // Stagger initial automatic daily reward catch-up (50s after boot) and guard against overlapping runs
     let rewardCheckInFlight = false;
     const runRewardCheckSafe = () => {
       if (rewardCheckInFlight) return;
@@ -317,8 +317,8 @@ async function startServer() {
           rewardCheckInFlight = false;
         });
     };
-    setTimeout(runRewardCheckSafe, 20000).unref?.();
-    const rewardInterval = setInterval(runRewardCheckSafe, 60000);
+    setTimeout(runRewardCheckSafe, 50_000).unref?.();
+    const rewardInterval = setInterval(runRewardCheckSafe, 90_000);
     rewardInterval.unref?.();
   }).catch((err) => {
     console.error('[Server] Initial database connection delay on boot:', err?.message || err);

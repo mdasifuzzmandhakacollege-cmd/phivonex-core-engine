@@ -1164,6 +1164,24 @@ export function startUnilevelRoyaltyScheduler(): void {
     try {
       await processPendingUnilevelYieldEvents(200);
     } catch (err) {
+      const { isTransientDbConnectionError, sanitizeDbErrorMessage } = await import('../db/db');
+      if (isTransientDbConnectionError(err)) {
+        console.warn(
+          '[UnilevelRoyaltyScheduler] Transient DB connection notice; retrying after backoff:',
+          sanitizeDbErrorMessage((err as any)?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          await processPendingUnilevelYieldEvents(200);
+          return;
+        } catch (retryErr) {
+          console.warn(
+            '[UnilevelRoyaltyScheduler] Deferred to next cycle after transient DB retry:',
+            sanitizeDbErrorMessage((retryErr as any)?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error('[UnilevelRoyaltyScheduler] Error processing pending yield events:', err);
     } finally {
       isRunning = false;
@@ -1174,13 +1192,13 @@ export function startUnilevelRoyaltyScheduler(): void {
     runSweep().catch((err) =>
       console.error('[UnilevelRoyaltyScheduler] Initial sweep error:', err)
     );
-  }, 15000).unref?.();
+  }, 36_000).unref?.();
 
   unilevelRoyaltyIntervalHandle = setInterval(() => {
     runSweep().catch((err) =>
       console.error('[UnilevelRoyaltyScheduler] Interval sweep error:', err)
     );
-  }, 60_000);
+  }, 90_000);
 
   if (
     unilevelRoyaltyIntervalHandle &&

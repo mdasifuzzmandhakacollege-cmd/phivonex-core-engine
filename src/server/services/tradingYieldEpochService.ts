@@ -367,8 +367,19 @@ export async function settleTradingYieldForDate(
       };
     }
 
-    // Record cycle start for the target date
-    await recordTradingSettlementCycle(db, effectiveTargetDate, 'RUNNING');
+    const shouldRecordCycle =
+      options?.catchUp !== true ||
+      (await db
+        .query<{ status: string }>(
+          `SELECT status FROM ecosystem_yield_settlement_cycles WHERE epoch_date = $1::date AND engine_type = 'TRADING_POOL' LIMIT 1`,
+          [effectiveTargetDate]
+        )
+        .then((r) => r.rows[0]?.status !== 'COMPLETED'));
+
+    // Record cycle start for the target date when needed
+    if (shouldRecordCycle) {
+      await recordTradingSettlementCycle(db, effectiveTargetDate, 'RUNNING');
+    }
 
     // If an explicit weekend date (Saturday or Sunday) was requested without catchUp=true,
     // immediately enforce the 5-day Mon-Fri rule ($0 yield on Saturday & Sunday)
@@ -630,7 +641,9 @@ export async function settleTradingYieldForDate(
       for (const settledDate of settledDatesSet) {
         await recordTradingSettlementCycle(db, settledDate, 'COMPLETED');
       }
-      await recordTradingSettlementCycle(db, effectiveTargetDate, 'COMPLETED');
+      if (shouldRecordCycle || payoutsCreated > 0) {
+        await recordTradingSettlementCycle(db, effectiveTargetDate, 'COMPLETED');
+      }
 
       // Trigger 16-Generation Unilevel ROI-on-ROI payout processing for newly enqueued TRADING_POOL yield events
       if (payoutsCreated > 0) {
@@ -806,25 +819,44 @@ export function startTradingYieldScheduler(): void {
       const latestCompletedUtcDate = getLatestCompletedUtcDateStr(new Date());
       await settleTradingYieldForDate(latestCompletedUtcDate, { catchUp: true });
     } catch (err) {
+      const { isTransientDbConnectionError, sanitizeDbErrorMessage } = await import('../db/db');
+      if (isTransientDbConnectionError(err)) {
+        console.warn(
+          '[TradingYieldScheduler] Transient DB connection notice; retrying after backoff:',
+          sanitizeDbErrorMessage((err as any)?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          const latestCompletedUtcDate = getLatestCompletedUtcDateStr(new Date());
+          await settleTradingYieldForDate(latestCompletedUtcDate, { catchUp: true });
+          return;
+        } catch (retryErr) {
+          console.warn(
+            '[TradingYieldScheduler] Deferred to next cycle after transient DB retry:',
+            sanitizeDbErrorMessage((retryErr as any)?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error('[TradingYieldScheduler] Error during scheduled check:', err);
     } finally {
       isRunning = false;
     }
   };
 
-  // Staggered initial startup catch-up (5s after boot)
+  // Staggered initial startup catch-up (8s after boot)
   setTimeout(() => {
     runScheduledCheck().catch((err) =>
       console.error('[TradingYieldScheduler] Initial catch-up error:', err)
     );
-  }, 5000).unref?.();
+  }, 8_000).unref?.();
 
-  // 60-second interval check
+  // 90-second staggered interval check
   schedulerIntervalHandle = setInterval(() => {
     runScheduledCheck().catch((err) =>
       console.error('[TradingYieldScheduler] Interval check error:', err)
     );
-  }, 60_000);
+  }, 90_000);
 
   if (schedulerIntervalHandle && typeof schedulerIntervalHandle.unref === 'function') {
     schedulerIntervalHandle.unref();

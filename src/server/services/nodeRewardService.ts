@@ -1,4 +1,4 @@
-import { getDb } from '../db/db';
+import { getDb, isTransientDbConnectionError, sanitizeDbErrorMessage } from '../db/db';
 import { v4 as uuidv4 } from 'uuid';
 import { generateEpochPublicId, generateRewardPublicId } from '../utils/idGenerator';
 import { getConfiguredRewardPerNode, REWARD_CURRENCY } from '../config/rewardConfig';
@@ -1495,186 +1495,225 @@ export async function reconcileNodeRewardsConsistency(): Promise<{
   };
 }
 
+let lastAutomaticReconcileAt = 0;
+const AUTOMATIC_RECONCILE_INTERVAL_MS = 10 * 60 * 1000;
+
+async function runDailyAutomaticRewardCheckCore(): Promise<void> {
+  const nowMs = Date.now();
+  if (nowMs - lastAutomaticReconcileAt >= AUTOMATIC_RECONCILE_INTERVAL_MS) {
+    await reconcileNodeRewardsConsistency();
+    lastAutomaticReconcileAt = Date.now();
+  }
+
+  const config = await getRewardAutomationConfig();
+
+  if (config.mode !== 'AUTOMATIC' || !config.autoEnabled) {
+    return; // Manual mode is active; skip automated run
+  }
+
+  const [rewardsEnabled, emissionSwitchEnabled] = await Promise.all([
+    isNodeRewardsEnabled(),
+    isFeatureSwitchEnabled('genesis_node_emission_enabled'),
+  ]);
+  if (!rewardsEnabled || !emissionSwitchEnabled) {
+    return; // Master engine switch paused
+  }
+
+  const activeRate = await getNodeRewardRatePerEpoch();
+  if (!activeRate || activeRate <= 0) {
+    return; // Rate not configured yet; do not create orphan OPEN epochs
+  }
+
+  const db = await getDb();
+  const now = new Date();
+  const todayDate = getUtcBusinessDate(now);
+  const nowHHMM = `${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')}`;
+  const scheduledHHMM = config.scheduledTimeUtc || '00:00';
+
+  // Clean up any stale unpopulated OPEN epochs from earlier failed attempts
+  await db.query(
+    `
+    DELETE FROM reward_epochs
+    WHERE status = 'OPEN'
+      AND (reward_per_node IS NULL OR reward_per_node <= 0)
+      AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = reward_epochs.id)
+    `
+  );
+
+  // Determine missed UTC dates range across the automated daily window
+  // After atomic pre-launch backfill (through 2026-11-26 UTC), advance floor to 2026-11-27 so 2026-11-26 is never double-paid.
+  const preLaunchResetRes = await db
+    .query<{ config_value: string }>(
+      `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
+    )
+    .catch(() => ({ rows: [] as Array<{ config_value: string }> }));
+  const isPostPreLaunchBackfill = Number(preLaunchResetRes.rows[0]?.config_value || 0) >= 1;
+
+  const earliestNodeRes = await db.query<{ earliest_date: string | null }>(
+    `SELECT MIN((COALESCE(activated_at, created_at) AT TIME ZONE 'UTC')::date)::text AS earliest_date FROM nodes WHERE status IN ('ACTIVE', 'EMITTING') AND owner_user_id IS NOT NULL`
+  );
+
+  const earliestNodeDate = earliestNodeRes.rows[0]?.earliest_date?.slice(0, 10) || todayDate;
+  const dailyCadenceFloor = isPostPreLaunchBackfill ? '2026-11-27' : '2026-11-06';
+  const minAllowedLookback = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+  let rangeStartDate = earliestNodeDate > dailyCadenceFloor ? earliestNodeDate : dailyCadenceFloor;
+  if (!isPostPreLaunchBackfill && rangeStartDate < minAllowedLookback) {
+    rangeStartDate = minAllowedLookback;
+  }
+
+  const candidateDates =
+    rangeStartDate > todayDate ? [] : buildUtcDateRange(rangeStartDate, todayDate);
+  let latestSettledResult: EpochSettlementResult | null = null;
+
+  // Single batched lookup for all already-COMPLETED dates with active daily NRW-% rewards
+  const completedEpochDates = new Set<string>();
+  if (candidateDates.length > 0) {
+    const existingDatesRes = await db.query<{ epoch_date: string }>(
+      `
+      SELECT DISTINCT (re.start_at AT TIME ZONE 'UTC')::date::text AS epoch_date
+      FROM reward_epochs re
+      WHERE re.status = 'COMPLETED'
+        AND (re.start_at AT TIME ZONE 'UTC')::date BETWEEN $1::date AND $2::date
+        AND EXISTS (
+          SELECT 1 FROM node_rewards nr
+          WHERE nr.epoch_id = re.id
+            AND nr.status != 'REVERSED'
+            AND nr.public_reward_id NOT LIKE 'RWD-%'
+        )
+      `,
+      [rangeStartDate, todayDate]
+    );
+    for (const row of existingDatesRes.rows) {
+      if (row.epoch_date) {
+        completedEpochDates.add(String(row.epoch_date).slice(0, 10));
+      }
+    }
+  }
+
+  for (const dateStr of candidateDates) {
+    // For today, wait until scheduled UTC HH:MM
+    if (dateStr === todayDate && nowHHMM < scheduledHHMM) {
+      continue;
+    }
+
+    if (completedEpochDates.has(dateStr)) {
+      continue;
+    }
+
+    const isCatchup = dateStr < todayDate;
+    const excludeLumpSumRange = isCatchup && dateStr >= '2026-11-06' && dateStr <= '2026-11-15';
+    console.log(`[RewardAutomation] ⏰ Automatic daily mining reward settlement for UTC date ${dateStr}${isCatchup ? ' (catch-up)' : ''}`);
+
+    // Reuse matching OPEN epoch OR reopen an empty 0-reward epoch on this UTC date before creating a fresh one
+    let epochId: string | null = null;
+    const matchingOpen = await db.query<{ id: string }>(
+      `SELECT id FROM reward_epochs WHERE status = 'OPEN' AND (start_at AT TIME ZONE 'UTC')::date = $1::date ORDER BY created_at DESC LIMIT 1`,
+      [dateStr]
+    );
+    if (matchingOpen.rows.length > 0) {
+      epochId = matchingOpen.rows[0].id;
+    } else {
+      const emptyCompleted = await db.query<{ id: string }>(
+        `
+        SELECT re.id
+        FROM reward_epochs re
+        WHERE re.status = 'COMPLETED'
+          AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
+          AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = re.id)
+        ORDER BY re.epoch_number ASC
+        LIMIT 1
+        `,
+        [dateStr]
+      );
+      if (emptyCompleted.rows.length > 0) {
+        epochId = emptyCompleted.rows[0].id;
+        await db.query(`UPDATE reward_epochs SET status = 'OPEN' WHERE id = $1`, [epochId]);
+      }
+    }
+
+    if (!epochId) {
+      const created = await createRewardEpoch({ businessDateStr: dateStr, rewardPerNode: activeRate });
+      epochId = created.id;
+    }
+
+    const settleTimestamp = isCatchup ? new Date(`${dateStr}T00:05:00.000Z`) : new Date();
+    const result = await closeAndSettleEpoch(epochId, {
+      configuredRewardPerNode: activeRate,
+      dedupeByBusinessDate: true,
+      excludeLumpSumRange,
+      settleTimestamp,
+      suppressEmails: isCatchup,
+    });
+
+    if (result.success) {
+      latestSettledResult = result;
+      console.log(`[RewardAutomation] ✅ Settled ${dateStr} -> Epoch #${result.epochNumber}, Nodes: ${result.eligibleNodesCount}, Credited: ${result.rewardsCreated}, Total: ${result.totalRewardsDistributedUsd} PHIVO`);
+    } else {
+      console.warn(`[RewardAutomation] Aborted settlement for ${dateStr}:`, result.error || result.message);
+      break;
+    }
+  }
+
+  // Only update config tracking when an epoch actually settled cleanly
+  if (latestSettledResult && latestSettledResult.success) {
+    await reconcileNodeRewardsConsistency().catch(() => {});
+    lastAutomaticReconcileAt = Date.now();
+
+    const refreshedConfig = await getRewardAutomationConfig();
+    const updated: RewardAutomationConfig = {
+      ...refreshedConfig,
+      lastSettledAt: new Date().toISOString(),
+      lastEpochNumber: latestSettledResult.epochNumber,
+      lastSettledBy: 'system-auto',
+      lastSettledMode: 'AUTOMATIC',
+    };
+
+    await db.query(
+      `
+      INSERT INTO system_economic_configs (
+        id, config_key, config_value, category, description, status, version, effective_from, updated_by_admin_id, updated_by_admin_public_id, created_at, updated_at
+      )
+      VALUES ($1, 'DAILY_REWARD_AUTOMATION', $2, 'REWARDS', 'Dual-mode daily mining reward distribution automation setting', 'ACTIVE', 1, CURRENT_TIMESTAMP, NULL, 'SYSTEM', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      ON CONFLICT (config_key) DO UPDATE SET
+        config_value = EXCLUDED.config_value,
+        status = 'ACTIVE',
+        updated_at = CURRENT_TIMESTAMP
+      `,
+      [uuidv4(), JSON.stringify(updated)]
+    );
+
+    broadcastSystemConfigChange('DAILY_REWARD_AUTOMATION', updated, 'REWARDS');
+  }
+}
+
 /**
- * Scheduled check executed on startup and every 60 seconds.
+ * Scheduled check executed on startup and every 90 seconds.
  * Only executes if mode === 'AUTOMATIC' and NODE_REWARDS_ENABLED === true and reward rate > 0.
  * Automatically repairs reward/ledger consistency and catches up any missed UTC business dates cleanly without double-crediting.
  */
 export async function executeDailyAutomaticRewardCheck(): Promise<void> {
   return withRewardSettlementLock(async () => {
     try {
-      await reconcileNodeRewardsConsistency();
-
-      const config = await getRewardAutomationConfig();
-
-      if (config.mode !== 'AUTOMATIC' || !config.autoEnabled) {
-        return; // Manual mode is active; skip automated run
-      }
-
-      const [rewardsEnabled, emissionSwitchEnabled] = await Promise.all([
-        isNodeRewardsEnabled(),
-        isFeatureSwitchEnabled('genesis_node_emission_enabled'),
-      ]);
-      if (!rewardsEnabled || !emissionSwitchEnabled) {
-        return; // Master engine switch paused
-      }
-
-      const activeRate = await getNodeRewardRatePerEpoch();
-      if (!activeRate || activeRate <= 0) {
-        return; // Rate not configured yet; do not create orphan OPEN epochs
-      }
-
-      const db = await getDb();
-      const now = new Date();
-      const todayDate = getUtcBusinessDate(now);
-      const nowHHMM = `${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')}`;
-      const scheduledHHMM = config.scheduledTimeUtc || '00:00';
-
-      // Clean up any stale unpopulated OPEN epochs from earlier failed attempts
-      await db.query(
-        `
-        DELETE FROM reward_epochs
-        WHERE status = 'OPEN'
-          AND (reward_per_node IS NULL OR reward_per_node <= 0)
-          AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = reward_epochs.id)
-        `
-      );
-
-      // Determine missed UTC dates range across the automated daily window
-      // After atomic pre-launch backfill (through 2026-11-26 UTC), advance floor to 2026-11-27 so 2026-11-26 is never double-paid.
-      const preLaunchResetRes = await db
-        .query<{ config_value: string }>(
-          `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
-        )
-        .catch(() => ({ rows: [] as Array<{ config_value: string }> }));
-      const isPostPreLaunchBackfill = Number(preLaunchResetRes.rows[0]?.config_value || 0) >= 1;
-
-      const earliestNodeRes = await db.query<{ earliest_date: string | null }>(
-        `SELECT MIN((COALESCE(activated_at, created_at) AT TIME ZONE 'UTC')::date)::text AS earliest_date FROM nodes WHERE status IN ('ACTIVE', 'EMITTING') AND owner_user_id IS NOT NULL`
-      );
-
-      const earliestNodeDate = earliestNodeRes.rows[0]?.earliest_date?.slice(0, 10) || todayDate;
-      const dailyCadenceFloor = isPostPreLaunchBackfill ? '2026-11-27' : '2026-11-06';
-      const minAllowedLookback = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-
-      let rangeStartDate = earliestNodeDate > dailyCadenceFloor ? earliestNodeDate : dailyCadenceFloor;
-      if (!isPostPreLaunchBackfill && rangeStartDate < minAllowedLookback) {
-        rangeStartDate = minAllowedLookback;
-      }
-
-      const candidateDates =
-        rangeStartDate > todayDate ? [] : buildUtcDateRange(rangeStartDate, todayDate);
-      let latestSettledResult: EpochSettlementResult | null = null;
-
-      for (const dateStr of candidateDates) {
-        // For today, wait until scheduled UTC HH:MM
-        if (dateStr === todayDate && nowHHMM < scheduledHHMM) {
-          continue;
-        }
-
-        // Skip if a COMPLETED epoch already exists on this UTC date WITH actual daily NRW-% rewards settled
-        const existingDateEpoch = await db.query<{ id: string }>(
-          `
-          SELECT re.id
-          FROM reward_epochs re
-          WHERE re.status = 'COMPLETED'
-            AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
-            AND EXISTS (
-              SELECT 1 FROM node_rewards nr
-              WHERE nr.epoch_id = re.id
-                AND nr.status != 'REVERSED'
-                AND nr.public_reward_id NOT LIKE 'RWD-%'
-            )
-          LIMIT 1
-          `,
-          [dateStr]
-        );
-        if (existingDateEpoch.rows.length > 0) {
-          continue;
-        }
-
-        const isCatchup = dateStr < todayDate;
-        const excludeLumpSumRange = isCatchup && dateStr >= '2026-11-06' && dateStr <= '2026-11-15';
-        console.log(`[RewardAutomation] ⏰ Automatic daily mining reward settlement for UTC date ${dateStr}${isCatchup ? ' (catch-up)' : ''}`);
-
-        // Reuse matching OPEN epoch OR reopen an empty 0-reward epoch on this UTC date before creating a fresh one
-        let epochId: string | null = null;
-        const matchingOpen = await db.query<{ id: string }>(
-          `SELECT id FROM reward_epochs WHERE status = 'OPEN' AND (start_at AT TIME ZONE 'UTC')::date = $1::date ORDER BY created_at DESC LIMIT 1`,
-          [dateStr]
-        );
-        if (matchingOpen.rows.length > 0) {
-          epochId = matchingOpen.rows[0].id;
-        } else {
-          const emptyCompleted = await db.query<{ id: string }>(
-            `
-            SELECT re.id
-            FROM reward_epochs re
-            WHERE re.status = 'COMPLETED'
-              AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
-              AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = re.id)
-            ORDER BY re.epoch_number ASC
-            LIMIT 1
-            `,
-            [dateStr]
-          );
-          if (emptyCompleted.rows.length > 0) {
-            epochId = emptyCompleted.rows[0].id;
-            await db.query(`UPDATE reward_epochs SET status = 'OPEN' WHERE id = $1`, [epochId]);
-          }
-        }
-
-        if (!epochId) {
-          const created = await createRewardEpoch({ businessDateStr: dateStr, rewardPerNode: activeRate });
-          epochId = created.id;
-        }
-
-        const settleTimestamp = isCatchup ? new Date(`${dateStr}T00:05:00.000Z`) : new Date();
-        const result = await closeAndSettleEpoch(epochId, {
-          configuredRewardPerNode: activeRate,
-          dedupeByBusinessDate: true,
-          excludeLumpSumRange,
-          settleTimestamp,
-          suppressEmails: isCatchup,
-        });
-
-        if (result.success) {
-          latestSettledResult = result;
-          console.log(`[RewardAutomation] ✅ Settled ${dateStr} -> Epoch #${result.epochNumber}, Nodes: ${result.eligibleNodesCount}, Credited: ${result.rewardsCreated}, Total: ${result.totalRewardsDistributedUsd} PHIVO`);
-        } else {
-          console.warn(`[RewardAutomation] Aborted settlement for ${dateStr}:`, result.error || result.message);
-          break;
-        }
-      }
-
-      // Only update config tracking when an epoch actually settled cleanly
-      if (latestSettledResult && latestSettledResult.success) {
-        const refreshedConfig = await getRewardAutomationConfig();
-        const updated: RewardAutomationConfig = {
-          ...refreshedConfig,
-          lastSettledAt: new Date().toISOString(),
-          lastEpochNumber: latestSettledResult.epochNumber,
-          lastSettledBy: 'system-auto',
-          lastSettledMode: 'AUTOMATIC',
-        };
-
-        await db.query(
-          `
-          INSERT INTO system_economic_configs (
-            id, config_key, config_value, category, description, status, version, effective_from, updated_by_admin_id, updated_by_admin_public_id, created_at, updated_at
-          )
-          VALUES ($1, 'DAILY_REWARD_AUTOMATION', $2, 'REWARDS', 'Dual-mode daily mining reward distribution automation setting', 'ACTIVE', 1, CURRENT_TIMESTAMP, NULL, 'SYSTEM', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-          ON CONFLICT (config_key) DO UPDATE SET
-            config_value = EXCLUDED.config_value,
-            status = 'ACTIVE',
-            updated_at = CURRENT_TIMESTAMP
-          `,
-          [uuidv4(), JSON.stringify(updated)]
-        );
-
-        broadcastSystemConfigChange('DAILY_REWARD_AUTOMATION', updated, 'REWARDS');
-      }
+      await runDailyAutomaticRewardCheckCore();
     } catch (err) {
+      if (isTransientDbConnectionError(err)) {
+        console.warn(
+          '[RewardAutomation] Transient DB connection notice; retrying after backoff:',
+          sanitizeDbErrorMessage((err as any)?.message || String(err))
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          await runDailyAutomaticRewardCheckCore();
+          return;
+        } catch (retryErr) {
+          console.warn(
+            '[RewardAutomation] Deferred to next cycle after transient DB retry:',
+            sanitizeDbErrorMessage((retryErr as any)?.message || String(retryErr))
+          );
+          return;
+        }
+      }
       console.error('[RewardAutomation] Error in executeDailyAutomaticRewardCheck:', err);
     }
   });

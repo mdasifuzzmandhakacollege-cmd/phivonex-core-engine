@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getDb, getDbPoolStats } from '../db/db';
 import { checkEpochFreshness } from '../services/observabilityService';
+import { sanitizeCredentials } from '../utils/cloudSqlDiagnostic';
 
 export const healthRouter = Router();
 
@@ -80,7 +81,8 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
       database: 'unavailable',
       schemaReady: false,
       pool: getDbPoolStats(),
-      error: err?.message || 'HEALTH_CHECK_FAILED',
+      errorCode: err?.code || null,
+      error: sanitizeCredentials(err?.message || 'HEALTH_CHECK_FAILED'),
       latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),

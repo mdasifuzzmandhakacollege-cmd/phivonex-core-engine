@@ -26,6 +26,7 @@ export interface CloudSqlDiagnosticReport {
   systemConfigCount?: number;
   serverTime?: string;
   timestamp: string;
+  errorCode?: string | null;
   error?: string;
   credentialExposureAudit: {
     passed: boolean;
@@ -190,8 +191,8 @@ export async function checkCloudSqlConnection(options: {
       publicErrorMessage = 'TLS certificate verification failed. Check Cloud SQL CA configuration.';
     }
 
-    // Log detailed raw error in server logs
-    console.error(`[CloudSQL Diagnostic Error] Code: ${publicErrorCode} | Details: ${sanitizedError}`);
+    const errCode: string | null = err?.code || null;
+    console.error(`[CloudSQL Diagnostic Error] Code: ${publicErrorCode} (${errCode || 'NO_CODE'}) | Details: ${sanitizedError}`);
 
     const report: CloudSqlDiagnosticReport = {
       status: 'error',
@@ -202,7 +203,8 @@ export async function checkCloudSqlConnection(options: {
       ssl: !isUnix,
       requiredCoreTablesVerified: false,
       timestamp: new Date().toISOString(),
-      error: `${publicErrorCode}: ${publicErrorMessage}`,
+      errorCode: errCode,
+      error: `${publicErrorCode}: ${publicErrorMessage}${sanitizedError ? ` (${sanitizedError})` : ''}`,
       credentialExposureAudit: {
         passed: true,
         credentialsExposed: false,
