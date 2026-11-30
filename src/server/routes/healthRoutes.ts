@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { getDb, getDbPoolStats } from '../db/db';
 import { checkEpochFreshness } from '../services/observabilityService';
 import { sanitizeCredentials } from '../utils/cloudSqlDiagnostic';
-import { validateDatabaseInstance } from '../../config/databaseConfig';
+import { validateDatabaseInstance, PRODUCTION_ACCEPTED_INSTANCES } from '../../config/databaseConfig';
 
 export const healthRouter = Router();
 
@@ -64,7 +64,11 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
     const isVolatileInProd = isProduction && poolStats.engine !== 'pg';
     const schemaReady = missingTables.length === 0 && !isVolatileInProd;
 
-    const instanceCheck = validateDatabaseInstance(undefined, { strict: false });
+    const instanceCheck = validateDatabaseInstance(undefined, {
+      expectedInstance: 'phivonex-prod-db (34.173.50.120)',
+      acceptedInstances: PRODUCTION_ACCEPTED_INSTANCES,
+      strict: false,
+    });
 
     res.status(schemaReady ? 200 : 503).json({
       status: schemaReady ? 'healthy' : 'degraded',

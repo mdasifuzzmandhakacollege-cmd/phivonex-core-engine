@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useAuth, notifySessionExpired } from '../context/AuthContext';
+import { useAuth, notifySessionExpired, setPersistentSessionToken } from '../context/AuthContext';
 import {
   ShieldAlert,
   Users,
@@ -266,6 +266,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate, currentPath = 
       }
       const data = await res.json();
       if (res.ok && data.success) {
+        if (data.sessionToken) {
+          setPersistentSessionToken(data.sessionToken);
+        }
         window.location.href = '/app';
       } else {
         setImpersonateConfirmUser(null);

@@ -38,7 +38,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
   onNavigate,
   onOpenLegalModal,
 }) => {
-  const { setUser, loginWithGoogle } = useAuth();
+  const { completeAuthenticatedSession, loginWithGoogle } = useAuth();
 
   // Multi-step Registration state
   const [step, setStep] = useState<'form' | 'verify' | 'success'>('form');
@@ -363,7 +363,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
         console.warn('[RegisterPage] Firebase client sync note:', fbErr?.message || fbErr);
       }
 
-      setUser(result.user);
+      completeAuthenticatedSession(result.user, result.sessionToken);
       setRegistrationSuccess(true);
       setStep('success');
       setTimeout(() => {

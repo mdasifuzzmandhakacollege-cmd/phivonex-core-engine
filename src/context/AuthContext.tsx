@@ -64,6 +64,70 @@ interface AuthContextType {
   resendVerification: (email?: string) => Promise<{ message: string }>;
   refreshUser: () => Promise<void>;
   setUser: React.Dispatch<React.SetStateAction<UserProfile | null>>;
+  completeAuthenticatedSession: (nextUser: UserProfile, sessionToken?: string | null) => void;
+}
+
+export const PERSISTENT_SESSION_TOKEN_KEY = 'phx_persistent_session_token';
+let inMemorySessionToken: string | null = null;
+
+export function getPersistentSessionToken(): string | null {
+  if (inMemorySessionToken) {
+    return inMemorySessionToken;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const stored = window.localStorage.getItem(PERSISTENT_SESSION_TOKEN_KEY);
+      if (stored && stored.trim()) {
+        inMemorySessionToken = stored.trim();
+        return inMemorySessionToken;
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted webviews
+  }
+  return null;
+}
+
+export function setPersistentSessionToken(token?: string | null): void {
+  const clean = typeof token === 'string' ? token.trim() : '';
+  if (!clean) return;
+  inMemorySessionToken = clean;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(PERSISTENT_SESSION_TOKEN_KEY, clean);
+    }
+  } catch {
+    // Ignore storage write errors in restricted webviews
+  }
+}
+
+export function clearPersistentSessionToken(): void {
+  inMemorySessionToken = null;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(PERSISTENT_SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage clear errors
+  }
+}
+
+export function withPersistentAuthHeaders(headersInit?: HeadersInit): Headers {
+  const headers = new Headers(headersInit || undefined);
+  const token = getPersistentSessionToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return headers;
+}
+
+export function withPersistentAuthInit(init?: RequestInit): RequestInit {
+  const headers = withPersistentAuthHeaders(init?.headers);
+  return {
+    ...init,
+    credentials: init?.credentials ?? 'include',
+    headers,
+  };
 }
 
 const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504]);
@@ -100,9 +164,9 @@ export async function fetchJsonWithRetry(
     }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const authInit = withPersistentAuthInit(init);
       const res = await fetch(url, {
-        ...init,
-        credentials: init.credentials ?? 'include',
+        ...authInit,
         signal: controller.signal,
       });
       const rawText = await res.text();
@@ -191,8 +255,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const meAbortRef = useRef<AbortController | null>(null);
   const lastAuthMutationAtRef = useRef(0);
   const lastMeCheckAtRef = useRef(0);
+  const sessionVerifyPromiseRef = useRef<Promise<boolean> | null>(null);
 
-  const settleAuthenticatedUser = useCallback((nextUser: UserProfile) => {
+  const settleAuthenticatedUser = useCallback((nextUser: UserProfile, sessionToken?: string | null) => {
+    if (sessionToken) {
+      setPersistentSessionToken(sessionToken);
+    }
     authEpochRef.current += 1;
     lastAuthMutationAtRef.current = Date.now();
     if (meAbortRef.current) {
@@ -204,7 +272,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setLoading(false);
   }, []);
 
-  // Fetch current authenticated user from session (/api/auth/me)
+  // Fetch current authenticated user from session (/api/auth/me) using cookie + Bearer fallback
   const refreshUser = useCallback(async () => {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
@@ -214,11 +282,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     lastMeCheckAtRef.current = Date.now();
 
     try {
+      const tokenSnapshotAtStart = getPersistentSessionToken();
       const { res, data, isGatewayError } = await fetchJsonWithRetry(
         '/api/auth/me',
         {
           method: 'GET',
-          headers: { 'Content-Type': 'application/json' },
+          headers: withPersistentAuthHeaders({ 'Content-Type': 'application/json' }),
           credentials: 'include',
           signal: controller.signal,
         },
@@ -234,7 +303,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (res.ok && !isGatewayError && (data.user || data?.id)) {
         setUser(data.user || data);
       } else if (res.status === 401) {
-        // ONLY clear session when the backend explicitly rejects the session with HTTP 401
+        // Retry once immediately if a persistent Bearer token arrived right after the first probe fired
+        const latestToken = getPersistentSessionToken();
+        if (latestToken && latestToken !== tokenSnapshotAtStart) {
+          const retry = await fetchJsonWithRetry(
+            '/api/auth/me',
+            {
+              method: 'GET',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${latestToken}`,
+              },
+              credentials: 'include',
+              signal: controller.signal,
+            },
+            0,
+            8000
+          );
+          if (requestEpoch !== authEpochRef.current) return;
+          if (retry.res.ok && !retry.isGatewayError && (retry.data.user || retry.data?.id)) {
+            setUser(retry.data.user || retry.data);
+            return;
+          }
+        }
+        // Confirmed invalid/expired session: clear token and user
+        clearPersistentSessionToken();
         setUser(null);
       }
       // Transient 500/502/503/504 or gateway errors preserve the existing user state
@@ -253,7 +346,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
-  // Keep same-origin /api fetches carrying credentials and reacting immediately to 401 session rejection
+  // Keep same-origin /api fetches carrying credentials + Authorization Bearer fallback
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
     const nativeFetch = window.fetch.bind(window);
@@ -289,19 +382,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return nativeFetch(input, init);
       }
 
-      const nextInit: RequestInit = {
-        ...init,
-        credentials: init?.credentials ?? 'include',
-      };
-      const res = await nativeFetch(input, nextInit);
+      const tokenBeforeCall = getPersistentSessionToken();
+      const nextInit = withPersistentAuthInit(init);
+      let res = await nativeFetch(input, nextInit);
 
-      if (
-        res.status === 401 &&
-        userRef.current &&
-        !AUTH_FORM_PATHS.some((p) => pathname.startsWith(p))
-      ) {
-        notifySessionExpired();
+      // If a request failed with 401 and didn't have our current Bearer token attached, retry once with Bearer token
+      if (res.status === 401 && pathname !== '/api/auth/me' && !AUTH_FORM_PATHS.some((p) => pathname.startsWith(p))) {
+        const latestToken = getPersistentSessionToken();
+        const sentAuthHeader = (nextInit.headers instanceof Headers ? nextInit.headers.get('Authorization') : '') || '';
+        if (latestToken && (!sentAuthHeader || latestToken !== tokenBeforeCall)) {
+          const retryHeaders = new Headers(nextInit.headers || undefined);
+          retryHeaders.set('Authorization', `Bearer ${latestToken}`);
+          res = await nativeFetch(input, {
+            ...nextInit,
+            headers: retryHeaders,
+          });
+        }
+
+        if (res.status === 401 && userRef.current) {
+          notifySessionExpired();
+        }
       }
+
       return res;
     };
 
@@ -347,7 +449,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             body: JSON.stringify({ idToken }),
           });
           if (res.ok && result?.user) {
-            settleAuthenticatedUser(result.user);
+            settleAuthenticatedUser(result.user, result.sessionToken);
             return;
           }
         }
@@ -384,16 +486,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       refreshUser();
     };
 
-    const handleSessionExpired = () => {
-      if (Date.now() - lastAuthMutationAtRef.current < 2000) return;
-      authEpochRef.current += 1;
-      if (meAbortRef.current) {
-        meAbortRef.current.abort();
-        meAbortRef.current = null;
+    // Never blindly kick users out on a single sub-request 401 before /api/auth/me confirms with the Bearer token
+    const handleSessionExpired = async () => {
+      if (sessionVerifyPromiseRef.current) {
+        return sessionVerifyPromiseRef.current;
       }
-      refreshInFlightRef.current = false;
-      setUser(null);
-      setLoading(false);
+
+      const verifyEpoch = authEpochRef.current;
+      sessionVerifyPromiseRef.current = (async () => {
+        try {
+          const { res, data, isGatewayError } = await fetchJsonWithRetry(
+            '/api/auth/me',
+            {
+              method: 'GET',
+              headers: withPersistentAuthHeaders({ 'Content-Type': 'application/json' }),
+              credentials: 'include',
+            },
+            0,
+            8000
+          );
+
+          if (verifyEpoch !== authEpochRef.current) {
+            return true;
+          }
+
+          if (res.ok && !isGatewayError && (data?.user || data?.id)) {
+            setUser(data.user || data);
+            return true;
+          }
+
+          if (res.status === 401) {
+            clearPersistentSessionToken();
+            authEpochRef.current += 1;
+            if (meAbortRef.current) {
+              meAbortRef.current.abort();
+              meAbortRef.current = null;
+            }
+            refreshInFlightRef.current = false;
+            setUser(null);
+            setLoading(false);
+            return false;
+          }
+          // Preserve session on transient 5xx / gateway responses
+          return true;
+        } catch {
+          return true;
+        } finally {
+          sessionVerifyPromiseRef.current = null;
+        }
+      })();
+
+      return sessionVerifyPromiseRef.current;
     };
 
     window.addEventListener('phivonex:profile-updated', handleProfileUpdate);
@@ -497,7 +640,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(errMessage);
     }
 
-    settleAuthenticatedUser(result.user);
+    settleAuthenticatedUser(result.user, result.sessionToken);
     return result.user;
   };
 
@@ -533,7 +676,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(errMessage);
     }
 
-    settleAuthenticatedUser(result.user);
+    settleAuthenticatedUser(result.user, result.sessionToken);
     return result.user;
   };
 
@@ -591,7 +734,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn('[Firestore] Sync note:', e);
       }
 
-      settleAuthenticatedUser(result.user);
+      settleAuthenticatedUser(result.user, result.sessionToken);
       return result.user;
     } catch (err: any) {
       console.error('[Google Auth] Sign-in error:', err);
@@ -610,14 +753,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshInFlightRef.current = false;
 
     try {
-      await fetch('/api/auth/logout', {
+      await fetch('/api/auth/logout', withPersistentAuthInit({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-      });
+      }));
     } catch (err) {
       console.warn('[AuthContext] Logout fetch failed:', err);
     } finally {
+      clearPersistentSessionToken();
       try {
         await fbSignOut(auth);
       } catch {}
@@ -708,6 +851,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         resendVerification,
         refreshUser,
         setUser,
+        completeAuthenticatedSession: settleAuthenticatedUser,
       }}
     >
       {children}

@@ -1,8 +1,7 @@
-import { Router, Response, NextFunction } from 'express';
+import { Router, Response } from 'express';
 import crypto from 'crypto';
-import { requireAuth, requireAdmin, AuthRequest } from '../middleware/authMiddleware';
+import { requireAuth, requireAdmin, optionalAuth, AuthRequest } from '../middleware/authMiddleware';
 import { getDb } from '../db/db';
-import { hashToken } from '../utils/crypto';
 import { subscribeChronoVault } from '../services/chronoVaultService';
 import {
   getChronoVaultsOverview,
@@ -11,85 +10,6 @@ import {
 
 export const chronoVaultRouter = Router();
 export const adminChronoVaultRouter = Router();
-
-/**
- * Optional authentication middleware for `/api/chrono-vaults/overview`:
- * Resolves `req.user` if a valid session cookie or Bearer token is present,
- * otherwise proceeds gracefully as a public viewer.
- */
-async function optionalAuth(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
-  const token =
-    req.cookies?.phx_session ||
-    (req.headers.authorization?.startsWith('Bearer ')
-      ? req.headers.authorization.split(' ')[1]
-      : null);
-
-  if (!token) {
-    return next();
-  }
-
-  try {
-    const db = await getDb();
-    const tokenHash = hashToken(token);
-    const sessionRes = await db.query<{
-      user_id: string;
-      public_id: string;
-      full_name: string;
-      email: string;
-      phone: string | null;
-      country: string;
-      status: string;
-      role: string;
-      email_verified_at: string | null;
-      expires_at: Date;
-      revoked_at: Date | null;
-    }>(
-      `
-      SELECT
-        s.expires_at,
-        s.revoked_at,
-        u.id AS user_id,
-        u.public_id,
-        u.full_name,
-        u.email,
-        u.phone,
-        u.country,
-        u.status,
-        COALESCE(u.role, 'USER') AS role,
-        u.email_verified_at
-      FROM sessions s
-      JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
-      `,
-      [tokenHash]
-    );
-
-    if (sessionRes.rowCount > 0) {
-      const row = sessionRes.rows[0];
-      const isRevoked = Boolean(row.revoked_at);
-      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-      if (!isRevoked && !isExpired && row.status !== 'SUSPENDED' && row.status !== 'LOCKED') {
-        req.user = {
-          id: row.user_id,
-          public_id: row.public_id,
-          fullName: row.full_name,
-          email: row.email,
-          phone: row.phone,
-          country: row.country,
-          status: row.status,
-          role: row.role,
-          emailVerified: Boolean(row.email_verified_at),
-          emailVerifiedAt: row.email_verified_at,
-        };
-      }
-    }
-  } catch (err) {
-    console.warn('[ChronoVaultRoutes] Optional auth resolution notice:', err);
-  }
-
-  next();
-}
 
 /**
  * GET /api/chrono-vaults/overview

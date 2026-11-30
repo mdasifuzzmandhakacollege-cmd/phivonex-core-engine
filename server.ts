@@ -111,7 +111,7 @@ async function startServer() {
 
   // 3. Disable CDN/browser caching on dynamic / authenticated API responses + enforce CSRF protection
   app.use('/api', (_req, res, next) => {
-    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     res.setHeader('Vary', 'Cookie, Authorization');

@@ -65,6 +65,14 @@ import {
 
 export const adminRouter = Router();
 
+// Ensure Firebase CDN / proxies never cache /api/admin/* responses or 401s
+adminRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Vary', 'Cookie, Authorization');
+  next();
+});
+
 // Enforce requireAdmin on ALL admin routes
 adminRouter.use(requireAdmin);
 
@@ -1362,6 +1370,7 @@ adminRouter.post('/users/:userId/impersonate', async (req: AuthRequest, res: Res
 
     return res.status(200).json({
       success: true,
+      sessionToken: rawSessionToken,
       message: `Successfully impersonated user ${targetUser.full_name} (${targetUser.public_id})`,
       user: {
         id: targetUser.id,

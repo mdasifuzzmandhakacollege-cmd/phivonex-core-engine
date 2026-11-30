@@ -272,9 +272,9 @@ function validateDatabaseInstance(databaseUrlInput, options = {}) {
   const { hostMode, host, port, detectedInstance } = extractCloudSqlInstance(parsedUrl, normalizedUrl);
   const databaseName = (parsedUrl?.pathname ? parsedUrl.pathname.replace(/^\//, "") : "") || null;
   const sslMode = (parsedUrl?.searchParams.get("sslmode") || "").trim().toLowerCase() || null;
-  const expectedLower = expectedInstance.toLowerCase();
+  const acceptedTargets = (options.acceptedInstances && options.acceptedInstances.length > 0 ? options.acceptedInstances : [expectedInstance]).map((item) => item.trim().toLowerCase()).filter(Boolean);
   const normalizedTarget = `${host || ""} ${detectedInstance || ""} ${maskedUrl}`.toLowerCase();
-  const instanceMatched = errors.length === 0 && normalizedTarget.includes(expectedLower);
+  const instanceMatched = errors.length === 0 && acceptedTargets.some((target) => normalizedTarget.includes(target));
   const driftDetected = !instanceMatched;
   if (driftDetected) {
     const driftMsg = `Connection drift detected: DATABASE_URL (${maskedUrl}, detected="${detectedInstance || "unknown"}") does not match expected Cloud SQL instance "${expectedInstance}".`;
@@ -310,10 +310,16 @@ function validateDatabaseInstance(databaseUrlInput, options = {}) {
   }
   return result;
 }
-var EXPECTED_CLOUD_SQL_INSTANCE, DatabaseConfigDriftError;
+var EXPECTED_CLOUD_SQL_INSTANCE, PRODUCTION_ACCEPTED_INSTANCES, DatabaseConfigDriftError;
 var init_databaseConfig = __esm({
   "src/config/databaseConfig.ts"() {
     EXPECTED_CLOUD_SQL_INSTANCE = "ai-studio-phivonex-fed0bbbd";
+    PRODUCTION_ACCEPTED_INSTANCES = [
+      "34.173.50.120",
+      "phivonex-prod-db",
+      "ai-studio-phivonex-fed0bbbd",
+      "ai-studio-fed0bbbd"
+    ];
     DatabaseConfigDriftError = class extends Error {
       constructor(message, code, validation) {
         super(message);
@@ -16740,6 +16746,7 @@ __export(authMiddleware_exports, {
   SLIDING_RENEWAL_THRESHOLD_MS: () => SLIDING_RENEWAL_THRESHOLD_MS,
   buildSessionCookieOptions: () => buildSessionCookieOptions,
   clearSessionCookie: () => clearSessionCookie,
+  extractCandidateSessionTokens: () => extractCandidateSessionTokens,
   isHttpsRequest: () => isHttpsRequest,
   isReadOnlyAdminHttpMethod: () => isReadOnlyAdminHttpMethod,
   isUserAdmin: () => isUserAdmin,
@@ -16780,19 +16787,37 @@ function buildSessionCookieOptions(req, persistent = true) {
   return options;
 }
 function setSessionCookie(req, res, rawToken, persistent = true) {
-  res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+  res.setHeader("Cache-Control", "no-store, private");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("Vary", "Cookie, Authorization");
   res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, persistent));
 }
 function clearSessionCookie(req, res) {
-  res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+  res.setHeader("Cache-Control", "no-store, private");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("Vary", "Cookie, Authorization");
   const opts = buildSessionCookieOptions(req, false);
   delete opts.maxAge;
   delete opts.expires;
   res.clearCookie(SESSION_COOKIE_NAME, opts);
+}
+function extractCandidateSessionTokens(req) {
+  const candidates = [];
+  const seen = /* @__PURE__ */ new Set();
+  const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && !seen.has(bearer)) {
+      seen.add(bearer);
+      candidates.push({ token: bearer, source: "bearer" });
+    }
+  }
+  const cookieToken = typeof req.cookies?.phx_session === "string" ? req.cookies.phx_session.trim() : "";
+  if (cookieToken && !seen.has(cookieToken)) {
+    seen.add(cookieToken);
+    candidates.push({ token: cookieToken, source: "cookie" });
+  }
+  return candidates;
 }
 function isUserAdmin(user) {
   if (!user) return false;
@@ -16867,8 +16892,11 @@ function enforceAdminAccess(req, res, next) {
   return next();
 }
 async function requireAuth(req, res, next) {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (!token) {
+  res.setHeader("Cache-Control", "no-store, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Vary", "Cookie, Authorization");
+  const candidates = extractCandidateSessionTokens(req);
+  if (candidates.length === 0) {
     res.status(401).json({
       error: "UNAUTHORIZED",
       message: "Authentication required. No active session found."
@@ -16877,11 +16905,16 @@ async function requireAuth(req, res, next) {
   }
   try {
     const db = await getDb();
-    const tokenHash = hashToken(token);
+    const hashedCandidates = candidates.map((c) => ({
+      ...c,
+      tokenHash: hashToken(c.token)
+    }));
+    const candidateHashes = hashedCandidates.map((c) => c.tokenHash);
     const sessionRes = await db.query(
       `
       SELECT 
         s.id AS session_id,
+        s.token_hash,
         s.expires_at,
         s.revoked_at,
         u.id AS user_id,
@@ -16900,10 +16933,13 @@ async function requireAuth(req, res, next) {
         u.last_login_at
       FROM sessions s
       JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
+      WHERE s.token_hash = ANY($1::text[])
+      ORDER BY
+        CASE WHEN s.revoked_at IS NULL AND s.expires_at > NOW() THEN 0 ELSE 1 END ASC,
+        s.last_used_at DESC NULLS LAST
+      LIMIT 5
       `,
-      [tokenHash]
+      [candidateHashes]
     );
     if (sessionRes.rows.length === 0) {
       if (req.cookies?.phx_session) {
@@ -16915,10 +16951,10 @@ async function requireAuth(req, res, next) {
       });
       return;
     }
-    const row = sessionRes.rows[0];
-    const isRevoked = !!row.revoked_at;
-    const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-    if (isRevoked || isExpired) {
+    const activeRow = sessionRes.rows.find(
+      (r) => !r.revoked_at && new Date(r.expires_at).getTime() > Date.now()
+    );
+    if (!activeRow) {
       if (req.cookies?.phx_session) {
         clearSessionCookie(req, res);
       }
@@ -16928,6 +16964,10 @@ async function requireAuth(req, res, next) {
       });
       return;
     }
+    const row = activeRow;
+    const tokenHash = row.token_hash;
+    const matchedCandidate = hashedCandidates.find((c) => c.tokenHash === tokenHash) || hashedCandidates[0];
+    const token = matchedCandidate.token;
     if (row.status === "SUSPENDED") {
       res.status(403).json({
         error: "ACCOUNT_SUSPENDED",
@@ -16943,6 +16983,7 @@ async function requireAuth(req, res, next) {
       return;
     }
     const remainingMs = new Date(row.expires_at).getTime() - Date.now();
+    const cookieWasMissingOrStale = matchedCandidate.source === "bearer" && req.cookies?.phx_session !== token;
     if (remainingMs < SLIDING_RENEWAL_THRESHOLD_MS) {
       db.query(
         `UPDATE sessions
@@ -16951,10 +16992,11 @@ async function requireAuth(req, res, next) {
          WHERE token_hash = $1`,
         [tokenHash]
       ).catch(console.error);
-      if (req.cookies?.phx_session) {
+      setSessionCookie(req, res, token, true);
+    } else {
+      if (cookieWasMissingOrStale) {
         setSessionCookie(req, res, token, true);
       }
-    } else {
       db.query(`UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, [tokenHash]).catch(console.error);
     }
     let resolvedRole = row.role || "USER";
@@ -17056,13 +17098,13 @@ async function requireSuperAdmin(req, res, next) {
   });
 }
 async function optionalAuth(req, _res, next) {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (!token) {
+  const candidates = extractCandidateSessionTokens(req);
+  if (candidates.length === 0) {
     return next();
   }
   try {
     const db = await getDb();
-    const tokenHash = hashToken(token);
+    const candidateHashes = candidates.map((c) => hashToken(c.token));
     const sessionRes = await db.query(
       `
       SELECT
@@ -17080,16 +17122,17 @@ async function optionalAuth(req, _res, next) {
         u.email_verified_at
       FROM sessions s
       JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
+      WHERE s.token_hash = ANY($1::text[])
+        AND s.revoked_at IS NULL
+        AND s.expires_at > NOW()
+      ORDER BY s.last_used_at DESC NULLS LAST
       LIMIT 1
       `,
-      [tokenHash]
+      [candidateHashes]
     );
     if (sessionRes.rows.length > 0) {
       const row = sessionRes.rows[0];
-      const isRevoked = !!row.revoked_at;
-      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-      if (!isRevoked && !isExpired && row.status === "ACTIVE") {
+      if (row.status === "ACTIVE") {
         const resolvedRole = isUserAdmin({ email: row.email, role: row.role }) ? "ADMIN" : row.role || "USER";
         const adminAccessLevel = resolveAdminAccessLevel({ email: row.email, role: resolvedRole });
         req.user = {
@@ -21576,6 +21619,12 @@ var adminFinancialLimiter = createRateLimiter({
 
 // src/server/routes/authRoutes.ts
 var router = Router();
+router.use((_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Vary", "Cookie, Authorization");
+  next();
+});
 async function getUniquePublicId(db) {
   let attempts = 0;
   while (attempts < 10) {
@@ -21942,6 +21991,7 @@ router.post("/register/complete", registrationLimiter, async (req, res) => {
     setSessionCookie(req, res, rawSessionToken, true);
     res.status(201).json({
       message: "Account created and verified successfully",
+      sessionToken: rawSessionToken,
       user: {
         id: userId,
         publicId,
@@ -22073,6 +22123,7 @@ router.post("/register", registrationLimiter, async (req, res) => {
     setSessionCookie(req, res, rawSessionToken, true);
     res.status(201).json({
       message: "Account created successfully",
+      sessionToken: rawSessionToken,
       user: {
         id: userId,
         publicId,
@@ -22213,6 +22264,7 @@ router.post("/google", authLimiter, async (req, res) => {
     });
     res.status(200).json({
       message: "Authenticated successfully with Google",
+      sessionToken: rawSessionToken,
       user: {
         id: userRecord.id,
         publicId: userRecord.public_id,
@@ -22403,6 +22455,7 @@ router.post("/login", loginLimiter, async (req, res) => {
       });
       res.status(200).json({
         message: "Logged in successfully",
+        sessionToken: rawSessionToken,
         user: {
           id: user.id,
           publicId: user.public_id,
@@ -22728,16 +22781,18 @@ router.post("/resend-verification", async (req, res) => {
   try {
     let targetEmail = null;
     let targetUserId = null;
-    const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
+    const candidates = extractCandidateSessionTokens(req);
     const db = await getDb();
-    if (token) {
-      const tokenHash = hashToken(token);
+    if (candidates.length > 0) {
+      const candidateHashes = candidates.map((c) => hashToken(c.token));
       const sessionRes = await db.query(
         `SELECT s.user_id, u.email, u.email_verified_at 
          FROM sessions s 
          JOIN users u ON s.user_id = u.id 
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP`,
-        [tokenHash]
+         WHERE s.token_hash = ANY($1::text[]) AND s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP
+         ORDER BY s.last_used_at DESC NULLS LAST
+         LIMIT 1`,
+        [candidateHashes]
       );
       if (sessionRes.rowCount > 0) {
         if (sessionRes.rows[0].email_verified_at) {
@@ -32506,7 +32561,9 @@ function isProductionBootstrapCompleted() {
 function resolveBootstrapSnapshotPath() {
   const candidates = [
     path2.resolve(process.cwd(), "src/server/bootstrap/production-snapshot.json.gz"),
-    path2.resolve(process.cwd(), "server/bootstrap/production-snapshot.json.gz")
+    path2.resolve(process.cwd(), "server/bootstrap/production-snapshot.json.gz"),
+    path2.resolve(__dirname, "../bootstrap/production-snapshot.json.gz"),
+    path2.resolve(__dirname, "../src/server/bootstrap/production-snapshot.json.gz")
   ];
   for (const p of candidates) {
     if (fs2.existsSync(p)) return p;
@@ -32531,13 +32588,6 @@ async function ensureProductionSnapshotBootstrapped(dbOverride) {
         lockAcquired = true;
       } catch {
       }
-      const markerRes = await db.query(
-        `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'production_snapshot_v1_bootstrapped' LIMIT 1`
-      ).catch(() => ({ rows: [] }));
-      if (Number(markerRes.rows[0]?.config_value || 0) >= 1) {
-        bootstrapCompleted = true;
-        return;
-      }
       const stateRes = await db.query(`
         SELECT
           (SELECT count(*)::int FROM nodes WHERE status = 'ACTIVE') AS active_nodes,
@@ -32545,14 +32595,15 @@ async function ensureProductionSnapshotBootstrapped(dbOverride) {
       `);
       const activeNodes = Number(stateRes.rows[0]?.active_nodes || 0);
       const totalUsers = Number(stateRes.rows[0]?.total_users || 0);
-      if (activeNodes >= 30 || totalUsers >= 100) {
+      if (totalUsers >= 176 || totalUsers >= 100 && activeNodes > 0) {
         await db.query(
           `INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_at)
            VALUES ('production_snapshot_v1_bootstrapped', 1, 'Existing populated database verified', CURRENT_TIMESTAMP)
            ON CONFLICT (config_key) DO UPDATE SET
              config_value = EXCLUDED.config_value,
              updated_at = CURRENT_TIMESTAMP`
-        );
+        ).catch(() => {
+        });
         bootstrapCompleted = true;
         console.log(`[DatabaseSnapshot] Existing populated database preserved (${totalUsers} users, ${activeNodes} active nodes).`);
         return;
@@ -32563,7 +32614,7 @@ async function ensureProductionSnapshotBootstrapped(dbOverride) {
         bootstrapCompleted = true;
         return;
       }
-      console.log(`[DatabaseSnapshot] Fresh database detected (${totalUsers} users, ${activeNodes} active nodes). Applying automatic production snapshot bootstrap...`);
+      console.log(`[DatabaseSnapshot] Unhydrated database detected (${totalUsers} users, ${activeNodes} active nodes). Applying atomic production snapshot bootstrap...`);
       const compressed = fs2.readFileSync(snapshotPath);
       const jsonStr = zlib.gunzipSync(compressed).toString("utf-8");
       const payload = JSON.parse(jsonStr);
@@ -32590,6 +32641,12 @@ async function ensureProductionSnapshotBootstrapped(dbOverride) {
 
 // src/server/routes/adminRoutes.ts
 var adminRouter = Router14();
+adminRouter.use((_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Vary", "Cookie, Authorization");
+  next();
+});
 adminRouter.use(requireAdmin);
 adminRouter.get("/integration-health", async (req, res) => {
   try {
@@ -33550,6 +33607,7 @@ adminRouter.post("/users/:userId/impersonate", async (req, res) => {
     setSessionCookie2(req, res, rawSessionToken, true);
     return res.status(200).json({
       success: true,
+      sessionToken: rawSessionToken,
       message: `Successfully impersonated user ${targetUser.full_name} (${targetUser.public_id})`,
       user: {
         id: targetUser.id,
@@ -37204,7 +37262,6 @@ adminEcosystemPromosRouter.delete("/:id", async (req, res) => {
 // src/server/routes/tradingPoolRoutes.ts
 init_authMiddleware();
 init_db();
-init_crypto();
 init_tradingPoolService();
 init_unilevelConfigService();
 init_tradingYieldEpochService();
@@ -37212,60 +37269,7 @@ import { Router as Router24 } from "express";
 import crypto14 from "crypto";
 var tradingPoolRouter = Router24();
 var adminTradingPoolRouter = Router24();
-async function optionalAuth2(req, _res, next) {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (!token) {
-    return next();
-  }
-  try {
-    const db = await getDb();
-    const tokenHash = hashToken(token);
-    const sessionRes = await db.query(
-      `
-      SELECT
-        s.expires_at,
-        s.revoked_at,
-        u.id AS user_id,
-        u.public_id,
-        u.full_name,
-        u.email,
-        u.phone,
-        u.country,
-        u.status,
-        COALESCE(u.role, 'USER') AS role,
-        u.email_verified_at
-      FROM sessions s
-      JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
-      `,
-      [tokenHash]
-    );
-    if (sessionRes.rowCount > 0) {
-      const row = sessionRes.rows[0];
-      const isRevoked = Boolean(row.revoked_at);
-      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-      if (!isRevoked && !isExpired && row.status !== "SUSPENDED" && row.status !== "LOCKED") {
-        req.user = {
-          id: row.user_id,
-          public_id: row.public_id,
-          fullName: row.full_name,
-          email: row.email,
-          phone: row.phone,
-          country: row.country,
-          status: row.status,
-          role: row.role,
-          emailVerified: Boolean(row.email_verified_at),
-          emailVerifiedAt: row.email_verified_at
-        };
-      }
-    }
-  } catch (err) {
-    console.warn("[TradingPoolRoutes] Optional auth resolution notice:", err);
-  }
-  next();
-}
-tradingPoolRouter.get("/overview", optionalAuth2, async (req, res) => {
+tradingPoolRouter.get("/overview", optionalAuth, async (req, res) => {
   try {
     const [overview, alphaRedemptionFeePct] = await Promise.all([
       getTradingPoolOverview(req.user?.id || null),
@@ -37407,7 +37411,6 @@ tradingPoolRouter.post("/admin/settle-epoch", requireAdmin, handleAdminSettleTra
 // src/server/routes/chronoVaultRoutes.ts
 init_authMiddleware();
 init_db();
-init_crypto();
 import { Router as Router25 } from "express";
 import crypto15 from "crypto";
 
@@ -37985,60 +37988,7 @@ function startChronoVaultScheduler() {
 // src/server/routes/chronoVaultRoutes.ts
 var chronoVaultRouter = Router25();
 var adminChronoVaultRouter = Router25();
-async function optionalAuth3(req, _res, next) {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (!token) {
-    return next();
-  }
-  try {
-    const db = await getDb();
-    const tokenHash = hashToken(token);
-    const sessionRes = await db.query(
-      `
-      SELECT
-        s.expires_at,
-        s.revoked_at,
-        u.id AS user_id,
-        u.public_id,
-        u.full_name,
-        u.email,
-        u.phone,
-        u.country,
-        u.status,
-        COALESCE(u.role, 'USER') AS role,
-        u.email_verified_at
-      FROM sessions s
-      JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
-      `,
-      [tokenHash]
-    );
-    if (sessionRes.rowCount > 0) {
-      const row = sessionRes.rows[0];
-      const isRevoked = Boolean(row.revoked_at);
-      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-      if (!isRevoked && !isExpired && row.status !== "SUSPENDED" && row.status !== "LOCKED") {
-        req.user = {
-          id: row.user_id,
-          public_id: row.public_id,
-          fullName: row.full_name,
-          email: row.email,
-          phone: row.phone,
-          country: row.country,
-          status: row.status,
-          role: row.role,
-          emailVerified: Boolean(row.email_verified_at),
-          emailVerifiedAt: row.email_verified_at
-        };
-      }
-    }
-  } catch (err) {
-    console.warn("[ChronoVaultRoutes] Optional auth resolution notice:", err);
-  }
-  next();
-}
-chronoVaultRouter.get("/overview", optionalAuth3, async (req, res) => {
+chronoVaultRouter.get("/overview", optionalAuth, async (req, res) => {
   try {
     const overview = await getChronoVaultsOverview(req.user?.id || null);
     return res.status(200).json({
@@ -38444,7 +38394,11 @@ healthRouter.get("/", async (_req, res) => {
     const isProduction = (process.env.APP_ENV || "").toLowerCase() === "production" || (process.env.NODE_ENV || "").toLowerCase() === "production";
     const isVolatileInProd = isProduction && poolStats.engine !== "pg";
     const schemaReady = missingTables.length === 0 && !isVolatileInProd;
-    const instanceCheck = validateDatabaseInstance(void 0, { strict: false });
+    const instanceCheck = validateDatabaseInstance(void 0, {
+      expectedInstance: "phivonex-prod-db (34.173.50.120)",
+      acceptedInstances: PRODUCTION_ACCEPTED_INSTANCES,
+      strict: false
+    });
     res.status(schemaReady ? 200 : 503).json({
       status: schemaReady ? "healthy" : "degraded",
       service: "PHIVONEX Core Engine",
@@ -38792,7 +38746,7 @@ function startWeeklyReportScheduler() {
 init_tradingYieldEpochService();
 init_roiGenerationService();
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path3.dirname(__filename);
+var __dirname2 = path3.dirname(__filename);
 process.on("unhandledRejection", (reason) => {
   console.error("[PHIVONEX Unhandled Rejection]:", reason);
 });
@@ -38824,7 +38778,7 @@ async function startServer() {
   });
   app.use(cookieParser());
   app.use("/api", (_req, res, next) => {
-    res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+    res.setHeader("Cache-Control", "no-store, private");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
     res.setHeader("Vary", "Cookie, Authorization");

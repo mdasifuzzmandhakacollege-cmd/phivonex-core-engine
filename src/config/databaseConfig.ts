@@ -13,6 +13,12 @@
  */
 
 export const EXPECTED_CLOUD_SQL_INSTANCE = 'ai-studio-phivonex-fed0bbbd';
+export const PRODUCTION_ACCEPTED_INSTANCES = [
+  '34.173.50.120',
+  'phivonex-prod-db',
+  'ai-studio-phivonex-fed0bbbd',
+  'ai-studio-fed0bbbd',
+];
 
 export type DatabaseHostMode = 'unix_socket' | 'tcp' | 'unknown';
 
@@ -150,6 +156,7 @@ export function validateDatabaseInstance(
   databaseUrlInput?: string,
   options: {
     expectedInstance?: string;
+    acceptedInstances?: string[];
     strict?: boolean;
   } = {}
 ): DatabaseInstanceValidationResult {
@@ -224,9 +231,16 @@ export function validateDatabaseInstance(
   const databaseName = (parsedUrl?.pathname ? parsedUrl.pathname.replace(/^\//, '') : '') || null;
   const sslMode = (parsedUrl?.searchParams.get('sslmode') || '').trim().toLowerCase() || null;
 
-  const expectedLower = expectedInstance.toLowerCase();
+  const acceptedTargets = (
+    options.acceptedInstances && options.acceptedInstances.length > 0
+      ? options.acceptedInstances
+      : [expectedInstance]
+  )
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
   const normalizedTarget = `${host || ''} ${detectedInstance || ''} ${maskedUrl}`.toLowerCase();
-  const instanceMatched = errors.length === 0 && normalizedTarget.includes(expectedLower);
+  const instanceMatched =
+    errors.length === 0 && acceptedTargets.some((target) => normalizedTarget.includes(target));
   const driftDetected = !instanceMatched;
 
   if (driftDetected) {

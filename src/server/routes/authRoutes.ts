@@ -12,11 +12,20 @@ import {
   SESSION_DURATION_DAYS,
   setSessionCookie,
   clearSessionCookie,
+  extractCandidateSessionTokens,
 } from '../middleware/authMiddleware';
 import { authLimiter, loginLimiter, registrationLimiter, passwordResetLimiter } from '../middleware/rateLimiter';
 import { logSecurityEvent, parseUserAgentSummary } from '../utils/securityLogger';
 
 const router = Router();
+
+// Ensure Firebase CDN / proxies never cache auth responses or strip Set-Cookie
+router.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Vary', 'Cookie, Authorization');
+  next();
+});
 
 /**
  * Helper to generate a collision-free public_id
@@ -513,6 +522,7 @@ router.post('/register/complete', registrationLimiter, async (req: Request, res:
 
     res.status(201).json({
       message: 'Account created and verified successfully',
+      sessionToken: rawSessionToken,
       user: {
         id: userId,
         publicId,
@@ -679,6 +689,7 @@ router.post('/register', registrationLimiter, async (req: Request, res: Response
 
     res.status(201).json({
       message: 'Account created successfully',
+      sessionToken: rawSessionToken,
       user: {
         id: userId,
         publicId,
@@ -854,6 +865,7 @@ router.post('/google', authLimiter, async (req: Request, res: Response): Promise
 
     res.status(200).json({
       message: 'Authenticated successfully with Google',
+      sessionToken: rawSessionToken,
       user: {
         id: userRecord.id,
         publicId: userRecord.public_id,
@@ -1093,6 +1105,7 @@ router.post('/login', loginLimiter, async (req: Request, res: Response): Promise
 
       res.status(200).json({
         message: 'Logged in successfully',
+        sessionToken: rawSessionToken,
         user: {
           id: user.id,
           publicId: user.public_id,
@@ -1516,18 +1529,20 @@ router.post('/resend-verification', async (req: Request, res: Response): Promise
     let targetEmail: string | null = null;
     let targetUserId: string | null = null;
 
-    // Check if called with auth session
-    const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.split(' ')[1] : null);
+    // Check if called with auth session (supports Bearer token or cookie)
+    const candidates = extractCandidateSessionTokens(req);
     const db = await getDb();
 
-    if (token) {
-      const tokenHash = hashToken(token);
+    if (candidates.length > 0) {
+      const candidateHashes = candidates.map((c) => hashToken(c.token));
       const sessionRes = await db.query<{ user_id: string; email: string; email_verified_at: Date | null }>(
         `SELECT s.user_id, u.email, u.email_verified_at 
          FROM sessions s 
          JOIN users u ON s.user_id = u.id 
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP`,
-        [tokenHash]
+         WHERE s.token_hash = ANY($1::text[]) AND s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP
+         ORDER BY s.last_used_at DESC NULLS LAST
+         LIMIT 1`,
+        [candidateHashes]
       );
       if (sessionRes.rowCount > 0) {
         if (sessionRes.rows[0].email_verified_at) {

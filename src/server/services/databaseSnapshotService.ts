@@ -594,6 +594,8 @@ function resolveBootstrapSnapshotPath(): string | null {
   const candidates = [
     path.resolve(process.cwd(), 'src/server/bootstrap/production-snapshot.json.gz'),
     path.resolve(process.cwd(), 'server/bootstrap/production-snapshot.json.gz'),
+    path.resolve(__dirname, '../bootstrap/production-snapshot.json.gz'),
+    path.resolve(__dirname, '../src/server/bootstrap/production-snapshot.json.gz'),
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
@@ -603,9 +605,9 @@ function resolveBootstrapSnapshotPath(): string | null {
 
 /**
  * Automatically populates an empty or freshly-provisioned Cloud SQL PostgreSQL database
- * from the baked-in production snapshot on first startup, safely guarded by a PostgreSQL
- * advisory lock and idempotency checks so already-populated databases (like Studio DB)
- * are never overwritten.
+ * from the baked-in production snapshot inside an atomic transaction (`BEGIN ... COMMIT`)
+ * before serving API traffic, safely guarded by a PostgreSQL advisory lock and live row counts
+ * so already-populated production databases (`users >= 176`) are never overwritten.
  */
 export async function ensureProductionSnapshotBootstrapped(dbOverride?: DatabaseClient): Promise<void> {
   if (bootstrapCompleted) return;
@@ -635,17 +637,6 @@ export async function ensureProductionSnapshotBootstrapped(dbOverride?: Database
         // Non-fatal in PGlite if advisory lock is unavailable
       }
 
-      const markerRes = await db
-        .query<{ config_value: string }>(
-          `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'production_snapshot_v1_bootstrapped' LIMIT 1`
-        )
-        .catch(() => ({ rows: [] as Array<{ config_value: string }> }));
-
-      if (Number(markerRes.rows[0]?.config_value || 0) >= 1) {
-        bootstrapCompleted = true;
-        return;
-      }
-
       const stateRes = await db.query<{
         active_nodes: number;
         total_users: number;
@@ -657,20 +648,21 @@ export async function ensureProductionSnapshotBootstrapped(dbOverride?: Database
       const activeNodes = Number(stateRes.rows[0]?.active_nodes || 0);
       const totalUsers = Number(stateRes.rows[0]?.total_users || 0);
 
-      // Never touch an already-populated environment (Studio DB or previously live prod DB)
-      if (activeNodes >= 30 || totalUsers >= 100) {
+      // Never overwrite an already-populated live production database (users >= 176 or >= 100 with active nodes)
+      if (totalUsers >= 176 || (totalUsers >= 100 && activeNodes > 0)) {
         await db.query(
           `INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_at)
            VALUES ('production_snapshot_v1_bootstrapped', 1, 'Existing populated database verified', CURRENT_TIMESTAMP)
            ON CONFLICT (config_key) DO UPDATE SET
              config_value = EXCLUDED.config_value,
              updated_at = CURRENT_TIMESTAMP`
-        );
+        ).catch(() => {});
         bootstrapCompleted = true;
         console.log(`[DatabaseSnapshot] Existing populated database preserved (${totalUsers} users, ${activeNodes} active nodes).`);
         return;
       }
 
+      // Hydrate whenever users < 100 OR activeNodes === 0 inside an atomic transaction
       const snapshotPath = resolveBootstrapSnapshotPath();
       if (!snapshotPath) {
         console.warn('[DatabaseSnapshot] Bootstrap snapshot archive not found; skipping auto-restore.');
@@ -678,7 +670,7 @@ export async function ensureProductionSnapshotBootstrapped(dbOverride?: Database
         return;
       }
 
-      console.log(`[DatabaseSnapshot] Fresh database detected (${totalUsers} users, ${activeNodes} active nodes). Applying automatic production snapshot bootstrap...`);
+      console.log(`[DatabaseSnapshot] Unhydrated database detected (${totalUsers} users, ${activeNodes} active nodes). Applying atomic production snapshot bootstrap...`);
       const compressed = fs.readFileSync(snapshotPath);
       const jsonStr = zlib.gunzipSync(compressed).toString('utf-8');
       const payload = JSON.parse(jsonStr) as DatabaseSnapshotPayload;

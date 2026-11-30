@@ -85,20 +85,42 @@ export function buildSessionCookieOptions(req: Request, persistent = true): Reco
 }
 
 export function setSessionCookie(req: Request, res: Response, rawToken: string, persistent = true): void {
-  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Vary', 'Cookie, Authorization');
   res.cookie(SESSION_COOKIE_NAME, rawToken, buildSessionCookieOptions(req, persistent));
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Vary', 'Cookie, Authorization');
   const opts = buildSessionCookieOptions(req, false);
   delete opts.maxAge;
   delete opts.expires;
   res.clearCookie(SESSION_COOKIE_NAME, opts);
+}
+
+export function extractCandidateSessionTokens(req: Request): Array<{ token: string; source: 'bearer' | 'cookie' }> {
+  const candidates: Array<{ token: string; source: 'bearer' | 'cookie' }> = [];
+  const seen = new Set<string>();
+
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && !seen.has(bearer)) {
+      seen.add(bearer);
+      candidates.push({ token: bearer, source: 'bearer' });
+    }
+  }
+
+  const cookieToken = typeof req.cookies?.phx_session === 'string' ? req.cookies.phx_session.trim() : '';
+  if (cookieToken && !seen.has(cookieToken)) {
+    seen.add(cookieToken);
+    candidates.push({ token: cookieToken, source: 'cookie' });
+  }
+
+  return candidates;
 }
 
 export function isUserAdmin(user?: { email?: string; role?: string; isAdmin?: boolean } | null): boolean {
@@ -187,9 +209,13 @@ function enforceAdminAccess(req: AuthRequest, res: Response, next: NextFunction)
 }
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
-  const token = req.cookies?.phx_session || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.split(' ')[1] : null);
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Vary', 'Cookie, Authorization');
 
-  if (!token) {
+  const candidates = extractCandidateSessionTokens(req);
+
+  if (candidates.length === 0) {
     res.status(401).json({
       error: 'UNAUTHORIZED',
       message: 'Authentication required. No active session found.',
@@ -199,13 +225,18 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
 
   try {
     const db = await getDb();
-    const tokenHash = hashToken(token);
+    const hashedCandidates = candidates.map((c) => ({
+      ...c,
+      tokenHash: hashToken(c.token),
+    }));
+    const candidateHashes = hashedCandidates.map((c) => c.tokenHash);
 
-    // Query active session and user
+    // Query all matching session rows (check active non-revoked, non-expired sessions first so a stale cookie never overrides a valid Bearer token)
     const sessionRes = await db.query(
       `
       SELECT 
         s.id AS session_id,
+        s.token_hash,
         s.expires_at,
         s.revoked_at,
         u.id AS user_id,
@@ -224,10 +255,13 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
         u.last_login_at
       FROM sessions s
       JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
-      LIMIT 1
+      WHERE s.token_hash = ANY($1::text[])
+      ORDER BY
+        CASE WHEN s.revoked_at IS NULL AND s.expires_at > NOW() THEN 0 ELSE 1 END ASC,
+        s.last_used_at DESC NULLS LAST
+      LIMIT 5
       `,
-      [tokenHash]
+      [candidateHashes]
     );
 
     if (sessionRes.rows.length === 0) {
@@ -241,13 +275,11 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       return;
     }
 
-    const row = sessionRes.rows[0];
+    const activeRow = sessionRes.rows.find(
+      (r: any) => !r.revoked_at && new Date(r.expires_at).getTime() > Date.now()
+    );
 
-    // Check revocation and expiry
-    const isRevoked = !!row.revoked_at;
-    const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-
-    if (isRevoked || isExpired) {
+    if (!activeRow) {
       if (req.cookies?.phx_session) {
         clearSessionCookie(req, res);
       }
@@ -257,6 +289,11 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       });
       return;
     }
+
+    const row = activeRow;
+    const tokenHash = row.token_hash;
+    const matchedCandidate = hashedCandidates.find((c) => c.tokenHash === tokenHash) || hashedCandidates[0];
+    const token = matchedCandidate.token;
 
     // Check user account status
     if (row.status === 'SUSPENDED') {
@@ -275,8 +312,12 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       return;
     }
 
-    // Sliding session renewal: if < 15 days remain, extend DB expires_at by 30 days and refresh cookie Max-Age
+    // Sliding session renewal & self-healing cookie: if < 15 days remain, extend DB expires_at by 30 days.
+    // If authenticated via Bearer token while phx_session cookie was missing or stale, re-issue the cookie too.
     const remainingMs = new Date(row.expires_at).getTime() - Date.now();
+    const cookieWasMissingOrStale =
+      matchedCandidate.source === 'bearer' && req.cookies?.phx_session !== token;
+
     if (remainingMs < SLIDING_RENEWAL_THRESHOLD_MS) {
       db.query(
         `UPDATE sessions
@@ -285,10 +326,11 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
          WHERE token_hash = $1`,
         [tokenHash]
       ).catch(console.error);
-      if (req.cookies?.phx_session) {
+      setSessionCookie(req, res, token, true);
+    } else {
+      if (cookieWasMissingOrStale) {
         setSessionCookie(req, res, token, true);
       }
-    } else {
       // Update last_used_at timestamp asynchronously
       db.query(`UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, [tokenHash]).catch(console.error);
     }
@@ -426,19 +468,15 @@ export async function requireSuperAdmin(req: AuthRequest, res: Response, next: N
  * Resolves `req.user` if a valid session token is present; otherwise continues as an unauthenticated request.
  */
 export async function optionalAuth(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
-  const token =
-    req.cookies?.phx_session ||
-    (req.headers.authorization?.startsWith('Bearer ')
-      ? req.headers.authorization.split(' ')[1]
-      : null);
+  const candidates = extractCandidateSessionTokens(req);
 
-  if (!token) {
+  if (candidates.length === 0) {
     return next();
   }
 
   try {
     const db = await getDb();
-    const tokenHash = hashToken(token);
+    const candidateHashes = candidates.map((c) => hashToken(c.token));
     const sessionRes = await db.query(
       `
       SELECT
@@ -456,17 +494,18 @@ export async function optionalAuth(req: AuthRequest, _res: Response, next: NextF
         u.email_verified_at
       FROM sessions s
       JOIN users u ON s.user_id = u.id
-      WHERE s.token_hash = $1
+      WHERE s.token_hash = ANY($1::text[])
+        AND s.revoked_at IS NULL
+        AND s.expires_at > NOW()
+      ORDER BY s.last_used_at DESC NULLS LAST
       LIMIT 1
       `,
-      [tokenHash]
+      [candidateHashes]
     );
 
     if (sessionRes.rows.length > 0) {
       const row = sessionRes.rows[0];
-      const isRevoked = !!row.revoked_at;
-      const isExpired = new Date(row.expires_at).getTime() <= Date.now();
-      if (!isRevoked && !isExpired && row.status === 'ACTIVE') {
+      if (row.status === 'ACTIVE') {
         const resolvedRole = isUserAdmin({ email: row.email, role: row.role }) ? 'ADMIN' : (row.role || 'USER');
         const adminAccessLevel = resolveAdminAccessLevel({ email: row.email, role: resolvedRole });
         req.user = {
