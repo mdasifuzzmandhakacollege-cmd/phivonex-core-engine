@@ -11,6 +11,7 @@
  */
 
 import { ethers } from 'ethers';
+import { getDatabaseUrlFromEnv, validateDatabaseInstance } from './databaseConfig';
 
 export interface IntegrationEnvironmentConfig {
   appEnv: 'production' | 'staging' | 'test' | 'development';
@@ -43,15 +44,16 @@ export function validateProductionConfig(): void {
   const missingOrInvalid: string[] = [];
 
   // 1. Validate DATABASE_URL (Mandatory valid PostgreSQL connection string in production)
-  const rawDbUrl = process.env.DATABASE_URL?.trim();
-  const databaseUrl = rawDbUrl ? rawDbUrl.replace(/^(['"])(.*)\1$/, '$2').trim() : '';
+  const databaseUrl = getDatabaseUrlFromEnv() || '';
   if (databaseUrl) {
-    if (
-      databaseUrl.includes('placeholder') ||
-      databaseUrl.includes('YOUR_') ||
-      (!databaseUrl.startsWith('postgres://') && !databaseUrl.startsWith('postgresql://'))
-    ) {
-      missingOrInvalid.push('DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://');
+    const instanceCheck = validateDatabaseInstance(databaseUrl);
+    if (!instanceCheck.valid) {
+      missingOrInvalid.push(
+        ...instanceCheck.errors,
+        'DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://'
+      );
+    } else if (instanceCheck.driftDetected) {
+      console.warn(`[CONFIG_DRIFT_WARNING] ${instanceCheck.warnings.join(' | ')}`);
     }
   } else {
     missingOrInvalid.push('DATABASE_URL is required in production mode (Cloud SQL PostgreSQL)');

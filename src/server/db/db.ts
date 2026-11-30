@@ -5,6 +5,11 @@ import path from 'path';
 import { generatePublicId, generateReferralCode, normalizeReferralCode } from '../utils/idGenerator';
 import { v4 as uuidv4 } from 'uuid';
 import { GENESIS_NODE_CAP, formatPublicNodeId } from '../../config/nodeConfig';
+import {
+  getDatabaseUrlFromEnv,
+  validateDatabaseInstance,
+  sanitizeDatabaseUrl,
+} from '../../config/databaseConfig';
 
 export interface QueryResult<T = any> {
   rows: T[];
@@ -76,12 +81,9 @@ export function getEffectiveDatabaseUrl(): string | undefined {
   if ((process.env.NODE_ENV || '').toLowerCase() === 'test' && process.env.PGLITE_DATA_DIR?.trim()) {
     return undefined;
   }
-  if (process.env.DATABASE_URL?.trim()) {
-    // Strip accidental surrounding quotes, whitespace, or pasted DATABASE_URL= prefix from Secret Manager
-    let cleaned = process.env.DATABASE_URL.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
-    cleaned = cleaned.replace(/^DATABASE_URL\s*=\s*/i, '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
-    cleaned = cleaned.replace(/^postgresql:\/\//i, 'postgresql://').replace(/^postgres:\/\//i, 'postgres://');
-    return cleaned;
+  const envDatabaseUrl = getDatabaseUrlFromEnv();
+  if (envDatabaseUrl) {
+    return envDatabaseUrl;
   }
   if (process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME) {
     const isUnix = process.env.SQL_HOST.startsWith('/');
@@ -182,6 +184,15 @@ export async function getDb(): Promise<DatabaseClient> {
             : sslModeParam === 'disable'
             ? false
             : { rejectUnauthorized: false };
+
+          if (process.env.DATABASE_URL?.trim()) {
+            const driftCheck = validateDatabaseInstance(databaseUrl);
+            if (driftCheck.driftDetected) {
+              console.warn(`[DB Drift Warning] ${driftCheck.warnings.join(' | ')}`);
+            } else {
+              console.log(`[DB Drift Check] Verified target Cloud SQL instance matches "${driftCheck.expectedInstance}" (${sanitizeDatabaseUrl(databaseUrl)}).`);
+            }
+          }
 
           console.log(
             `[DB Identity] Engine: PostgreSQL (Cloud SQL) | Mode: ${isUnixSocket ? 'unix_socket' : 'tcp'} | Host: ${safeHost} | Database: ${safeDbName} | SSL: ${preferredSsl ? 'enabled' : 'disabled'}`
@@ -589,6 +600,60 @@ export function getDbPoolStats(): { engine: 'pg' | 'pglite' | 'none'; totalCount
     return { engine: 'pglite' };
   }
   return { engine: 'none' };
+}
+
+/**
+ * Acquires a PostgreSQL session-level advisory lock on a dedicated PoolClient so
+ * multi-instance Cloud Run containers cannot execute the same settlement cycle concurrently.
+ * Always unlocks and releases the exact same PoolClient in finally.
+ * On single-process embedded PGlite, executes fn() directly.
+ */
+export async function withDistributedAdvisoryLock<T>(
+  lockKey: number,
+  fn: () => Promise<T>,
+  options?: { waitTimeoutMs?: number }
+): Promise<{ acquired: boolean; result?: T }> {
+  await getDb();
+  const pool = globalThis.__phivonexPool;
+  if (!pool) {
+    // Embedded single-process PGlite fallback: process-level mutexes handle serialization
+    const result = await fn();
+    return { acquired: true, result };
+  }
+
+  const waitTimeoutMs = Math.max(0, Number(options?.waitTimeoutMs ?? 0));
+  const deadline = Date.now() + waitTimeoutMs;
+  const client = await pool.connect();
+
+  try {
+    let acquired = false;
+    while (true) {
+      const res = await client.query<{ acquired: boolean }>(
+        `SELECT pg_try_advisory_lock($1::bigint) AS acquired`,
+        [lockKey]
+      );
+      acquired = Boolean(res.rows[0]?.acquired);
+      if (acquired || Date.now() >= deadline) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    if (!acquired) {
+      return { acquired: false };
+    }
+
+    try {
+      const result = await fn();
+      return { acquired: true, result };
+    } finally {
+      await client.query(`SELECT pg_advisory_unlock($1::bigint)`, [lockKey]).catch(() => {});
+    }
+  } finally {
+    try {
+      client.release();
+    } catch {}
+  }
 }
 
 export async function closeDb(): Promise<void> {

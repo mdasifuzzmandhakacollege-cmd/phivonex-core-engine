@@ -921,16 +921,28 @@ export async function getWalletSummary(userId: string, dbClient?: DatabaseClient
   const transfersRes = await db.query<{
     entry_type: LedgerEntryType;
     source_type: LedgerSourceType;
+    source_ref: string;
     description: string;
     amount: string | number;
   }>(
     `
-    SELECT entry_type, source_type, description, amount
+    SELECT entry_type, source_type, source_ref, description, amount
     FROM financial_ledger_entries
-    WHERE user_id = $1 AND status = 'SETTLED' AND (currency = 'USDT' OR currency = 'USD') AND source_type IN ('WALLET_TRANSFER', 'NODE_PURCHASE')
+    WHERE user_id = $1 AND status = 'SETTLED' AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '') AND source_type IN ('WALLET_TRANSFER', 'NODE_PURCHASE')
     `,
     [userId]
   );
+
+  const miningTransferRefs = new Set<string>();
+  for (const tr of transfersRes.rows) {
+    if (
+      tr.source_type === 'WALLET_TRANSFER' &&
+      tr.entry_type === 'DEBIT' &&
+      (tr.description || '').toLowerCase().includes('to mining')
+    ) {
+      miningTransferRefs.add(tr.source_ref);
+    }
+  }
 
   let nodeVaultCredits = 0;
   let nodeVaultDebits = 0;
@@ -940,8 +952,22 @@ export async function getWalletSummary(userId: string, dbClient?: DatabaseClient
     const desc = (tr.description || '').toLowerCase();
 
     if (tr.source_type === 'WALLET_TRANSFER') {
-      if (tr.entry_type === 'CREDIT' && (desc.includes('main') || desc.includes('transfer from'))) {
-        nodeVaultCredits += amt;
+      if (tr.entry_type === 'CREDIT') {
+        if (
+          desc.includes('from node purchase vault') ||
+          desc.includes('from node activation vault') ||
+          desc.includes('from node vault')
+        ) {
+          // Transfer OUT of Node Purchase Vault back to Main/Mining wallet
+          nodeVaultDebits += amt;
+        } else if (
+          !desc.includes('from node') &&
+          !miningTransferRefs.has(tr.source_ref) &&
+          (desc.includes('main') || desc.includes('transfer from') || desc.includes('from mining'))
+        ) {
+          // Transfer INTO Node Purchase Vault
+          nodeVaultCredits += amt;
+        }
       }
     } else if (tr.source_type === 'NODE_PURCHASE' && tr.entry_type === 'DEBIT') {
       nodeVaultDebits += amt;
@@ -1167,7 +1193,12 @@ export async function executeEcosystemWalletTransfer(
 
     // Check available balance in source vault inside the same locked transaction
     const walletSummary = await getWalletSummary(userId, trx);
-    const available = fromVault === 'MAIN_WALLET' ? walletSummary.mainWalletBalance : walletSummary.availableBalance;
+    const available =
+      fromVault === 'MAIN_WALLET'
+        ? walletSummary.mainWalletBalance
+        : fromVault === 'NODE_VAULT'
+          ? walletSummary.nodeVaultBalance
+          : walletSummary.mainWalletBalance;
     if (available < amount) {
       throw new Error(`INSUFFICIENT_BALANCE: Available balance of $${available.toFixed(2)} USDT is insufficient for $${amount.toFixed(2)} USDT transfer.`);
     }

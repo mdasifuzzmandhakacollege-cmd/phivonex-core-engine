@@ -337,35 +337,66 @@ export async function executeCoinToUsdtSwap(params: {
 
       const createdSwapRow = insertRes.rows[0];
 
-      // Atomically settle ACCRUED rewards into CLAIMED and mirror onto nodes.accrued_phivo / claimed_phivo
-      const claimedRes = await trx.query<{ node_id: string; amount: string | number }>(
-        `
-        UPDATE node_rewards
-        SET status = 'CLAIMED', claimed_at = $1
-        WHERE owner_user_id = $2 AND status = 'ACCRUED'
-        RETURNING node_id, amount
-        `,
-        [now, userId]
+      // Atomically settle only enough oldest ACCRUED mining rewards into CLAIMED to cover
+      // any shortfall beyond already-spendable non-accrued PHIVO (prevents partial swaps from over-claiming)
+      const spendableBeforeAccrued = Math.max(
+        0,
+        Number((currentBal.availableCoinBalance - currentBal.unclaimedAccruedPhivo).toFixed(8))
       );
+      const claimNeeded = Math.max(0, Number((coinAmount - spendableBeforeAccrued).toFixed(8)));
 
-      const claimedByNode = new Map<string, number>();
-      for (const r of claimedRes.rows) {
-        if (r.node_id) {
-          claimedByNode.set(r.node_id, (claimedByNode.get(r.node_id) || 0) + Number(r.amount || 0));
-        }
-      }
-      for (const [nodeId, claimedAmt] of claimedByNode.entries()) {
-        await trx.query(
+      if (claimNeeded > 0) {
+        const accruedRowsRes = await trx.query<{ id: string; node_id: string | null; amount: string | number }>(
           `
-          UPDATE nodes
-          SET
-            accrued_phivo = GREATEST(0.00000000, COALESCE(accrued_phivo, 0.00000000) - $1::numeric(20,8)),
-            claimed_phivo = COALESCE(claimed_phivo, 0.00000000) + $1::numeric(20,8),
-            updated_at = CURRENT_TIMESTAMP
-          WHERE id = $2
+          SELECT id, node_id, amount
+          FROM node_rewards
+          WHERE owner_user_id = $1 AND status = 'ACCRUED'
+          ORDER BY accrued_at ASC, created_at ASC, id ASC
+          FOR UPDATE
           `,
-          [claimedAmt.toFixed(8), nodeId]
+          [userId]
         );
+
+        let cumulativeClaimed = 0;
+        const rewardIdsToClaim: string[] = [];
+        const claimedByNode = new Map<string, number>();
+
+        for (const r of accruedRowsRes.rows) {
+          if (cumulativeClaimed + 1e-8 >= claimNeeded) {
+            break;
+          }
+          const amt = Number(r.amount || 0);
+          rewardIdsToClaim.push(r.id);
+          cumulativeClaimed += amt;
+          if (r.node_id) {
+            claimedByNode.set(r.node_id, (claimedByNode.get(r.node_id) || 0) + amt);
+          }
+        }
+
+        if (rewardIdsToClaim.length > 0) {
+          await trx.query(
+            `
+            UPDATE node_rewards
+            SET status = 'CLAIMED', claimed_at = $1
+            WHERE id = ANY($2::uuid[])
+            `,
+            [now, rewardIdsToClaim]
+          );
+
+          for (const [nodeId, claimedAmt] of claimedByNode.entries()) {
+            await trx.query(
+              `
+              UPDATE nodes
+              SET
+                accrued_phivo = GREATEST(0.00000000, COALESCE(accrued_phivo, 0.00000000) - $1::numeric(20,8)),
+                claimed_phivo = COALESCE(claimed_phivo, 0.00000000) + $1::numeric(20,8),
+                updated_at = CURRENT_TIMESTAMP
+              WHERE id = $2
+              `,
+              [claimedAmt.toFixed(8), nodeId]
+            );
+          }
+        }
       }
 
       // Credit internal USDT financial ledger balance atomically inside the same transaction

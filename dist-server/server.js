@@ -165,6 +165,166 @@ var init_nodeConfig = __esm({
   }
 });
 
+// src/config/databaseConfig.ts
+function sanitizeDatabaseUrl(input) {
+  if (!input) return "";
+  return String(input).replace(/(postgres(?:ql)?:\/\/[^:]+:)[^@]+(@)/gi, "$1***$2").replace(/(password\s*=\s*)(['"]?)[^\s;'"\\]+\2/gi, "$1***").replace(/([?&](?:password|secret|token|apiKey)=)[^&]+/gi, "$1***");
+}
+function getDatabaseUrlFromEnv() {
+  const raw = process.env.DATABASE_URL;
+  if (!raw || !raw.trim()) {
+    return void 0;
+  }
+  let cleaned = raw.trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+  cleaned = cleaned.replace(/^DATABASE_URL\s*=\s*/i, "").trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+  cleaned = cleaned.replace(/^postgresql:\/\//i, "postgresql://").replace(/^postgres:\/\//i, "postgres://");
+  return cleaned || void 0;
+}
+function extractCloudSqlInstance(parsedUrl, rawUrl) {
+  const socketHostParam = (parsedUrl?.searchParams.get("host") || "").trim();
+  const isUnixSocket = Boolean(
+    socketHostParam.startsWith("/") || rawUrl.includes("/cloudsql/") || rawUrl.includes("host=/") || rawUrl.includes("host=%2F") || rawUrl.startsWith("/")
+  );
+  if (isUnixSocket) {
+    const rawSocket = socketHostParam || rawUrl.match(/\/(?:app\/)?cloudsql\/([^?&\s]+)/i)?.[0] || "/cloudsql/unknown";
+    const lastSegment = rawSocket.split("/").filter(Boolean).pop() || rawSocket;
+    const colonParts = lastSegment.split(":");
+    const instanceName = colonParts.length >= 3 ? colonParts[colonParts.length - 1] : lastSegment;
+    return {
+      hostMode: "unix_socket",
+      host: rawSocket,
+      port: null,
+      detectedInstance: instanceName || null
+    };
+  }
+  if (parsedUrl?.hostname) {
+    const parsedPort = parsedUrl.port ? Number(parsedUrl.port) : 5432;
+    return {
+      hostMode: "tcp",
+      host: parsedUrl.hostname,
+      port: Number.isFinite(parsedPort) ? parsedPort : 5432,
+      detectedInstance: parsedUrl.hostname
+    };
+  }
+  return {
+    hostMode: "unknown",
+    host: null,
+    port: null,
+    detectedInstance: null
+  };
+}
+function validateDatabaseInstance(databaseUrlInput, options = {}) {
+  const expectedInstance = (options.expectedInstance || process.env.EXPECTED_CLOUD_SQL_INSTANCE || EXPECTED_CLOUD_SQL_INSTANCE).trim() || EXPECTED_CLOUD_SQL_INSTANCE;
+  const strict = options.strict ?? process.env.ENFORCE_DB_INSTANCE_MATCH === "true";
+  const normalizedUrl = (databaseUrlInput !== void 0 ? databaseUrlInput : getDatabaseUrlFromEnv())?.trim() || "";
+  const maskedUrl = normalizedUrl ? sanitizeDatabaseUrl(normalizedUrl) : "(unset)";
+  const errors = [];
+  const warnings = [];
+  if (!normalizedUrl) {
+    errors.push("DATABASE_URL is missing or empty in environment.");
+    const result2 = {
+      valid: false,
+      hasDatabaseUrl: false,
+      instanceMatched: false,
+      driftDetected: true,
+      expectedInstance,
+      detectedInstance: null,
+      hostMode: "unknown",
+      host: null,
+      port: null,
+      databaseName: null,
+      sslMode: null,
+      maskedUrl,
+      errors,
+      warnings
+    };
+    if (strict) {
+      throw new DatabaseConfigDriftError(
+        `[DatabaseConfig] DATABASE_URL is missing in environment (expected instance: ${expectedInstance}).`,
+        "MISSING_DATABASE_URL",
+        result2
+      );
+    }
+    return result2;
+  }
+  const lowerUrl = normalizedUrl.toLowerCase();
+  if (lowerUrl.includes("placeholder") || normalizedUrl.includes("YOUR_")) {
+    errors.push("DATABASE_URL contains placeholder template tokens.");
+  }
+  if (!lowerUrl.startsWith("postgresql://") && !lowerUrl.startsWith("postgres://")) {
+    errors.push("DATABASE_URL must use a valid postgresql:// or postgres:// scheme.");
+  }
+  let parsedUrl = null;
+  try {
+    parsedUrl = new URL(normalizedUrl);
+  } catch {
+    if (normalizedUrl.includes("@/") && (normalizedUrl.includes("/cloudsql/") || normalizedUrl.includes("host=/") || normalizedUrl.includes("host=%2F"))) {
+      try {
+        parsedUrl = new URL(normalizedUrl.replace("@/", "@unix-socket/"));
+      } catch {
+        parsedUrl = null;
+      }
+    }
+  }
+  if (!parsedUrl && errors.length === 0) {
+    errors.push(`DATABASE_URL could not be parsed as a valid URL (${maskedUrl}).`);
+  }
+  const { hostMode, host, port, detectedInstance } = extractCloudSqlInstance(parsedUrl, normalizedUrl);
+  const databaseName = (parsedUrl?.pathname ? parsedUrl.pathname.replace(/^\//, "") : "") || null;
+  const sslMode = (parsedUrl?.searchParams.get("sslmode") || "").trim().toLowerCase() || null;
+  const expectedLower = expectedInstance.toLowerCase();
+  const normalizedTarget = `${host || ""} ${detectedInstance || ""} ${maskedUrl}`.toLowerCase();
+  const instanceMatched = errors.length === 0 && normalizedTarget.includes(expectedLower);
+  const driftDetected = !instanceMatched;
+  if (driftDetected) {
+    const driftMsg = `Connection drift detected: DATABASE_URL (${maskedUrl}, detected="${detectedInstance || "unknown"}") does not match expected Cloud SQL instance "${expectedInstance}".`;
+    if (strict) {
+      errors.push(driftMsg);
+    } else {
+      warnings.push(driftMsg);
+    }
+  }
+  const result = {
+    valid: errors.length === 0,
+    hasDatabaseUrl: true,
+    instanceMatched,
+    driftDetected,
+    expectedInstance,
+    detectedInstance,
+    hostMode,
+    host,
+    port,
+    databaseName,
+    sslMode,
+    maskedUrl,
+    errors,
+    warnings
+  };
+  if (strict && !result.valid) {
+    const code = errors.some((e) => e.includes("Connection drift")) ? "DATABASE_INSTANCE_DRIFT" : "INVALID_DATABASE_URL";
+    throw new DatabaseConfigDriftError(
+      `[DatabaseConfig] ${errors.join(" ")}`,
+      code,
+      result
+    );
+  }
+  return result;
+}
+var EXPECTED_CLOUD_SQL_INSTANCE, DatabaseConfigDriftError;
+var init_databaseConfig = __esm({
+  "src/config/databaseConfig.ts"() {
+    EXPECTED_CLOUD_SQL_INSTANCE = "ai-studio-phivonex-fed0bbbd";
+    DatabaseConfigDriftError = class extends Error {
+      constructor(message, code, validation) {
+        super(message);
+        this.name = "DatabaseConfigDriftError";
+        this.code = code;
+        this.validation = validation;
+      }
+    };
+  }
+});
+
 // firebase-applet-config.json
 var firebase_applet_config_default;
 var init_firebase_applet_config = __esm({
@@ -1921,7 +2081,15 @@ async function withTradingYieldSettlementLock(fn) {
   tradingYieldSettlementLock = prev.then(() => next);
   try {
     await prev;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      TRADING_YIELD_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12e3 }
+    );
+    if (!acquired) {
+      throw new Error("TRADING_YIELD_LOCK_BUSY: Another container is currently settling Quantum Alpha yield.");
+    }
+    return result;
   } finally {
     release();
   }
@@ -2473,7 +2641,7 @@ function startTradingYieldScheduler() {
   }
   console.log("[TradingYieldScheduler] PHIVONEX QUANTUM ALPHA\u2122 5-Day Mon\u2013Fri yield scheduler initialized.");
 }
-var tradingYieldSettlementLock, UTC_DAY_NAMES, schedulerStarted, schedulerIntervalHandle;
+var TRADING_YIELD_ADVISORY_LOCK_KEY, tradingYieldSettlementLock, UTC_DAY_NAMES, schedulerStarted, schedulerIntervalHandle;
 var init_tradingYieldEpochService = __esm({
   "src/server/services/tradingYieldEpochService.ts"() {
     init_db();
@@ -2481,6 +2649,7 @@ var init_tradingYieldEpochService = __esm({
     init_tradingPoolService();
     init_unilevelConfigService();
     init_unilevelYieldEventService();
+    TRADING_YIELD_ADVISORY_LOCK_KEY = 71001003;
     tradingYieldSettlementLock = Promise.resolve();
     UTC_DAY_NAMES = [
       "SUNDAY",
@@ -3053,7 +3222,15 @@ async function withUnilevelBatchLock(fn) {
   unilevelBatchLock = prev.then(() => next);
   try {
     await prev;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      UNILEVEL_BATCH_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12e3 }
+    );
+    if (!acquired) {
+      throw new Error("UNILEVEL_BATCH_LOCK_BUSY: Another container is currently processing Unilevel yield events.");
+    }
+    return result;
   } finally {
     release();
   }
@@ -3856,7 +4033,7 @@ function startUnilevelRoyaltyScheduler() {
     "[UnilevelRoyaltyScheduler] 16-Generation Unilevel ROI-on-ROI outbox processor initialized."
   );
 }
-var unilevelBatchLock, MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED, unilevelRoyaltySchedulerStarted, unilevelRoyaltyIntervalHandle;
+var UNILEVEL_BATCH_ADVISORY_LOCK_KEY, unilevelBatchLock, MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED, unilevelRoyaltySchedulerStarted, unilevelRoyaltyIntervalHandle;
 var init_roiGenerationService = __esm({
   "src/server/services/roiGenerationService.ts"() {
     init_db();
@@ -3865,6 +4042,7 @@ var init_roiGenerationService = __esm({
     init_tradingYieldEpochService();
     init_economicService();
     init_unilevelConfigService();
+    UNILEVEL_BATCH_ADVISORY_LOCK_KEY = 71001002;
     unilevelBatchLock = Promise.resolve();
     MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED = 4000000000n;
     unilevelRoyaltySchedulerStarted = false;
@@ -5596,33 +5774,59 @@ async function executeCoinToUsdtSwap(params) {
         ]
       );
       const createdSwapRow = insertRes.rows[0];
-      const claimedRes = await trx.query(
-        `
-        UPDATE node_rewards
-        SET status = 'CLAIMED', claimed_at = $1
-        WHERE owner_user_id = $2 AND status = 'ACCRUED'
-        RETURNING node_id, amount
-        `,
-        [now, userId]
+      const spendableBeforeAccrued = Math.max(
+        0,
+        Number((currentBal.availableCoinBalance - currentBal.unclaimedAccruedPhivo).toFixed(8))
       );
-      const claimedByNode = /* @__PURE__ */ new Map();
-      for (const r of claimedRes.rows) {
-        if (r.node_id) {
-          claimedByNode.set(r.node_id, (claimedByNode.get(r.node_id) || 0) + Number(r.amount || 0));
-        }
-      }
-      for (const [nodeId, claimedAmt] of claimedByNode.entries()) {
-        await trx.query(
+      const claimNeeded = Math.max(0, Number((coinAmount - spendableBeforeAccrued).toFixed(8)));
+      if (claimNeeded > 0) {
+        const accruedRowsRes = await trx.query(
           `
-          UPDATE nodes
-          SET
-            accrued_phivo = GREATEST(0.00000000, COALESCE(accrued_phivo, 0.00000000) - $1::numeric(20,8)),
-            claimed_phivo = COALESCE(claimed_phivo, 0.00000000) + $1::numeric(20,8),
-            updated_at = CURRENT_TIMESTAMP
-          WHERE id = $2
+          SELECT id, node_id, amount
+          FROM node_rewards
+          WHERE owner_user_id = $1 AND status = 'ACCRUED'
+          ORDER BY accrued_at ASC, created_at ASC, id ASC
+          FOR UPDATE
           `,
-          [claimedAmt.toFixed(8), nodeId]
+          [userId]
         );
+        let cumulativeClaimed = 0;
+        const rewardIdsToClaim = [];
+        const claimedByNode = /* @__PURE__ */ new Map();
+        for (const r of accruedRowsRes.rows) {
+          if (cumulativeClaimed + 1e-8 >= claimNeeded) {
+            break;
+          }
+          const amt = Number(r.amount || 0);
+          rewardIdsToClaim.push(r.id);
+          cumulativeClaimed += amt;
+          if (r.node_id) {
+            claimedByNode.set(r.node_id, (claimedByNode.get(r.node_id) || 0) + amt);
+          }
+        }
+        if (rewardIdsToClaim.length > 0) {
+          await trx.query(
+            `
+            UPDATE node_rewards
+            SET status = 'CLAIMED', claimed_at = $1
+            WHERE id = ANY($2::uuid[])
+            `,
+            [now, rewardIdsToClaim]
+          );
+          for (const [nodeId, claimedAmt] of claimedByNode.entries()) {
+            await trx.query(
+              `
+              UPDATE nodes
+              SET
+                accrued_phivo = GREATEST(0.00000000, COALESCE(accrued_phivo, 0.00000000) - $1::numeric(20,8)),
+                claimed_phivo = COALESCE(claimed_phivo, 0.00000000) + $1::numeric(20,8),
+                updated_at = CURRENT_TIMESTAMP
+              WHERE id = $2
+              `,
+              [claimedAmt.toFixed(8), nodeId]
+            );
+          }
+        }
       }
       await postLedgerCredit({
         userId,
@@ -10398,7 +10602,21 @@ async function getUserMainUsdtBalanceExact(userId, dbClient) {
         GREATEST(
           0,
           COALESCE(SUM(CASE
-            WHEN source_type = 'WALLET_TRANSFER' AND entry_type = 'CREDIT' AND (LOWER(description) LIKE '%main%' OR LOWER(description) LIKE '%transfer from%') THEN amount
+            WHEN source_type = 'WALLET_TRANSFER' AND entry_type = 'CREDIT'
+              AND (LOWER(description) LIKE '%from node purchase vault%' OR LOWER(description) LIKE '%from node activation vault%' OR LOWER(description) LIKE '%from node vault%')
+              THEN -amount
+            WHEN source_type = 'WALLET_TRANSFER' AND entry_type = 'CREDIT'
+              AND LOWER(description) NOT LIKE '%from node%'
+              AND (LOWER(description) LIKE '%main%' OR LOWER(description) LIKE '%transfer from%' OR LOWER(description) LIKE '%from mining%')
+              AND NOT EXISTS (
+                SELECT 1 FROM financial_ledger_entries deb
+                WHERE deb.user_id = financial_ledger_entries.user_id
+                  AND deb.source_type = 'WALLET_TRANSFER'
+                  AND deb.source_ref = financial_ledger_entries.source_ref
+                  AND deb.entry_type = 'DEBIT'
+                  AND LOWER(deb.description) LIKE '%to mining%'
+              )
+              THEN amount
             WHEN source_type = 'NODE_PURCHASE' AND entry_type = 'DEBIT' THEN -amount
             ELSE 0
           END), 0)
@@ -11192,6 +11410,7 @@ async function verifyUserLedgerReconciliation(clientOrUserId, maybeUserIdOrClien
     SELECT
       entry_type,
       source_type,
+      source_ref,
       description,
       amount::numeric(20,8)::text AS amount
     FROM financial_ledger_entries
@@ -11202,6 +11421,12 @@ async function verifyUserLedgerReconciliation(clientOrUserId, maybeUserIdOrClien
     `,
     [userId]
   );
+  const miningTransferRefs = /* @__PURE__ */ new Set();
+  for (const r of entriesRes.rows) {
+    if (r.source_type === "WALLET_TRANSFER" && r.entry_type === "DEBIT" && (r.description || "").toLowerCase().includes("to mining") && r.source_ref) {
+      miningTransferRefs.add(r.source_ref);
+    }
+  }
   let totalSettledCreditsScaled = 0n;
   let totalSettledDebitsScaled = 0n;
   let nodeVaultCreditsScaled = 0n;
@@ -11211,14 +11436,18 @@ async function verifyUserLedgerReconciliation(clientOrUserId, maybeUserIdOrClien
   for (const row of entriesRes.rows) {
     const amtScaled = parseAmountToScaledBigInt(row.amount || "0");
     const desc = (row.description || "").toLowerCase();
-    const isNodeVaultCreditLeg = row.source_type === "WALLET_TRANSFER" && row.entry_type === "CREDIT" && (desc.includes("main") || desc.includes("transfer from"));
-    const isNodeVaultSpendLeg = row.source_type === "NODE_PURCHASE" && row.entry_type === "DEBIT";
+    const isNodeVaultOutTransferLeg = row.source_type === "WALLET_TRANSFER" && row.entry_type === "CREDIT" && (desc.includes("from node purchase vault") || desc.includes("from node activation vault") || desc.includes("from node vault"));
+    const isNodeVaultCreditLeg = row.source_type === "WALLET_TRANSFER" && row.entry_type === "CREDIT" && !isNodeVaultOutTransferLeg && !desc.includes("from node") && !(row.source_ref && miningTransferRefs.has(row.source_ref)) && (desc.includes("main") || desc.includes("transfer from") || desc.includes("from mining"));
+    const isNodeVaultSpendLeg = row.source_type === "NODE_PURCHASE" && row.entry_type === "DEBIT" || isNodeVaultOutTransferLeg;
     if (row.entry_type === "CREDIT") {
       totalSettledCreditsScaled += amtScaled;
       if (isNodeVaultCreditLeg) {
         nodeVaultCreditsScaled += amtScaled;
       } else {
         mainWalletCreditsScaled += amtScaled;
+      }
+      if (isNodeVaultOutTransferLeg) {
+        nodeVaultSpendsScaled += amtScaled;
       }
     } else if (row.entry_type === "DEBIT") {
       totalSettledDebitsScaled += amtScaled;
@@ -11282,6 +11511,58 @@ async function verifyAllUsersLedgerReconciliation(limit = 500) {
     `,
     [safeLimit]
   );
+  const userIds = usersRes.rows.map((r) => r.id);
+  if (userIds.length > 0) {
+    const unsyncedRes = await db.query(
+      `
+      SELECT DISTINCT src.user_id
+      FROM (
+        SELECT sponsor_user_id AS user_id FROM referral_commissions rc
+        WHERE NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'REFERRAL_COMMISSION' AND fle.source_id = rc.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT user_id FROM binary_matching_settlements ms
+        WHERE ms.total_bonus_usd > 0 AND NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'MATCHING_BONUS' AND fle.source_id = ms.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT user_id FROM promotion_bonuses pb
+        WHERE NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'PROMOTION_BONUS' AND fle.source_id = pb.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT owner_user_id AS user_id FROM node_rewards nr
+        WHERE NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'NODE_REWARD' AND fle.source_id = nr.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT user_id FROM blockchain_deposits bd
+        WHERE bd.status IN ('CREDITED', 'CONFIRMED', 'SWEPT') AND NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'BLOCKCHAIN_DEPOSIT' AND fle.source_id = bd.id AND fle.entry_type = 'CREDIT')
+      ) src
+      WHERE src.user_id = ANY($1::uuid[])
+      `,
+      [userIds]
+    );
+    for (const row of unsyncedRes.rows) {
+      await syncUserLedger(row.user_id, db);
+    }
+  }
+  const allEntriesRes = userIds.length === 0 ? { rows: [] } : await db.query(
+    `
+        SELECT
+          user_id,
+          entry_type,
+          source_type,
+          source_ref,
+          description,
+          amount::numeric(20,8)::text AS amount
+        FROM financial_ledger_entries
+        WHERE user_id = ANY($1::uuid[])
+          AND (status = 'SETTLED' OR status IS NULL)
+          AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '')
+        ORDER BY created_at ASC, id ASC
+        `,
+    [userIds]
+  );
+  const entriesByUser = /* @__PURE__ */ new Map();
+  for (const row of allEntriesRes.rows) {
+    const list = entriesByUser.get(row.user_id);
+    if (list) list.push(row);
+    else entriesByUser.set(row.user_id, [row]);
+  }
   let totalCreditsScaled = 0n;
   let totalDebitsScaled = 0n;
   let totalNetLedgerScaled = 0n;
@@ -11291,16 +11572,89 @@ async function verifyAllUsersLedgerReconciliation(limit = 500) {
   let totalDiscrepancyScaled = 0n;
   const auditedUsers = [];
   const discrepancies = [];
-  for (const row of usersRes.rows) {
-    const rec = await verifyUserLedgerReconciliation(db, row.id);
+  const verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+  for (const uid of userIds) {
+    const userRows = entriesByUser.get(uid) || [];
+    const miningTransferRefs = /* @__PURE__ */ new Set();
+    for (const r of userRows) {
+      if (r.source_type === "WALLET_TRANSFER" && r.entry_type === "DEBIT" && (r.description || "").toLowerCase().includes("to mining") && r.source_ref) {
+        miningTransferRefs.add(r.source_ref);
+      }
+    }
+    let userCreditsScaled = 0n;
+    let userDebitsScaled = 0n;
+    let nodeVaultCreditsScaled = 0n;
+    let nodeVaultSpendsScaled = 0n;
+    let mainWalletCreditsScaled = 0n;
+    let mainWalletDebitsScaled = 0n;
+    for (const row of userRows) {
+      const amtScaled = parseAmountToScaledBigInt(row.amount || "0");
+      const desc = (row.description || "").toLowerCase();
+      const isNodeVaultOutTransferLeg = row.source_type === "WALLET_TRANSFER" && row.entry_type === "CREDIT" && (desc.includes("from node purchase vault") || desc.includes("from node activation vault") || desc.includes("from node vault"));
+      const isNodeVaultCreditLeg = row.source_type === "WALLET_TRANSFER" && row.entry_type === "CREDIT" && !isNodeVaultOutTransferLeg && !desc.includes("from node") && !(row.source_ref && miningTransferRefs.has(row.source_ref)) && (desc.includes("main") || desc.includes("transfer from") || desc.includes("from mining"));
+      const isNodeVaultSpendLeg = row.source_type === "NODE_PURCHASE" && row.entry_type === "DEBIT" || isNodeVaultOutTransferLeg;
+      if (row.entry_type === "CREDIT") {
+        userCreditsScaled += amtScaled;
+        if (isNodeVaultCreditLeg) {
+          nodeVaultCreditsScaled += amtScaled;
+        } else {
+          mainWalletCreditsScaled += amtScaled;
+        }
+        if (isNodeVaultOutTransferLeg) {
+          nodeVaultSpendsScaled += amtScaled;
+        }
+      } else if (row.entry_type === "DEBIT") {
+        userDebitsScaled += amtScaled;
+        if (isNodeVaultSpendLeg) {
+          nodeVaultSpendsScaled += amtScaled;
+        } else {
+          mainWalletDebitsScaled += amtScaled;
+        }
+      } else if (row.entry_type === "REVERSAL") {
+        if (row.source_type === "WITHDRAWAL") {
+          userCreditsScaled += amtScaled;
+          mainWalletCreditsScaled += amtScaled;
+        } else {
+          userDebitsScaled += amtScaled;
+          mainWalletDebitsScaled += amtScaled;
+        }
+      }
+    }
+    const mainFundedNodeSpendScaled = nodeVaultSpendsScaled > nodeVaultCreditsScaled ? nodeVaultSpendsScaled - nodeVaultCreditsScaled : 0n;
+    mainWalletDebitsScaled += mainFundedNodeSpendScaled;
+    const netLedgerBalanceScaled = userCreditsScaled - userDebitsScaled;
+    const clampedNodeVaultNetScaled = nodeVaultCreditsScaled > nodeVaultSpendsScaled ? nodeVaultCreditsScaled - nodeVaultSpendsScaled : 0n;
+    const mainWalletNetLedgerScaled = netLedgerBalanceScaled - clampedNodeVaultNetScaled;
+    const walletBalanceScaled = netLedgerBalanceScaled > 0n ? netLedgerBalanceScaled : 0n;
+    const nodeVaultBalanceScaled = clampedNodeVaultNetScaled;
+    const mainUsdtWalletBalanceScaled = walletBalanceScaled > nodeVaultBalanceScaled ? walletBalanceScaled - nodeVaultBalanceScaled : 0n;
+    const discrepancyScaled = walletBalanceScaled - netLedgerBalanceScaled;
+    const mainWalletDiscrepancyScaled = mainUsdtWalletBalanceScaled - mainWalletNetLedgerScaled;
+    const rec = {
+      userId: uid,
+      totalSettledCredits: formatScaledBigInt(userCreditsScaled),
+      totalSettledDebits: formatScaledBigInt(userDebitsScaled),
+      netLedgerBalance: formatScaledBigInt(netLedgerBalanceScaled),
+      walletBalance: formatScaledBigInt(walletBalanceScaled),
+      mainUsdtWalletBalance: formatScaledBigInt(mainUsdtWalletBalanceScaled),
+      nodeVaultBalance: formatScaledBigInt(nodeVaultBalanceScaled),
+      mainWalletSettledCredits: formatScaledBigInt(mainWalletCreditsScaled),
+      mainWalletSettledDebits: formatScaledBigInt(mainWalletDebitsScaled),
+      mainWalletNetLedgerBalance: formatScaledBigInt(mainWalletNetLedgerScaled),
+      discrepancyUsd: formatScaledBigInt(discrepancyScaled),
+      mainWalletDiscrepancyUsd: formatScaledBigInt(mainWalletDiscrepancyScaled),
+      isBalanced: discrepancyScaled === 0n && mainWalletDiscrepancyScaled === 0n,
+      settledEntryCount: userRows.length,
+      verifiedAt
+    };
     auditedUsers.push(rec);
-    totalCreditsScaled += parseAmountToScaledBigInt(rec.totalSettledCredits);
-    totalDebitsScaled += parseAmountToScaledBigInt(rec.totalSettledDebits);
-    totalNetLedgerScaled += parseAmountToScaledBigInt(rec.netLedgerBalance);
-    totalWalletScaled += parseAmountToScaledBigInt(rec.walletBalance);
-    totalMainWalletScaled += parseAmountToScaledBigInt(rec.mainUsdtWalletBalance);
-    totalNodeVaultScaled += parseAmountToScaledBigInt(rec.nodeVaultBalance);
-    totalDiscrepancyScaled += parseAmountToScaledBigInt(rec.discrepancyUsd);
+    totalCreditsScaled += userCreditsScaled;
+    totalDebitsScaled += userDebitsScaled;
+    totalNetLedgerScaled += netLedgerBalanceScaled;
+    totalWalletScaled += walletBalanceScaled;
+    totalMainWalletScaled += mainUsdtWalletBalanceScaled;
+    totalNodeVaultScaled += nodeVaultBalanceScaled;
+    totalDiscrepancyScaled += discrepancyScaled;
     if (!rec.isBalanced) {
       discrepancies.push(rec);
     }
@@ -11319,7 +11673,7 @@ async function verifyAllUsersLedgerReconciliation(limit = 500) {
     isSystemBalanced: discrepancies.length === 0 && totalDiscrepancyScaled === 0n,
     discrepancies,
     auditedUsers,
-    verifiedAt: (/* @__PURE__ */ new Date()).toISOString()
+    verifiedAt
   };
 }
 async function getUserUnifiedStatement(params) {
@@ -12044,20 +12398,30 @@ async function getWalletSummary(userId, dbClient) {
   const ledgerBalance = Math.max(0, Number(balRes.rows[0]?.available_balance || 0));
   const transfersRes = await db.query(
     `
-    SELECT entry_type, source_type, description, amount
+    SELECT entry_type, source_type, source_ref, description, amount
     FROM financial_ledger_entries
-    WHERE user_id = $1 AND status = 'SETTLED' AND (currency = 'USDT' OR currency = 'USD') AND source_type IN ('WALLET_TRANSFER', 'NODE_PURCHASE')
+    WHERE user_id = $1 AND status = 'SETTLED' AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '') AND source_type IN ('WALLET_TRANSFER', 'NODE_PURCHASE')
     `,
     [userId]
   );
+  const miningTransferRefs = /* @__PURE__ */ new Set();
+  for (const tr of transfersRes.rows) {
+    if (tr.source_type === "WALLET_TRANSFER" && tr.entry_type === "DEBIT" && (tr.description || "").toLowerCase().includes("to mining")) {
+      miningTransferRefs.add(tr.source_ref);
+    }
+  }
   let nodeVaultCredits = 0;
   let nodeVaultDebits = 0;
   for (const tr of transfersRes.rows) {
     const amt = Number(tr.amount);
     const desc = (tr.description || "").toLowerCase();
     if (tr.source_type === "WALLET_TRANSFER") {
-      if (tr.entry_type === "CREDIT" && (desc.includes("main") || desc.includes("transfer from"))) {
-        nodeVaultCredits += amt;
+      if (tr.entry_type === "CREDIT") {
+        if (desc.includes("from node purchase vault") || desc.includes("from node activation vault") || desc.includes("from node vault")) {
+          nodeVaultDebits += amt;
+        } else if (!desc.includes("from node") && !miningTransferRefs.has(tr.source_ref) && (desc.includes("main") || desc.includes("transfer from") || desc.includes("from mining"))) {
+          nodeVaultCredits += amt;
+        }
       }
     } else if (tr.source_type === "NODE_PURCHASE" && tr.entry_type === "DEBIT") {
       nodeVaultDebits += amt;
@@ -12216,7 +12580,7 @@ async function executeEcosystemWalletTransfer(userId, fromVault, toVault, amount
   return await db.transaction(async (trx) => {
     await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
     const walletSummary = await getWalletSummary(userId, trx);
-    const available = fromVault === "MAIN_WALLET" ? walletSummary.mainWalletBalance : walletSummary.availableBalance;
+    const available = fromVault === "MAIN_WALLET" ? walletSummary.mainWalletBalance : fromVault === "NODE_VAULT" ? walletSummary.nodeVaultBalance : walletSummary.mainWalletBalance;
     if (available < amount) {
       throw new Error(`INSUFFICIENT_BALANCE: Available balance of $${available.toFixed(2)} USDT is insufficient for $${amount.toFixed(2)} USDT transfer.`);
     }
@@ -14162,7 +14526,8 @@ __export(db_exports, {
   getDbPoolStats: () => getDbPoolStats,
   getEffectiveDatabaseUrl: () => getEffectiveDatabaseUrl,
   isTransientDbConnectionError: () => isTransientDbConnectionError,
-  sanitizeDbErrorMessage: () => sanitizeDbErrorMessage
+  sanitizeDbErrorMessage: () => sanitizeDbErrorMessage,
+  withDistributedAdvisoryLock: () => withDistributedAdvisoryLock
 });
 import { PGlite } from "@electric-sql/pglite";
 import { Pool } from "pg";
@@ -14190,11 +14555,9 @@ function getEffectiveDatabaseUrl() {
   if ((process.env.NODE_ENV || "").toLowerCase() === "test" && process.env.PGLITE_DATA_DIR?.trim()) {
     return void 0;
   }
-  if (process.env.DATABASE_URL?.trim()) {
-    let cleaned = process.env.DATABASE_URL.trim().replace(/^(['"])(.*)\1$/, "$2").trim();
-    cleaned = cleaned.replace(/^DATABASE_URL\s*=\s*/i, "").trim().replace(/^(['"])(.*)\1$/, "$2").trim();
-    cleaned = cleaned.replace(/^postgresql:\/\//i, "postgresql://").replace(/^postgres:\/\//i, "postgres://");
-    return cleaned;
+  const envDatabaseUrl = getDatabaseUrlFromEnv();
+  if (envDatabaseUrl) {
+    return envDatabaseUrl;
   }
   if (process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME) {
     const isUnix = process.env.SQL_HOST.startsWith("/");
@@ -14268,6 +14631,14 @@ async function getDb() {
             safeHost = "custom-tcp-host";
           }
           const preferredSsl = isUnixSocket ? false : sslModeParam === "disable" ? false : { rejectUnauthorized: false };
+          if (process.env.DATABASE_URL?.trim()) {
+            const driftCheck = validateDatabaseInstance(databaseUrl);
+            if (driftCheck.driftDetected) {
+              console.warn(`[DB Drift Warning] ${driftCheck.warnings.join(" | ")}`);
+            } else {
+              console.log(`[DB Drift Check] Verified target Cloud SQL instance matches "${driftCheck.expectedInstance}" (${sanitizeDatabaseUrl(databaseUrl)}).`);
+            }
+          }
           console.log(
             `[DB Identity] Engine: PostgreSQL (Cloud SQL) | Mode: ${isUnixSocket ? "unix_socket" : "tcp"} | Host: ${safeHost} | Database: ${safeDbName} | SSL: ${preferredSsl ? "enabled" : "disabled"}`
           );
@@ -14639,6 +15010,46 @@ function getDbPoolStats() {
     return { engine: "pglite" };
   }
   return { engine: "none" };
+}
+async function withDistributedAdvisoryLock(lockKey, fn, options) {
+  await getDb();
+  const pool = globalThis.__phivonexPool;
+  if (!pool) {
+    const result = await fn();
+    return { acquired: true, result };
+  }
+  const waitTimeoutMs = Math.max(0, Number(options?.waitTimeoutMs ?? 0));
+  const deadline = Date.now() + waitTimeoutMs;
+  const client = await pool.connect();
+  try {
+    let acquired = false;
+    while (true) {
+      const res = await client.query(
+        `SELECT pg_try_advisory_lock($1::bigint) AS acquired`,
+        [lockKey]
+      );
+      acquired = Boolean(res.rows[0]?.acquired);
+      if (acquired || Date.now() >= deadline) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    if (!acquired) {
+      return { acquired: false };
+    }
+    try {
+      const result = await fn();
+      return { acquired: true, result };
+    } finally {
+      await client.query(`SELECT pg_advisory_unlock($1::bigint)`, [lockKey]).catch(() => {
+      });
+    }
+  } finally {
+    try {
+      client.release();
+    } catch {
+    }
+  }
 }
 async function closeDb() {
   if (globalThis.__phivonexPool) {
@@ -16314,6 +16725,7 @@ var init_db = __esm({
   "src/server/db/db.ts"() {
     init_idGenerator();
     init_nodeConfig();
+    init_databaseConfig();
   }
 });
 
@@ -16721,592 +17133,6 @@ var init_authMiddleware = __esm({
   }
 });
 
-// src/server/services/promotionalService.ts
-var promotionalService_exports = {};
-__export(promotionalService_exports, {
-  claimAndPayPromotionalOffer: () => claimAndPayPromotionalOffer,
-  createPromotionalBanner: () => createPromotionalBanner,
-  createPromotionalOffer: () => createPromotionalOffer,
-  deletePromotionalBanner: () => deletePromotionalBanner,
-  deletePromotionalOffer: () => deletePromotionalOffer,
-  getLeaderboard: () => getLeaderboard,
-  getLeaderboardSettings: () => getLeaderboardSettings,
-  getPerformancePopupData: () => getPerformancePopupData,
-  getPerformancePopupSettings: () => getPerformancePopupSettings,
-  getPromotionalBanners: () => getPromotionalBanners,
-  getPromotionalOffers: () => getPromotionalOffers,
-  updateLeaderboardSettings: () => updateLeaderboardSettings,
-  updatePerformancePopupSettings: () => updatePerformancePopupSettings,
-  updatePromotionalBanner: () => updatePromotionalBanner,
-  updatePromotionalOffer: () => updatePromotionalOffer
-});
-import { v4 as uuidv421 } from "uuid";
-async function getPromotionalOffers(adminOnly = false) {
-  const db = await getDb();
-  try {
-    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-    const fsSnap = await adminFirestore2.collection("promotional_offers").get();
-    if (!fsSnap.empty) {
-      for (const doc of fsSnap.docs) {
-        const fsData = doc.data();
-        const offerId = doc.id;
-        await db.query(`
-          INSERT INTO promotional_offers (
-            id, title, description, banner_image, offer_type, bonus_nodes_count,
-            bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
-            promotional_price_usd, discount_percent, badge_tag, total_allocated_slots, claimed_slots,
-            start_date, end_date, status, target_audience, priority_order, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, CURRENT_TIMESTAMP)
-          ON CONFLICT (id) DO UPDATE SET
-            status = $17,
-            title = COALESCE($2, promotional_offers.title),
-            claimed_slots = COALESCE($14, promotional_offers.claimed_slots)
-        `, [
-          offerId,
-          fsData.title || "Promotional Offer",
-          fsData.description || "",
-          fsData.bannerImage || "",
-          fsData.offerType || "BOGO_FREE_NODE",
-          fsData.bonusNodesCount ?? 1,
-          fsData.bonusMiningRewards ?? true,
-          fsData.bonusMatchingEnabled ?? false,
-          fsData.bonusReferralCommission ?? false,
-          fsData.promotionalPriceUsd ?? 1e3,
-          fsData.discountPercent ?? 0,
-          fsData.badgeTag || "HOT_DEAL",
-          fsData.totalAllocatedSlots ?? 100,
-          fsData.claimedSlots ?? 0,
-          fsData.startDate || (/* @__PURE__ */ new Date()).toISOString(),
-          fsData.endDate || new Date(Date.now() + 90 * 864e5).toISOString(),
-          fsData.status || "ACTIVE",
-          fsData.targetAudience || "ALL",
-          fsData.priorityOrder ?? 0
-        ]);
-      }
-    }
-  } catch (fsSyncErr) {
-    console.warn("[PromotionalService] Firestore offers sync notice:", fsSyncErr);
-  }
-  let query = `
-    SELECT id, title, description, banner_image, offer_type, bonus_nodes_count,
-           bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
-           COALESCE(promotional_price_usd, 1000.00) AS promotional_price_usd,
-           COALESCE(discount_percent, 0.00) AS discount_percent,
-           COALESCE(badge_tag, 'HOT_DEAL') AS badge_tag,
-           COALESCE(total_allocated_slots, 100) AS total_allocated_slots,
-           COALESCE(claimed_slots, 18) AS claimed_slots,
-           start_date, end_date, status, target_audience, priority_order, created_at 
-    FROM promotional_offers
-  `;
-  const params = [];
-  if (!adminOnly) {
-    query += ` WHERE status = 'ACTIVE' AND start_date <= CURRENT_TIMESTAMP AND end_date >= CURRENT_TIMESTAMP `;
-  }
-  query += ` ORDER BY priority_order ASC, created_at DESC `;
-  const res = await db.query(query, params);
-  return res.rows.map((r) => ({
-    id: r.id,
-    title: r.title,
-    description: r.description,
-    bannerImage: r.banner_image,
-    offerType: r.offer_type || "BOGO_FREE_NODE",
-    bonusNodesCount: Number(r.bonus_nodes_count ?? 1),
-    bonusMiningRewards: r.bonus_mining_rewards ?? true,
-    bonusMatchingEnabled: r.bonus_matching_enabled ?? false,
-    bonusReferralCommission: r.bonus_referral_commission ?? false,
-    promotionalPriceUsd: Number(r.promotional_price_usd ?? 1e3),
-    discountPercent: Number(r.discount_percent ?? 0),
-    badgeTag: r.badge_tag || "HOT_DEAL",
-    totalAllocatedSlots: Number(r.total_allocated_slots ?? 100),
-    claimedSlots: Number(r.claimed_slots ?? 18),
-    startDate: r.start_date,
-    endDate: r.end_date,
-    status: r.status,
-    targetAudience: r.target_audience,
-    priorityOrder: r.priority_order,
-    createdAt: r.created_at
-  }));
-}
-async function createPromotionalOffer(adminUserId, adminPublicId, offer) {
-  const db = await getDb();
-  const id = uuidv421();
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  await db.query(
-    `
-    INSERT INTO promotional_offers (
-      id, title, description, banner_image, offer_type, bonus_nodes_count,
-      bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
-      promotional_price_usd, discount_percent, badge_tag, total_allocated_slots, claimed_slots,
-      start_date, end_date, status, target_audience, priority_order
-    )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-    `,
-    [
-      id,
-      offer.title,
-      offer.description,
-      offer.bannerImage,
-      offer.offerType || "BOGO_FREE_NODE",
-      offer.bonusNodesCount ?? 1,
-      offer.bonusMiningRewards ?? true,
-      offer.bonusMatchingEnabled ?? false,
-      offer.bonusReferralCommission ?? false,
-      offer.promotionalPriceUsd ?? 1e3,
-      offer.discountPercent ?? 0,
-      offer.badgeTag || "HOT_DEAL",
-      offer.totalAllocatedSlots ?? 100,
-      offer.claimedSlots ?? 0,
-      offer.startDate,
-      offer.endDate,
-      offer.status,
-      offer.targetAudience,
-      offer.priorityOrder
-    ]
-  );
-  const created = {
-    id,
-    ...offer,
-    promotionalPriceUsd: offer.promotionalPriceUsd ?? 1e3,
-    discountPercent: offer.discountPercent ?? 0,
-    badgeTag: offer.badgeTag || "HOT_DEAL",
-    totalAllocatedSlots: offer.totalAllocatedSlots ?? 100,
-    claimedSlots: offer.claimedSlots ?? 0,
-    createdAt: now
-  };
-  try {
-    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-    await adminFirestore2.collection("promotional_offers").doc(id).set({
-      ...created,
-      updatedAt: now
-    });
-  } catch (fsErr) {
-    console.warn("[PromotionalService] Firestore real-time offer sync warning:", fsErr);
-  }
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "CREATE_PROMOTIONAL_OFFER",
-    targetType: "promotional_offers",
-    targetId: id,
-    details: `Created promotional offer: "${offer.title}" (${offer.offerType || "BOGO_FREE_NODE"})`
-  });
-  return created;
-}
-async function updatePromotionalOffer(adminUserId, adminPublicId, id, offer) {
-  const db = await getDb();
-  const oldRes = await db.query(`SELECT * FROM promotional_offers WHERE id = $1`, [id]);
-  if (oldRes.rows.length === 0) {
-    throw new Error("Offer not found");
-  }
-  await db.query(
-    `
-    UPDATE promotional_offers
-    SET title = $1, description = $2, banner_image = $3, offer_type = $4, bonus_nodes_count = $5,
-        bonus_mining_rewards = $6, bonus_matching_enabled = $7, bonus_referral_commission = $8,
-        promotional_price_usd = $9, discount_percent = $10, badge_tag = $11, total_allocated_slots = $12, claimed_slots = $13,
-        start_date = $14, end_date = $15, status = $16, target_audience = $17, priority_order = $18
-    WHERE id = $19
-    `,
-    [
-      offer.title,
-      offer.description,
-      offer.bannerImage,
-      offer.offerType || "BOGO_FREE_NODE",
-      offer.bonusNodesCount ?? 1,
-      offer.bonusMiningRewards ?? true,
-      offer.bonusMatchingEnabled ?? false,
-      offer.bonusReferralCommission ?? false,
-      offer.promotionalPriceUsd ?? 1e3,
-      offer.discountPercent ?? 0,
-      offer.badgeTag || "HOT_DEAL",
-      offer.totalAllocatedSlots ?? 100,
-      offer.claimedSlots ?? (oldRes.rows[0].claimed_slots || 0),
-      offer.startDate,
-      offer.endDate,
-      offer.status,
-      offer.targetAudience,
-      offer.priorityOrder,
-      id
-    ]
-  );
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const updated = {
-    id,
-    ...offer,
-    promotionalPriceUsd: offer.promotionalPriceUsd ?? 1e3,
-    discountPercent: offer.discountPercent ?? 0,
-    badgeTag: offer.badgeTag || "HOT_DEAL",
-    totalAllocatedSlots: offer.totalAllocatedSlots ?? 100,
-    claimedSlots: offer.claimedSlots ?? (oldRes.rows[0].claimed_slots || 0),
-    createdAt: oldRes.rows[0].created_at
-  };
-  try {
-    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-    await adminFirestore2.collection("promotional_offers").doc(id).set({
-      ...updated,
-      updatedAt: now
-    });
-  } catch (fsErr) {
-    console.warn("[PromotionalService] Firestore real-time update sync warning:", fsErr);
-  }
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "UPDATE_PROMOTIONAL_OFFER",
-    targetType: "promotional_offers",
-    targetId: id,
-    details: `Updated promotional offer: "${offer.title}"`
-  });
-  return updated;
-}
-async function deletePromotionalOffer(adminUserId, adminPublicId, id) {
-  const db = await getDb();
-  const oldRes = await db.query(`SELECT title FROM promotional_offers WHERE id = $1`, [id]);
-  if (oldRes.rows.length === 0) {
-    return false;
-  }
-  await db.query(`DELETE FROM promotional_offers WHERE id = $1`, [id]);
-  try {
-    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-    await adminFirestore2.collection("promotional_offers").doc(id).delete();
-  } catch (fsErr) {
-    console.warn("[PromotionalService] Firestore real-time delete sync warning:", fsErr);
-  }
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "DELETE_PROMOTIONAL_OFFER",
-    targetType: "promotional_offers",
-    targetId: id,
-    details: `Deleted promotional offer: "${oldRes.rows[0].title}"`
-  });
-  return true;
-}
-async function claimAndPayPromotionalOffer(userId, offerId, preferredAsset = "USDT") {
-  const db = await getDb();
-  const offerRes = await db.query(
-    `SELECT * FROM promotional_offers WHERE id = $1 AND status = 'ACTIVE'`,
-    [offerId]
-  );
-  if (offerRes.rows.length === 0) {
-    throw new Error("Promotional offer is no longer active or available.");
-  }
-  const offerRow = offerRes.rows[0];
-  const { purchaseNodeWithDepositBalance: purchaseNodeWithDepositBalance2 } = await Promise.resolve().then(() => (init_nodeOrderService(), nodeOrderService_exports));
-  const purchaseResult = await purchaseNodeWithDepositBalance2(userId, preferredAsset);
-  await db.query(
-    `UPDATE promotional_offers SET claimed_slots = COALESCE(claimed_slots, 0) + 1 WHERE id = $1`,
-    [offerId]
-  );
-  try {
-    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
-    await adminFirestore2.collection("promotional_offers").doc(offerId).set(
-      {
-        claimedSlots: (Number(offerRow.claimed_slots) || 0) + 1,
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { merge: true }
-    );
-  } catch {
-  }
-  const offer = {
-    id: offerRow.id,
-    title: offerRow.title,
-    description: offerRow.description,
-    bannerImage: offerRow.banner_image,
-    offerType: offerRow.offer_type,
-    bonusNodesCount: Number(offerRow.bonus_nodes_count || 1),
-    bonusMiningRewards: offerRow.bonus_mining_rewards ?? true,
-    bonusMatchingEnabled: offerRow.bonus_matching_enabled ?? false,
-    bonusReferralCommission: offerRow.bonus_referral_commission ?? false,
-    promotionalPriceUsd: Number(offerRow.promotional_price_usd || 1e3),
-    discountPercent: Number(offerRow.discount_percent || 0),
-    badgeTag: offerRow.badge_tag || "HOT_DEAL",
-    totalAllocatedSlots: Number(offerRow.total_allocated_slots || 100),
-    claimedSlots: (Number(offerRow.claimed_slots) || 0) + 1,
-    startDate: offerRow.start_date,
-    endDate: offerRow.end_date,
-    status: offerRow.status,
-    targetAudience: offerRow.target_audience,
-    priorityOrder: offerRow.priority_order,
-    createdAt: offerRow.created_at
-  };
-  return {
-    success: true,
-    order: purchaseResult.order,
-    node: purchaseResult.node,
-    bonusNodes: [],
-    offer,
-    depositDeducted: purchaseResult.depositDeducted,
-    message: `Promotional package "${offer.title}" successfully claimed and provisioned!`
-  };
-}
-async function getPromotionalBanners(adminOnly = false) {
-  const db = await getDb();
-  let query = `
-    SELECT id, content, image_url, cta_text, cta_destination, display_order, status, start_date, end_date, created_at 
-    FROM promotional_banners
-  `;
-  const params = [];
-  if (!adminOnly) {
-    query += ` WHERE status = 'ACTIVE' AND start_date <= CURRENT_TIMESTAMP AND end_date >= CURRENT_TIMESTAMP `;
-  }
-  query += ` ORDER BY display_order ASC, created_at DESC `;
-  const res = await db.query(query, params);
-  return res.rows.map((r) => ({
-    id: r.id,
-    content: r.content,
-    imageUrl: r.image_url,
-    ctaText: r.cta_text,
-    ctaDestination: r.cta_destination,
-    displayOrder: r.display_order,
-    status: r.status,
-    startDate: r.start_date,
-    endDate: r.end_date,
-    createdAt: r.created_at
-  }));
-}
-async function createPromotionalBanner(adminUserId, adminPublicId, banner) {
-  const db = await getDb();
-  const id = uuidv421();
-  await db.query(
-    `
-    INSERT INTO promotional_banners (id, content, image_url, cta_text, cta_destination, display_order, status, start_date, end_date)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-    `,
-    [
-      id,
-      banner.content,
-      banner.imageUrl,
-      banner.ctaText,
-      banner.ctaDestination,
-      banner.displayOrder,
-      banner.status,
-      banner.startDate,
-      banner.endDate
-    ]
-  );
-  const created = {
-    id,
-    ...banner,
-    createdAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "CREATE_PROMOTIONAL_BANNER",
-    targetType: "promotional_banners",
-    targetId: id,
-    details: `Created promotional banner: "${banner.content.substring(0, 30)}..."`
-  });
-  return created;
-}
-async function updatePromotionalBanner(adminUserId, adminPublicId, id, banner) {
-  const db = await getDb();
-  const oldRes = await db.query(`SELECT * FROM promotional_banners WHERE id = $1`, [id]);
-  if (oldRes.rows.length === 0) {
-    throw new Error("Banner not found");
-  }
-  await db.query(
-    `
-    UPDATE promotional_banners
-    SET content = $1, image_url = $2, cta_text = $3, cta_destination = $4, display_order = $5, status = $6, start_date = $7, end_date = $8
-    WHERE id = $9
-    `,
-    [
-      banner.content,
-      banner.imageUrl,
-      banner.ctaText,
-      banner.ctaDestination,
-      banner.displayOrder,
-      banner.status,
-      banner.startDate,
-      banner.endDate,
-      id
-    ]
-  );
-  const updated = {
-    id,
-    ...banner,
-    createdAt: oldRes.rows[0].created_at
-  };
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "UPDATE_PROMOTIONAL_BANNER",
-    targetType: "promotional_banners",
-    targetId: id,
-    details: `Updated promotional banner: "${banner.content.substring(0, 30)}..."`
-  });
-  return updated;
-}
-async function deletePromotionalBanner(adminUserId, adminPublicId, id) {
-  const db = await getDb();
-  const oldRes = await db.query(`SELECT content FROM promotional_banners WHERE id = $1`, [id]);
-  if (oldRes.rows.length === 0) {
-    return false;
-  }
-  await db.query(`DELETE FROM promotional_banners WHERE id = $1`, [id]);
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "DELETE_PROMOTIONAL_BANNER",
-    targetType: "promotional_banners",
-    targetId: id,
-    details: `Deleted promotional banner: "${oldRes.rows[0].content.substring(0, 30)}..."`
-  });
-  return true;
-}
-async function getLeaderboardSettings() {
-  const db = await getDb();
-  const res = await db.query(`SELECT value FROM promotional_settings WHERE key = 'leaderboard_metric'`);
-  if (res.rows.length === 0) {
-    return { metric: "DIRECT_REFERRALS" };
-  }
-  return { metric: JSON.parse(res.rows[0].value) };
-}
-async function updateLeaderboardSettings(adminUserId, adminPublicId, metric) {
-  const db = await getDb();
-  const oldSettings = await getLeaderboardSettings();
-  await db.query(
-    `
-    INSERT INTO promotional_settings (key, value)
-    VALUES ('leaderboard_metric', $1)
-    ON CONFLICT (key) DO UPDATE SET value = $1
-    `,
-    [JSON.stringify(metric)]
-  );
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "UPDATE_LEADERBOARD_METRIC",
-    targetType: "promotional_settings",
-    targetId: "leaderboard_metric",
-    details: `Changed leaderboard metric from "${oldSettings.metric}" to "${metric}"`
-  });
-  return metric;
-}
-async function getLeaderboard(metric) {
-  const db = await getDb();
-  const activeMetric = metric || (await getLeaderboardSettings()).metric;
-  let query = "";
-  if (activeMetric === "DIRECT_REFERRALS") {
-    query = `
-      SELECT u.id, u.public_id, u.full_name, COUNT(ur.user_id)::int AS score
-      FROM users u
-      INNER JOIN user_referrals ur ON u.id = ur.sponsor_user_id
-      GROUP BY u.id, u.public_id, u.full_name
-      ORDER BY score DESC, u.id
-      LIMIT 10
-    `;
-  } else if (activeMetric === "NODE_SALES") {
-    query = `
-      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(o.total_price_usd), 0)::numeric::float AS score
-      FROM users u
-      INNER JOIN user_referrals ur ON u.id = ur.sponsor_user_id
-      INNER JOIN node_orders o ON ur.user_id = o.user_id
-      WHERE o.status = 'COMPLETED'
-      GROUP BY u.id, u.public_id, u.full_name
-      ORDER BY score DESC, u.id
-      LIMIT 10
-    `;
-  } else if (activeMetric === "BINARY_VOLUME") {
-    query = `
-      SELECT u.id, u.public_id, u.full_name, (COALESCE(b.left_volume_units, 0) + COALESCE(b.right_volume_units, 0))::int AS score
-      FROM users u
-      INNER JOIN binary_volume_balances b ON u.id = b.user_id
-      GROUP BY u.id, u.public_id, u.full_name, b.left_volume_units, b.right_volume_units
-      ORDER BY score DESC, u.id
-      LIMIT 10
-    `;
-  } else if (activeMetric === "MATCHING_PERFORMANCE") {
-    query = `
-      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(ms.bonus_usd), 0)::numeric::float AS score
-      FROM users u
-      INNER JOIN binary_matching_settlements ms ON u.id = ms.user_id
-      GROUP BY u.id, u.public_id, u.full_name
-      ORDER BY score DESC, u.id
-      LIMIT 10
-    `;
-  } else {
-    query = `
-      SELECT id, public_id, full_name, 0::int AS score
-      FROM users
-      LIMIT 10
-    `;
-  }
-  const res = await db.query(query);
-  return res.rows.map((r, index) => {
-    const nameParts = r.full_name.trim().split(" ");
-    const safeDisplayName = nameParts.length > 1 ? `${nameParts[0]} ${nameParts[nameParts.length - 1][0]}.` : nameParts[0];
-    return {
-      rank: index + 1,
-      publicId: r.public_id,
-      displayName: safeDisplayName,
-      score: r.score
-    };
-  });
-}
-async function getPerformancePopupSettings() {
-  const db = await getDb();
-  const res = await db.query(`SELECT value FROM promotional_settings WHERE key = 'performance_popup'`);
-  if (res.rows.length === 0) {
-    return {
-      enabled: true,
-      metric: "DIRECT_REFERRALS",
-      topCount: 3,
-      durationSeconds: 5
-    };
-  }
-  return JSON.parse(res.rows[0].value);
-}
-async function updatePerformancePopupSettings(adminUserId, adminPublicId, settings) {
-  const db = await getDb();
-  const oldSettings = await getPerformancePopupSettings();
-  await db.query(
-    `
-    INSERT INTO promotional_settings (key, value)
-    VALUES ('performance_popup', $1)
-    ON CONFLICT (key) DO UPDATE SET value = $1
-    `,
-    [JSON.stringify(settings)]
-  );
-  await logAdminAction({
-    adminUserId,
-    adminPublicId,
-    action: "UPDATE_PERFORMANCE_POPUP_SETTINGS",
-    targetType: "promotional_settings",
-    targetId: "performance_popup",
-    details: `Updated performance popup settings: enabled=${settings.enabled}, metric=${settings.metric}, topCount=${settings.topCount}`
-  });
-  return settings;
-}
-async function getPerformancePopupData() {
-  const settings = await getPerformancePopupSettings();
-  if (!settings.enabled) {
-    return { enabled: false, users: [], displayDurationSeconds: settings.durationSeconds };
-  }
-  const leaders = await getLeaderboard(settings.metric);
-  const slicedLeaders = leaders.slice(0, settings.topCount);
-  return {
-    enabled: true,
-    metric: settings.metric,
-    displayDurationSeconds: settings.durationSeconds,
-    users: slicedLeaders.map((u) => ({
-      rank: u.rank,
-      displayName: u.displayName,
-      publicId: u.publicId,
-      achievementType: settings.metric === "DIRECT_REFERRALS" ? "Fast Growth" : settings.metric === "NODE_SALES" ? "Node Sales Leader" : settings.metric === "BINARY_VOLUME" ? "Matching Leader" : "Top Performer"
-    }))
-  };
-}
-var init_promotionalService = __esm({
-  "src/server/services/promotionalService.ts"() {
-    init_db();
-    init_adminService();
-  }
-});
-
 // src/server/services/nodeOrderService.ts
 var nodeOrderService_exports = {};
 __export(nodeOrderService_exports, {
@@ -17319,7 +17145,7 @@ __export(nodeOrderService_exports, {
   purchaseNodeWithDepositBalance: () => purchaseNodeWithDepositBalance,
   settleNodeOrder: () => settleNodeOrder
 });
-import { v4 as uuidv422 } from "uuid";
+import { v4 as uuidv421 } from "uuid";
 async function cleanupExpiredReservations(dbClient) {
   const db = dbClient || await getDb();
   try {
@@ -17511,7 +17337,7 @@ async function executeReservation(db, userId, idempotencyKey, paymentMethod = "S
     if (reserveNodeRes.rows.length === 0) {
       continue;
     }
-    const orderId = uuidv422();
+    const orderId = uuidv421();
     const publicOrderId = generateOrderPublicId();
     const cleanIdempotencyKey = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
     const expiresAt = new Date(Date.now() + RESERVATION_EXPIRY_MINUTES * 60 * 1e3);
@@ -17730,39 +17556,113 @@ async function settleNodeOrder(userId, orderIdentifier, paymentReference, dbClie
     }
   }
   try {
-    const { getPromotionalOffers: getPromotionalOffers2 } = await Promise.resolve().then(() => (init_promotionalService(), promotionalService_exports));
-    const promoOffers = await getPromotionalOffers2(false);
-    const bogoOffer = promoOffers.find((o) => o.offerType === "BOGO_FREE_NODE" || o.title.toLowerCase().includes("bogo") || o.title.toLowerCase().includes("free promo node"));
-    if (bogoOffer && bogoOffer.bonusNodesCount > 0) {
-      const bonusCount = bogoOffer.bonusNodesCount || 1;
+    const promoResult = await db.transaction(async (promoTrx) => {
+      const offerRes = await promoTrx.query(
+        `
+        SELECT id, title, COALESCE(bonus_nodes_count, 1) AS bonus_nodes_count
+        FROM promotional_offers
+        WHERE status = 'ACTIVE'
+          AND start_date <= CURRENT_TIMESTAMP
+          AND end_date >= CURRENT_TIMESTAMP
+          AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+          AND (
+            offer_type = 'BOGO_FREE_NODE'
+            OR LOWER(title) LIKE '%bogo%'
+            OR LOWER(title) LIKE '%free promo node%'
+          )
+        ORDER BY priority_order ASC, created_at DESC
+        LIMIT 1
+        FOR UPDATE
+        `
+      );
+      if (offerRes.rows.length === 0) {
+        return null;
+      }
+      const bogoOffer = offerRes.rows[0];
+      const bonusCount = Math.max(0, Number(bogoOffer.bonus_nodes_count || 1));
+      if (bonusCount <= 0) {
+        return null;
+      }
+      const claimedOfferRes = await promoTrx.query(
+        `
+        UPDATE promotional_offers
+        SET claimed_slots = COALESCE(claimed_slots, 0) + 1
+        WHERE id = $1
+          AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+        RETURNING id, claimed_slots
+        `,
+        [bogoOffer.id]
+      );
+      if (claimedOfferRes.rows.length === 0) {
+        return null;
+      }
+      const allocated = [];
       for (let i = 0; i < bonusCount; i++) {
-        const availNodeRes = await db.query(
-          `SELECT id, node_number, public_node_id FROM nodes WHERE status = 'AVAILABLE' ORDER BY node_number ASC LIMIT 1`
+        const availNodeRes = await promoTrx.query(
+          `
+          SELECT id, node_number, public_node_id
+          FROM nodes
+          WHERE status = 'AVAILABLE'
+          ORDER BY node_number ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+          `
         );
         if (availNodeRes.rows.length > 0) {
           const bonusNode = availNodeRes.rows[0];
-          await db.query(
+          await promoTrx.query(
             `
             UPDATE nodes
-            SET 
+            SET
               owner_user_id = $1,
               status = 'ACTIVE',
+              purchase_price_usd = 0.00,
               activated_at = CURRENT_TIMESTAMP,
               updated_at = CURRENT_TIMESTAMP
             WHERE id = $2
             `,
             [order.user_id, bonusNode.id]
           );
-          await db.query(
+          await promoTrx.query(
+            `
+            UPDATE node_owners
+            SET is_current_owner = FALSE
+            WHERE node_id = $1 AND is_current_owner = TRUE AND user_id != $2
+            `,
+            [bonusNode.id, order.user_id]
+          );
+          await promoTrx.query(
             `
             INSERT INTO node_owners (id, node_id, user_id, acquired_via, acquired_at, is_current_owner)
             VALUES ($1, $2, $3, 'PROMOTIONAL_BONUS', CURRENT_TIMESTAMP, TRUE)
             ON CONFLICT (node_id, user_id) DO UPDATE SET is_current_owner = TRUE, acquired_via = 'PROMOTIONAL_BONUS'
             `,
-            [uuidv422(), bonusNode.id, order.user_id]
+            [uuidv421(), bonusNode.id, order.user_id]
           );
-          console.log(`[PromotionEngine] Allocated Free Bonus Promo Node #${bonusNode.node_number} (${bonusNode.public_node_id}) to user ${order.user_id} under offer "${bogoOffer.title}"`);
+          allocated.push({
+            nodeNumber: bonusNode.node_number,
+            publicNodeId: bonusNode.public_node_id
+          });
         }
+      }
+      return {
+        offerId: bogoOffer.id,
+        title: bogoOffer.title,
+        claimedSlots: Number(claimedOfferRes.rows[0].claimed_slots),
+        allocated
+      };
+    });
+    if (promoResult) {
+      for (const bonusNode of promoResult.allocated) {
+        console.log(`[PromotionEngine] Allocated Free Bonus Promo Node #${bonusNode.nodeNumber} (${bonusNode.publicNodeId}) to user ${order.user_id} under offer "${promoResult.title}" (slot ${promoResult.claimedSlots})`);
+      }
+      try {
+        const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+        await adminFirestore2.collection("promotional_offers").doc(promoResult.offerId).set(
+          { claimedSlots: promoResult.claimedSlots, updatedAt: (/* @__PURE__ */ new Date()).toISOString() },
+          { merge: true }
+        );
+      } catch {
       }
     }
   } catch (promoErr) {
@@ -17775,7 +17675,7 @@ async function settleNodeOrder(userId, orderIdentifier, paymentReference, dbClie
       VALUES ($1, $2, 'NODE_PURCHASE_COMPLETED', $3, CURRENT_TIMESTAMP)
       `,
       [
-        uuidv422(),
+        uuidv421(),
         order.user_id,
         `Acquired Genesis Node ${finalNode.public_node_id} (Node #${finalNode.node_number}) for $1,000 USD via order ${finalOrder.public_order_id}.`
       ]
@@ -18081,7 +17981,7 @@ async function purchaseNodeWithDepositBalance(userId, preferredAsset = "USDT") {
       }
       let reservation;
       try {
-        reservation = await createNodeReservation(userId, `dep_node_${userId}_${uuidv422()}`, `DEPOSIT_${preferredAsset}`, trx);
+        reservation = await createNodeReservation(userId, `dep_node_${userId}_${uuidv421()}`, `DEPOSIT_${preferredAsset}`, trx);
       } catch (err) {
         const existingOrders = await getUserOrders(userId, trx);
         const pending = existingOrders.find((o) => o.status === "PENDING" && o.secondsRemaining > 0);
@@ -18091,7 +17991,7 @@ async function purchaseNodeWithDepositBalance(userId, preferredAsset = "USDT") {
           throw err;
         }
       }
-      const debitTxnId = uuidv422();
+      const debitTxnId = uuidv421();
       const publicTxnId = generateLedgerTransactionPublicId();
       await trx.query(
         `
@@ -18156,7 +18056,7 @@ var init_nodeOrderService = __esm({
 });
 
 // src/server/services/binaryPlacementService.ts
-import { v4 as uuidv425 } from "uuid";
+import { v4 as uuidv424 } from "uuid";
 async function validateNoCycle(db, memberId, targetParentId) {
   if (memberId === targetParentId) {
     const error = new Error("Self-parenting is not permitted.");
@@ -18367,7 +18267,7 @@ async function placeMember(sponsorUserId, memberPublicId, preferredSide, targetP
       VALUES ($1, $2, 'BINARY_MEMBER_PLACED', $3, CURRENT_TIMESTAMP)
       `,
       [
-        uuidv425(),
+        uuidv424(),
         sponsorUserId,
         `Placed member ${member.public_id} into ${finalSide} leg under parent ${parentPublicId}.`
       ]
@@ -20850,7 +20750,7 @@ __export(genealogySeedService_exports, {
   saveMasterMapSpecsToFirestore: () => saveMasterMapSpecsToFirestore,
   seedGenealogyNetworkTree: () => seedGenealogyNetworkTree
 });
-import crypto11 from "crypto";
+import crypto12 from "crypto";
 import { v4 as uuidv435 } from "uuid";
 function generateDeterministicPhone(index) {
   return `+8801700000${String(100 + index).slice(-3)}`;
@@ -20862,7 +20762,7 @@ function generateReferralCode2(index) {
   return `PHX${800100 + index}`;
 }
 function deterministicUuid2(key) {
-  const hash = crypto11.createHash("sha256").update(key).digest("hex");
+  const hash = crypto12.createHash("sha256").update(key).digest("hex");
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 async function loadSavedMasterMapSpecs() {
@@ -21801,9 +21701,9 @@ router.post("/register/request-verification", registrationLimiter, async (req, r
       }
     }
     const passwordHash = await hashPassword(password);
-    const crypto17 = await import("crypto");
-    const rawCode = crypto17.randomInt(1e5, 999999).toString();
-    const codeHash = crypto17.createHash("sha256").update(rawCode).digest("hex");
+    const crypto18 = await import("crypto");
+    const rawCode = crypto18.randomInt(1e5, 999999).toString();
+    const codeHash = crypto18.createHash("sha256").update(rawCode).digest("hex");
     const existingPending = await db.query(
       `SELECT last_sent_at FROM pending_registrations WHERE email = $1`,
       [normalizedEmail]
@@ -21888,8 +21788,8 @@ router.post("/register/verify-email", registrationLimiter, async (req, res) => {
       res.status(400).json({ error: "TOKEN_EXPIRED", message: "Verification code has expired. Please request a new code." });
       return;
     }
-    const crypto17 = await import("crypto");
-    const codeHash = crypto17.createHash("sha256").update(code.trim()).digest("hex");
+    const crypto18 = await import("crypto");
+    const codeHash = crypto18.createHash("sha256").update(code.trim()).digest("hex");
     if (record.code_hash !== codeHash) {
       await db.query(
         `UPDATE pending_registrations SET failed_attempts = failed_attempts + 1 WHERE email = $1`,
@@ -22901,8 +22801,8 @@ router.post("/forgot-password", passwordResetLimiter, async (req, res) => {
     );
     if (userRes.rowCount > 0) {
       const user = userRes.rows[0];
-      const crypto17 = await import("crypto");
-      const rawOtp = crypto17.randomInt(1e5, 999999).toString();
+      const crypto18 = await import("crypto");
+      const rawOtp = crypto18.randomInt(1e5, 999999).toString();
       const otpHash = hashToken(rawOtp);
       const rawResetToken = generateRandomToken(32);
       const tokenHash = hashToken(rawResetToken);
@@ -23511,7 +23411,7 @@ import { Router as Router4 } from "express";
 // src/server/services/nodeRewardService.ts
 init_db();
 init_idGenerator();
-import { v4 as uuidv423 } from "uuid";
+import { v4 as uuidv422 } from "uuid";
 
 // src/server/config/rewardConfig.ts
 var REWARD_CURRENCY = "PHIVO";
@@ -23552,6 +23452,7 @@ init_unilevelYieldEventService();
 init_tradingPoolService();
 init_roiGenerationService();
 init_unilevelConfigService();
+var REWARD_SETTLEMENT_ADVISORY_LOCK_KEY = 71001001;
 var rewardSettlementLock = Promise.resolve();
 async function withRewardSettlementLock(fn) {
   const prevLock = rewardSettlementLock;
@@ -23562,7 +23463,16 @@ async function withRewardSettlementLock(fn) {
   rewardSettlementLock = prevLock.then(() => nextLock);
   try {
     await prevLock;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      REWARD_SETTLEMENT_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12e3 }
+    );
+    if (!acquired) {
+      console.log("[RewardAutomation] Peer Cloud Run container holds advisory lock; skipping duplicate sweep.");
+      return void 0;
+    }
+    return result;
   } finally {
     releaseLock();
   }
@@ -23596,7 +23506,7 @@ async function createRewardEpoch(params) {
   );
   const epochNumber = Number(maxRes.rows[0]?.next_num || 1);
   const publicEpochId = generateEpochPublicId(epochNumber);
-  const id = uuidv423();
+  const id = uuidv422();
   const baseDate = params?.startAt || /* @__PURE__ */ new Date();
   const utcDateStr = params?.businessDateStr || getUtcBusinessDate(baseDate);
   const [year, month, day] = utcDateStr.split("-").map(Number);
@@ -23735,7 +23645,6 @@ async function closeAndSettleEpoch(epochId, options) {
       AND owner_user_id IS NOT NULL 
       AND (activated_at IS NULL OR activated_at <= $2)
       AND COALESCE(distributed_phivo, 0) < COALESCE(lifetime_phivo_allocation, 10000.00)
-      AND ($3::boolean = false OR nodes.last_reward_date IS NULL OR nodes.last_reward_date < ($4::text)::date)
       AND ($1::text IS NULL OR id::text = $1 OR public_node_id = $1)
       AND (
         $3::boolean = false
@@ -23822,7 +23731,7 @@ async function closeAndSettleEpoch(epochId, options) {
         return { outcome: "ALREADY_MATURED" };
       }
       const actualEmissionStr = formatScaledBigInt(actualEmissionScaled);
-      const rewardId = uuidv423();
+      const rewardId = uuidv422();
       const publicRewardId = generateRewardPublicId();
       const insRes = await trx.query(
         `
@@ -24036,7 +23945,7 @@ async function closeAndSettleEpoch(epochId, options) {
     console.warn("[NodeReward] Notice recording ecosystem_yield_settlement_cycles:", cycleErr);
   }
   try {
-    await processPendingUnilevelYieldEvents(200);
+    await processPendingUnilevelYieldEvents(500);
   } catch (unilevelErr) {
     console.warn("[NodeReward] Notice processing pending Unilevel yield events:", unilevelErr);
   }
@@ -24312,7 +24221,7 @@ async function setRewardAutomationConfig(mode, scheduledTimeUtc = "00:00", admin
       updated_by_admin_public_id = EXCLUDED.updated_by_admin_public_id,
       updated_at = CURRENT_TIMESTAMP
     `,
-    [uuidv423(), JSON.stringify(updated), adminUserId, adminPublicId]
+    [uuidv422(), JSON.stringify(updated), adminUserId, adminPublicId]
   );
   broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updated, "REWARDS");
   console.log(`[RewardAutomation] Daily reward distribution mode set to ${mode} by ${adminPublicId}`);
@@ -24370,7 +24279,7 @@ async function executeManualDailyRewardDistribution(adminUserId, adminPublicId) 
         updated_by_admin_public_id = EXCLUDED.updated_by_admin_public_id,
         updated_at = CURRENT_TIMESTAMP
       `,
-      [uuidv423(), JSON.stringify(updatedConfig), adminUserId, adminPublicId]
+      [uuidv422(), JSON.stringify(updatedConfig), adminUserId, adminPublicId]
     );
     broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updatedConfig, "REWARDS");
     return {
@@ -24601,26 +24510,35 @@ async function runDailyAutomaticRewardCheckCore() {
   }
   const candidateDates = rangeStartDate > todayDate ? [] : buildUtcDateRange2(rangeStartDate, todayDate);
   let latestSettledResult = null;
-  const completedEpochDates = /* @__PURE__ */ new Set();
+  const datesMissingEligibleNodes = /* @__PURE__ */ new Set();
   if (candidateDates.length > 0) {
-    const existingDatesRes = await db.query(
+    const missingDatesRes = await db.query(
       `
-      SELECT DISTINCT (re.start_at AT TIME ZONE 'UTC')::date::text AS epoch_date
-      FROM reward_epochs re
-      WHERE re.status = 'COMPLETED'
-        AND (re.start_at AT TIME ZONE 'UTC')::date BETWEEN $1::date AND $2::date
-        AND EXISTS (
-          SELECT 1 FROM node_rewards nr
-          WHERE nr.epoch_id = re.id
-            AND nr.status != 'REVERSED'
-            AND nr.public_reward_id NOT LIKE 'RWD-%'
-        )
+      WITH date_series AS (
+        SELECT d::date AS dt
+        FROM unnest($1::date[]) AS d
+      )
+      SELECT DISTINCT ds.dt::text AS missing_date
+      FROM date_series ds
+      JOIN nodes n
+        ON n.status IN ('ACTIVE', 'EMITTING')
+       AND n.owner_user_id IS NOT NULL
+       AND (n.activated_at IS NULL OR (n.activated_at AT TIME ZONE 'UTC')::date <= ds.dt)
+       AND COALESCE(n.distributed_phivo, 0) < COALESCE(n.lifetime_phivo_allocation, 10000.00)
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM node_rewards nr
+        WHERE nr.node_id = n.id
+          AND nr.status != 'REVERSED'
+          AND nr.business_date = ds.dt::text
+      )
+      ORDER BY ds.dt::text ASC
       `,
-      [rangeStartDate, todayDate]
+      [candidateDates]
     );
-    for (const row of existingDatesRes.rows) {
-      if (row.epoch_date) {
-        completedEpochDates.add(String(row.epoch_date).slice(0, 10));
+    for (const row of missingDatesRes.rows) {
+      if (row.missing_date) {
+        datesMissingEligibleNodes.add(String(row.missing_date).slice(0, 10));
       }
     }
   }
@@ -24628,7 +24546,7 @@ async function runDailyAutomaticRewardCheckCore() {
     if (dateStr === todayDate && nowHHMM < scheduledHHMM) {
       continue;
     }
-    if (completedEpochDates.has(dateStr)) {
+    if (!datesMissingEligibleNodes.has(dateStr)) {
       continue;
     }
     const isCatchup = dateStr < todayDate;
@@ -24642,20 +24560,19 @@ async function runDailyAutomaticRewardCheckCore() {
     if (matchingOpen.rows.length > 0) {
       epochId = matchingOpen.rows[0].id;
     } else {
-      const emptyCompleted = await db.query(
+      const existingDateEpoch = await db.query(
         `
         SELECT re.id
         FROM reward_epochs re
         WHERE re.status = 'COMPLETED'
           AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
-          AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = re.id)
         ORDER BY re.epoch_number ASC
         LIMIT 1
         `,
         [dateStr]
       );
-      if (emptyCompleted.rows.length > 0) {
-        epochId = emptyCompleted.rows[0].id;
+      if (existingDateEpoch.rows.length > 0) {
+        epochId = existingDateEpoch.rows[0].id;
         await db.query(`UPDATE reward_epochs SET status = 'OPEN' WHERE id = $1`, [epochId]);
       }
     }
@@ -24702,7 +24619,7 @@ async function runDailyAutomaticRewardCheckCore() {
         status = 'ACTIVE',
         updated_at = CURRENT_TIMESTAMP
       `,
-      [uuidv423(), JSON.stringify(updated)]
+      [uuidv422(), JSON.stringify(updated)]
     );
     broadcastSystemConfigChange("DAILY_REWARD_AUTOMATION", updated, "REWARDS");
   }
@@ -25111,6 +25028,7 @@ var nodeRoutes_default = router4;
 init_authMiddleware();
 init_nodeOrderService();
 import { Router as Router5 } from "express";
+import crypto9 from "crypto";
 
 // src/server/services/nodePurchaseBalanceService.ts
 init_db();
@@ -25119,7 +25037,7 @@ init_economicService();
 init_nodeOrderService();
 init_walletLedgerService();
 init_unilevelConfigService();
-import { v4 as uuidv424 } from "uuid";
+import { v4 as uuidv423 } from "uuid";
 var userLocks = /* @__PURE__ */ new Map();
 function withUserLock(userId, fn) {
   const currentLock = userLocks.get(userId) || Promise.resolve();
@@ -25384,7 +25302,7 @@ async function processNodePurchaseWithAssetBalance(userId, asset = "USDT", idemp
             throw err;
           }
         }
-        const reservationKey = cleanIdempotencyKey || `node_bal_req_${selectedAsset}_${userId}_${uuidv424()}`;
+        const reservationKey = cleanIdempotencyKey || `node_bal_req_${selectedAsset}_${userId}_${uuidv423()}`;
         const reservation = await createNodeReservation(
           userId,
           reservationKey,
@@ -25409,7 +25327,7 @@ async function processNodePurchaseWithAssetBalance(userId, asset = "USDT", idemp
           `SELECT id FROM financial_ledger_entries WHERE source_id = $1 AND source_type = 'NODE_PURCHASE'`,
           [orderId]
         );
-        let debitTxnId = uuidv424();
+        let debitTxnId = uuidv423();
         let publicTxnId = generateLedgerTransactionPublicId();
         if (existingDebitRes.rows.length === 0) {
           await trx.query(
@@ -25493,7 +25411,23 @@ async function processNodePurchaseWithAssetBalance(userId, asset = "USDT", idemp
 
 // src/server/routes/orderRoutes.ts
 var router5 = Router5();
-var PAYMENT_WEBHOOK_SECRET = process.env.PAYMENT_WEBHOOK_SECRET || "phx_vault_webhook_secret_2026";
+function verifyWebhookSecretHeader(provided) {
+  const expectedSecret = (process.env.PAYMENT_WEBHOOK_SECRET || "").trim();
+  if (!expectedSecret) {
+    return { configured: false, valid: false };
+  }
+  const rawProvided = Array.isArray(provided) ? provided[0] : provided;
+  if (!rawProvided || typeof rawProvided !== "string") {
+    return { configured: true, valid: false };
+  }
+  const normalized = rawProvided.startsWith("Bearer ") ? rawProvided.slice(7) : rawProvided;
+  const a = Buffer.from(normalized, "utf8");
+  const b = Buffer.from(expectedSecret, "utf8");
+  if (a.length !== b.length) {
+    return { configured: true, valid: false };
+  }
+  return { configured: true, valid: crypto9.timingSafeEqual(a, b) };
+}
 var handleReserve = async (req, res) => {
   try {
     const user = req.user;
@@ -25576,8 +25510,15 @@ router5.post("/:orderId/settle", async (_req, res) => {
 router5.post("/webhook/payment-settlement", async (req, res) => {
   try {
     const authHeader = req.headers["x-phx-webhook-secret"] || req.headers["authorization"];
-    const expectedSecret = PAYMENT_WEBHOOK_SECRET;
-    if (!authHeader || authHeader !== expectedSecret && authHeader !== `Bearer ${expectedSecret}`) {
+    const verification = verifyWebhookSecretHeader(authHeader);
+    if (!verification.configured) {
+      res.status(503).json({
+        error: "WEBHOOK_NOT_CONFIGURED",
+        message: "Payment webhook authentication is not configured on the server."
+      });
+      return;
+    }
+    if (!verification.valid) {
       res.status(401).json({
         error: "UNAUTHORIZED_WEBHOOK",
         message: "Invalid or missing webhook signature/secret."
@@ -25902,7 +25843,7 @@ init_walletLedgerService();
 init_notificationService();
 init_timezone();
 init_referralConfig();
-import { v4 as uuidv426 } from "uuid";
+import { v4 as uuidv425 } from "uuid";
 async function getActiveMatchingConfig(dbClient) {
   const db = dbClient || await getDb();
   try {
@@ -26224,7 +26165,7 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
     const config = await getActiveMatchingConfig(trx);
     const sponsorQualified = await checkSponsorQualification(trx, userId);
     const decomposition2 = calculateDynamicMatchingDecomposition(availableLeft2, availableRight2, config, sponsorQualified);
-    const settlementId2 = uuidv426();
+    const settlementId2 = uuidv425();
     const publicSettlementId2 = generateSettlementPublicId();
     const settledAt2 = /* @__PURE__ */ new Date();
     const insertSettlementRes = await trx.query(
@@ -26269,7 +26210,7 @@ async function settleUserMatchingForDate(dbClient, userId, businessDate) {
       return { conflict: true };
     }
     for (const comp of decomposition2.components) {
-      const compId = uuidv426();
+      const compId = uuidv425();
       await trx.query(
         `
         INSERT INTO binary_matching_components (
@@ -26668,7 +26609,7 @@ async function updateMatchingConfig(adminUserId, params) {
   const currentConfig = await getActiveMatchingConfig(db);
   return await db.transaction(async (trx) => {
     const nextVersion = currentConfig.version + 1;
-    const configId = uuidv426();
+    const configId = uuidv425();
     await trx.query(
       `
       INSERT INTO binary_matching_config (
@@ -26688,7 +26629,7 @@ async function updateMatchingConfig(adminUserId, params) {
         JSON.stringify(params.tiers)
       ]
     );
-    const auditId = uuidv426();
+    const auditId = uuidv425();
     await trx.query(
       `
       INSERT INTO binary_matching_config_audit (
@@ -26805,7 +26746,7 @@ init_db();
 init_idGenerator();
 init_walletLedgerService();
 init_notificationService();
-import { v4 as uuidv427 } from "uuid";
+import { v4 as uuidv426 } from "uuid";
 var OFFICIAL_PROMOTIONS = [
   { milestone: "20/20", unitsRequired: 20, bonusUsd: 5e3 },
   { milestone: "50/50", unitsRequired: 50, bonusUsd: 1e4 },
@@ -26844,7 +26785,7 @@ async function evaluateUserPromotions(userId) {
     const isQualified = leftUnits >= promo.unitsRequired && rightUnits >= promo.unitsRequired;
     const isAlreadyEarned = earnedMilestonesSet.has(promo.milestone);
     if (isQualified && !isAlreadyEarned) {
-      const bonusId = uuidv427();
+      const bonusId = uuidv426();
       const publicBonusId = generatePromotionBonusPublicId();
       await db.query(
         `
@@ -26963,7 +26904,599 @@ async function evaluateUserPromotions(userId) {
 
 // src/server/routes/promotionRoutes.ts
 init_leadershipRankService();
-init_promotionalService();
+
+// src/server/services/promotionalService.ts
+init_db();
+init_adminService();
+import { v4 as uuidv427 } from "uuid";
+async function getPromotionalOffers(adminOnly = false) {
+  const db = await getDb();
+  try {
+    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+    const fsSnap = await adminFirestore2.collection("promotional_offers").get();
+    if (!fsSnap.empty) {
+      for (const doc of fsSnap.docs) {
+        const fsData = doc.data();
+        const offerId = doc.id;
+        await db.query(`
+          INSERT INTO promotional_offers (
+            id, title, description, banner_image, offer_type, bonus_nodes_count,
+            bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
+            promotional_price_usd, discount_percent, badge_tag, total_allocated_slots, claimed_slots,
+            start_date, end_date, status, target_audience, priority_order, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, CURRENT_TIMESTAMP)
+          ON CONFLICT (id) DO UPDATE SET
+            status = $17,
+            title = COALESCE($2, promotional_offers.title),
+            claimed_slots = GREATEST(COALESCE(promotional_offers.claimed_slots, 0), COALESCE($14, 0))
+        `, [
+          offerId,
+          fsData.title || "Promotional Offer",
+          fsData.description || "",
+          fsData.bannerImage || "",
+          fsData.offerType || "BOGO_FREE_NODE",
+          fsData.bonusNodesCount ?? 1,
+          fsData.bonusMiningRewards ?? true,
+          fsData.bonusMatchingEnabled ?? false,
+          fsData.bonusReferralCommission ?? false,
+          fsData.promotionalPriceUsd ?? 1e3,
+          fsData.discountPercent ?? 0,
+          fsData.badgeTag || "HOT_DEAL",
+          fsData.totalAllocatedSlots ?? 100,
+          fsData.claimedSlots ?? 0,
+          fsData.startDate || (/* @__PURE__ */ new Date()).toISOString(),
+          fsData.endDate || new Date(Date.now() + 90 * 864e5).toISOString(),
+          fsData.status || "ACTIVE",
+          fsData.targetAudience || "ALL",
+          fsData.priorityOrder ?? 0
+        ]);
+      }
+    }
+  } catch (fsSyncErr) {
+    console.warn("[PromotionalService] Firestore offers sync notice:", fsSyncErr);
+  }
+  let query = `
+    SELECT id, title, description, banner_image, offer_type, bonus_nodes_count,
+           bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
+           COALESCE(promotional_price_usd, 1000.00) AS promotional_price_usd,
+           COALESCE(discount_percent, 0.00) AS discount_percent,
+           COALESCE(badge_tag, 'HOT_DEAL') AS badge_tag,
+           COALESCE(total_allocated_slots, 100) AS total_allocated_slots,
+           COALESCE(claimed_slots, 18) AS claimed_slots,
+           start_date, end_date, status, target_audience, priority_order, created_at 
+    FROM promotional_offers
+  `;
+  const params = [];
+  if (!adminOnly) {
+    query += ` WHERE status = 'ACTIVE' AND start_date <= CURRENT_TIMESTAMP AND end_date >= CURRENT_TIMESTAMP `;
+  }
+  query += ` ORDER BY priority_order ASC, created_at DESC `;
+  const res = await db.query(query, params);
+  return res.rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    description: r.description,
+    bannerImage: r.banner_image,
+    offerType: r.offer_type || "BOGO_FREE_NODE",
+    bonusNodesCount: Number(r.bonus_nodes_count ?? 1),
+    bonusMiningRewards: r.bonus_mining_rewards ?? true,
+    bonusMatchingEnabled: r.bonus_matching_enabled ?? false,
+    bonusReferralCommission: r.bonus_referral_commission ?? false,
+    promotionalPriceUsd: Number(r.promotional_price_usd ?? 1e3),
+    discountPercent: Number(r.discount_percent ?? 0),
+    badgeTag: r.badge_tag || "HOT_DEAL",
+    totalAllocatedSlots: Number(r.total_allocated_slots ?? 100),
+    claimedSlots: Number(r.claimed_slots ?? 18),
+    startDate: r.start_date,
+    endDate: r.end_date,
+    status: r.status,
+    targetAudience: r.target_audience,
+    priorityOrder: r.priority_order,
+    createdAt: r.created_at
+  }));
+}
+async function createPromotionalOffer(adminUserId, adminPublicId, offer) {
+  const db = await getDb();
+  const id = uuidv427();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.query(
+    `
+    INSERT INTO promotional_offers (
+      id, title, description, banner_image, offer_type, bonus_nodes_count,
+      bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
+      promotional_price_usd, discount_percent, badge_tag, total_allocated_slots, claimed_slots,
+      start_date, end_date, status, target_audience, priority_order
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+    `,
+    [
+      id,
+      offer.title,
+      offer.description,
+      offer.bannerImage,
+      offer.offerType || "BOGO_FREE_NODE",
+      offer.bonusNodesCount ?? 1,
+      offer.bonusMiningRewards ?? true,
+      offer.bonusMatchingEnabled ?? false,
+      offer.bonusReferralCommission ?? false,
+      offer.promotionalPriceUsd ?? 1e3,
+      offer.discountPercent ?? 0,
+      offer.badgeTag || "HOT_DEAL",
+      offer.totalAllocatedSlots ?? 100,
+      offer.claimedSlots ?? 0,
+      offer.startDate,
+      offer.endDate,
+      offer.status,
+      offer.targetAudience,
+      offer.priorityOrder
+    ]
+  );
+  const created = {
+    id,
+    ...offer,
+    promotionalPriceUsd: offer.promotionalPriceUsd ?? 1e3,
+    discountPercent: offer.discountPercent ?? 0,
+    badgeTag: offer.badgeTag || "HOT_DEAL",
+    totalAllocatedSlots: offer.totalAllocatedSlots ?? 100,
+    claimedSlots: offer.claimedSlots ?? 0,
+    createdAt: now
+  };
+  try {
+    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+    await adminFirestore2.collection("promotional_offers").doc(id).set({
+      ...created,
+      updatedAt: now
+    });
+  } catch (fsErr) {
+    console.warn("[PromotionalService] Firestore real-time offer sync warning:", fsErr);
+  }
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "CREATE_PROMOTIONAL_OFFER",
+    targetType: "promotional_offers",
+    targetId: id,
+    details: `Created promotional offer: "${offer.title}" (${offer.offerType || "BOGO_FREE_NODE"})`
+  });
+  return created;
+}
+async function updatePromotionalOffer(adminUserId, adminPublicId, id, offer) {
+  const db = await getDb();
+  const oldRes = await db.query(`SELECT * FROM promotional_offers WHERE id = $1`, [id]);
+  if (oldRes.rows.length === 0) {
+    throw new Error("Offer not found");
+  }
+  await db.query(
+    `
+    UPDATE promotional_offers
+    SET title = $1, description = $2, banner_image = $3, offer_type = $4, bonus_nodes_count = $5,
+        bonus_mining_rewards = $6, bonus_matching_enabled = $7, bonus_referral_commission = $8,
+        promotional_price_usd = $9, discount_percent = $10, badge_tag = $11, total_allocated_slots = $12, claimed_slots = $13,
+        start_date = $14, end_date = $15, status = $16, target_audience = $17, priority_order = $18
+    WHERE id = $19
+    `,
+    [
+      offer.title,
+      offer.description,
+      offer.bannerImage,
+      offer.offerType || "BOGO_FREE_NODE",
+      offer.bonusNodesCount ?? 1,
+      offer.bonusMiningRewards ?? true,
+      offer.bonusMatchingEnabled ?? false,
+      offer.bonusReferralCommission ?? false,
+      offer.promotionalPriceUsd ?? 1e3,
+      offer.discountPercent ?? 0,
+      offer.badgeTag || "HOT_DEAL",
+      offer.totalAllocatedSlots ?? 100,
+      offer.claimedSlots ?? (oldRes.rows[0].claimed_slots || 0),
+      offer.startDate,
+      offer.endDate,
+      offer.status,
+      offer.targetAudience,
+      offer.priorityOrder,
+      id
+    ]
+  );
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const updated = {
+    id,
+    ...offer,
+    promotionalPriceUsd: offer.promotionalPriceUsd ?? 1e3,
+    discountPercent: offer.discountPercent ?? 0,
+    badgeTag: offer.badgeTag || "HOT_DEAL",
+    totalAllocatedSlots: offer.totalAllocatedSlots ?? 100,
+    claimedSlots: offer.claimedSlots ?? (oldRes.rows[0].claimed_slots || 0),
+    createdAt: oldRes.rows[0].created_at
+  };
+  try {
+    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+    await adminFirestore2.collection("promotional_offers").doc(id).set({
+      ...updated,
+      updatedAt: now
+    });
+  } catch (fsErr) {
+    console.warn("[PromotionalService] Firestore real-time update sync warning:", fsErr);
+  }
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "UPDATE_PROMOTIONAL_OFFER",
+    targetType: "promotional_offers",
+    targetId: id,
+    details: `Updated promotional offer: "${offer.title}"`
+  });
+  return updated;
+}
+async function deletePromotionalOffer(adminUserId, adminPublicId, id) {
+  const db = await getDb();
+  const oldRes = await db.query(`SELECT title FROM promotional_offers WHERE id = $1`, [id]);
+  if (oldRes.rows.length === 0) {
+    return false;
+  }
+  await db.query(`DELETE FROM promotional_offers WHERE id = $1`, [id]);
+  try {
+    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+    await adminFirestore2.collection("promotional_offers").doc(id).delete();
+  } catch (fsErr) {
+    console.warn("[PromotionalService] Firestore real-time delete sync warning:", fsErr);
+  }
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "DELETE_PROMOTIONAL_OFFER",
+    targetType: "promotional_offers",
+    targetId: id,
+    details: `Deleted promotional offer: "${oldRes.rows[0].title}"`
+  });
+  return true;
+}
+async function claimAndPayPromotionalOffer(userId, offerId, preferredAsset = "USDT") {
+  const db = await getDb();
+  const offerRes = await db.query(
+    `
+    SELECT * FROM promotional_offers
+    WHERE id = $1
+      AND status = 'ACTIVE'
+      AND start_date <= CURRENT_TIMESTAMP
+      AND end_date >= CURRENT_TIMESTAMP
+      AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+    `,
+    [offerId]
+  );
+  if (offerRes.rows.length === 0) {
+    throw new Error("Promotional offer is no longer active or all allocated slots have been claimed.");
+  }
+  const offerRow = offerRes.rows[0];
+  const { purchaseNodeWithDepositBalance: purchaseNodeWithDepositBalance2 } = await Promise.resolve().then(() => (init_nodeOrderService(), nodeOrderService_exports));
+  const purchaseResult = await purchaseNodeWithDepositBalance2(userId, preferredAsset);
+  let updatedClaimedSlots = Number(offerRow.claimed_slots || 0) + 1;
+  if (offerRow.offer_type !== "BOGO_FREE_NODE") {
+    const slotRes = await db.query(
+      `
+      UPDATE promotional_offers
+      SET claimed_slots = COALESCE(claimed_slots, 0) + 1
+      WHERE id = $1 AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+      RETURNING claimed_slots
+      `,
+      [offerId]
+    );
+    if (slotRes.rows.length > 0) {
+      updatedClaimedSlots = Number(slotRes.rows[0].claimed_slots);
+    }
+  } else {
+    const refreshedSlotRes = await db.query(
+      `SELECT COALESCE(claimed_slots, 0) AS claimed_slots FROM promotional_offers WHERE id = $1`,
+      [offerId]
+    );
+    if (refreshedSlotRes.rows.length > 0) {
+      updatedClaimedSlots = Number(refreshedSlotRes.rows[0].claimed_slots);
+    }
+  }
+  try {
+    const { adminFirestore: adminFirestore2 } = await Promise.resolve().then(() => (init_firebase_admin(), firebase_admin_exports));
+    await adminFirestore2.collection("promotional_offers").doc(offerId).set(
+      {
+        claimedSlots: updatedClaimedSlots,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { merge: true }
+    );
+  } catch {
+  }
+  const offer = {
+    id: offerRow.id,
+    title: offerRow.title,
+    description: offerRow.description,
+    bannerImage: offerRow.banner_image,
+    offerType: offerRow.offer_type,
+    bonusNodesCount: Number(offerRow.bonus_nodes_count || 1),
+    bonusMiningRewards: offerRow.bonus_mining_rewards ?? true,
+    bonusMatchingEnabled: offerRow.bonus_matching_enabled ?? false,
+    bonusReferralCommission: offerRow.bonus_referral_commission ?? false,
+    promotionalPriceUsd: Number(offerRow.promotional_price_usd || 1e3),
+    discountPercent: Number(offerRow.discount_percent || 0),
+    badgeTag: offerRow.badge_tag || "HOT_DEAL",
+    totalAllocatedSlots: Number(offerRow.total_allocated_slots || 100),
+    claimedSlots: updatedClaimedSlots,
+    startDate: offerRow.start_date,
+    endDate: offerRow.end_date,
+    status: offerRow.status,
+    targetAudience: offerRow.target_audience,
+    priorityOrder: offerRow.priority_order,
+    createdAt: offerRow.created_at
+  };
+  return {
+    success: true,
+    order: purchaseResult.order,
+    node: purchaseResult.node,
+    bonusNodes: [],
+    offer,
+    depositDeducted: purchaseResult.depositDeducted,
+    message: `Promotional package "${offer.title}" successfully claimed and provisioned!`
+  };
+}
+async function getPromotionalBanners(adminOnly = false) {
+  const db = await getDb();
+  let query = `
+    SELECT id, content, image_url, cta_text, cta_destination, display_order, status, start_date, end_date, created_at 
+    FROM promotional_banners
+  `;
+  const params = [];
+  if (!adminOnly) {
+    query += ` WHERE status = 'ACTIVE' AND start_date <= CURRENT_TIMESTAMP AND end_date >= CURRENT_TIMESTAMP `;
+  }
+  query += ` ORDER BY display_order ASC, created_at DESC `;
+  const res = await db.query(query, params);
+  return res.rows.map((r) => ({
+    id: r.id,
+    content: r.content,
+    imageUrl: r.image_url,
+    ctaText: r.cta_text,
+    ctaDestination: r.cta_destination,
+    displayOrder: r.display_order,
+    status: r.status,
+    startDate: r.start_date,
+    endDate: r.end_date,
+    createdAt: r.created_at
+  }));
+}
+async function createPromotionalBanner(adminUserId, adminPublicId, banner) {
+  const db = await getDb();
+  const id = uuidv427();
+  await db.query(
+    `
+    INSERT INTO promotional_banners (id, content, image_url, cta_text, cta_destination, display_order, status, start_date, end_date)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `,
+    [
+      id,
+      banner.content,
+      banner.imageUrl,
+      banner.ctaText,
+      banner.ctaDestination,
+      banner.displayOrder,
+      banner.status,
+      banner.startDate,
+      banner.endDate
+    ]
+  );
+  const created = {
+    id,
+    ...banner,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "CREATE_PROMOTIONAL_BANNER",
+    targetType: "promotional_banners",
+    targetId: id,
+    details: `Created promotional banner: "${banner.content.substring(0, 30)}..."`
+  });
+  return created;
+}
+async function updatePromotionalBanner(adminUserId, adminPublicId, id, banner) {
+  const db = await getDb();
+  const oldRes = await db.query(`SELECT * FROM promotional_banners WHERE id = $1`, [id]);
+  if (oldRes.rows.length === 0) {
+    throw new Error("Banner not found");
+  }
+  await db.query(
+    `
+    UPDATE promotional_banners
+    SET content = $1, image_url = $2, cta_text = $3, cta_destination = $4, display_order = $5, status = $6, start_date = $7, end_date = $8
+    WHERE id = $9
+    `,
+    [
+      banner.content,
+      banner.imageUrl,
+      banner.ctaText,
+      banner.ctaDestination,
+      banner.displayOrder,
+      banner.status,
+      banner.startDate,
+      banner.endDate,
+      id
+    ]
+  );
+  const updated = {
+    id,
+    ...banner,
+    createdAt: oldRes.rows[0].created_at
+  };
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "UPDATE_PROMOTIONAL_BANNER",
+    targetType: "promotional_banners",
+    targetId: id,
+    details: `Updated promotional banner: "${banner.content.substring(0, 30)}..."`
+  });
+  return updated;
+}
+async function deletePromotionalBanner(adminUserId, adminPublicId, id) {
+  const db = await getDb();
+  const oldRes = await db.query(`SELECT content FROM promotional_banners WHERE id = $1`, [id]);
+  if (oldRes.rows.length === 0) {
+    return false;
+  }
+  await db.query(`DELETE FROM promotional_banners WHERE id = $1`, [id]);
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "DELETE_PROMOTIONAL_BANNER",
+    targetType: "promotional_banners",
+    targetId: id,
+    details: `Deleted promotional banner: "${oldRes.rows[0].content.substring(0, 30)}..."`
+  });
+  return true;
+}
+async function getLeaderboardSettings() {
+  const db = await getDb();
+  const res = await db.query(`SELECT value FROM promotional_settings WHERE key = 'leaderboard_metric'`);
+  if (res.rows.length === 0) {
+    return { metric: "DIRECT_REFERRALS" };
+  }
+  return { metric: JSON.parse(res.rows[0].value) };
+}
+async function updateLeaderboardSettings(adminUserId, adminPublicId, metric) {
+  const db = await getDb();
+  const oldSettings = await getLeaderboardSettings();
+  await db.query(
+    `
+    INSERT INTO promotional_settings (key, value)
+    VALUES ('leaderboard_metric', $1)
+    ON CONFLICT (key) DO UPDATE SET value = $1
+    `,
+    [JSON.stringify(metric)]
+  );
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "UPDATE_LEADERBOARD_METRIC",
+    targetType: "promotional_settings",
+    targetId: "leaderboard_metric",
+    details: `Changed leaderboard metric from "${oldSettings.metric}" to "${metric}"`
+  });
+  return metric;
+}
+async function getLeaderboard(metric) {
+  const db = await getDb();
+  const activeMetric = metric || (await getLeaderboardSettings()).metric;
+  let query = "";
+  if (activeMetric === "DIRECT_REFERRALS") {
+    query = `
+      SELECT u.id, u.public_id, u.full_name, COUNT(ur.user_id)::int AS score
+      FROM users u
+      INNER JOIN user_referrals ur ON u.id = ur.sponsor_user_id
+      GROUP BY u.id, u.public_id, u.full_name
+      ORDER BY score DESC, u.id
+      LIMIT 10
+    `;
+  } else if (activeMetric === "NODE_SALES") {
+    query = `
+      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(o.amount_usd), 0)::numeric::float AS score
+      FROM users u
+      INNER JOIN user_referrals ur ON u.id = ur.sponsor_user_id
+      INNER JOIN node_orders o ON ur.user_id = o.user_id
+      WHERE o.status = 'COMPLETED'
+      GROUP BY u.id, u.public_id, u.full_name
+      ORDER BY score DESC, u.id
+      LIMIT 10
+    `;
+  } else if (activeMetric === "BINARY_VOLUME") {
+    query = `
+      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(COALESCE(b.left_units, 0) + COALESCE(b.right_units, 0)), 0)::int AS score
+      FROM users u
+      INNER JOIN binary_daily_volumes b ON u.id = b.user_id
+      GROUP BY u.id, u.public_id, u.full_name
+      ORDER BY score DESC, u.id
+      LIMIT 10
+    `;
+  } else if (activeMetric === "MATCHING_PERFORMANCE") {
+    query = `
+      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(ms.total_bonus_usd), 0)::numeric::float AS score
+      FROM users u
+      INNER JOIN binary_matching_settlements ms ON u.id = ms.user_id
+      WHERE ms.status = 'COMPLETED'
+      GROUP BY u.id, u.public_id, u.full_name
+      ORDER BY score DESC, u.id
+      LIMIT 10
+    `;
+  } else {
+    query = `
+      SELECT id, public_id, full_name, 0::int AS score
+      FROM users
+      LIMIT 10
+    `;
+  }
+  const res = await db.query(query);
+  return res.rows.map((r, index) => {
+    const nameParts = r.full_name.trim().split(" ");
+    const safeDisplayName = nameParts.length > 1 ? `${nameParts[0]} ${nameParts[nameParts.length - 1][0]}.` : nameParts[0];
+    return {
+      rank: index + 1,
+      publicId: r.public_id,
+      displayName: safeDisplayName,
+      score: r.score
+    };
+  });
+}
+async function getPerformancePopupSettings() {
+  const db = await getDb();
+  const res = await db.query(`SELECT value FROM promotional_settings WHERE key = 'performance_popup'`);
+  if (res.rows.length === 0) {
+    return {
+      enabled: true,
+      metric: "DIRECT_REFERRALS",
+      topCount: 3,
+      durationSeconds: 5
+    };
+  }
+  return JSON.parse(res.rows[0].value);
+}
+async function updatePerformancePopupSettings(adminUserId, adminPublicId, settings) {
+  const db = await getDb();
+  const oldSettings = await getPerformancePopupSettings();
+  await db.query(
+    `
+    INSERT INTO promotional_settings (key, value)
+    VALUES ('performance_popup', $1)
+    ON CONFLICT (key) DO UPDATE SET value = $1
+    `,
+    [JSON.stringify(settings)]
+  );
+  await logAdminAction({
+    adminUserId,
+    adminPublicId,
+    action: "UPDATE_PERFORMANCE_POPUP_SETTINGS",
+    targetType: "promotional_settings",
+    targetId: "performance_popup",
+    details: `Updated performance popup settings: enabled=${settings.enabled}, metric=${settings.metric}, topCount=${settings.topCount}`
+  });
+  return settings;
+}
+async function getPerformancePopupData() {
+  const settings = await getPerformancePopupSettings();
+  if (!settings.enabled) {
+    return { enabled: false, users: [], displayDurationSeconds: settings.durationSeconds };
+  }
+  const leaders = await getLeaderboard(settings.metric);
+  const slicedLeaders = leaders.slice(0, settings.topCount);
+  return {
+    enabled: true,
+    metric: settings.metric,
+    displayDurationSeconds: settings.durationSeconds,
+    users: slicedLeaders.map((u) => ({
+      rank: u.rank,
+      displayName: u.displayName,
+      publicId: u.publicId,
+      achievementType: settings.metric === "DIRECT_REFERRALS" ? "Fast Growth" : settings.metric === "NODE_SALES" ? "Node Sales Leader" : settings.metric === "BINARY_VOLUME" ? "Matching Leader" : "Top Performer"
+    }))
+  };
+}
+
+// src/server/routes/promotionRoutes.ts
 init_systemConfigBroadcaster();
 var promotionRouter = Router9();
 promotionRouter.get(["/ranks/me", "/my-status"], requireAuth, async (req, res) => {
@@ -27389,7 +27922,7 @@ init_idGenerator();
 init_walletLedgerService();
 init_unilevelConfigService();
 init_tradingPoolService();
-import crypto9 from "crypto";
+import crypto10 from "crypto";
 import { v4 as uuidv428 } from "uuid";
 var VALID_PLAN_CODES = [
   "CHRONO_200D",
@@ -27622,7 +28155,7 @@ async function subscribeChronoVault(params) {
       VALUES ($1, $2, 'CHRONO_VAULT_SUBSCRIPTION', 'INFO', $3::jsonb, NOW())
       `,
       [
-        `TRACE-CVAULT-${Date.now()}-${crypto9.randomBytes(3).toString("hex")}`,
+        `TRACE-CVAULT-${Date.now()}-${crypto10.randomBytes(3).toString("hex")}`,
         userId,
         JSON.stringify({
           positionId,
@@ -28171,7 +28704,7 @@ init_idGenerator();
 init_tradingPoolService();
 init_unilevelConfigService();
 init_emailService();
-import crypto10 from "crypto";
+import crypto11 from "crypto";
 import { v4 as uuidv430 } from "uuid";
 var P2pTransferError = class extends Error {
   constructor(code, message, statusCode = 400) {
@@ -28201,7 +28734,7 @@ function sanitizeNote(raw) {
   return cleaned.length > 0 ? cleaned : null;
 }
 function generateTransferRef() {
-  const rand = crypto10.randomBytes(4).toString("hex").toUpperCase();
+  const rand = crypto11.randomBytes(4).toString("hex").toUpperCase();
   const stamp = (/* @__PURE__ */ new Date()).toISOString().slice(2, 10).replace(/-/g, "");
   return `P2P-${stamp}-${rand}`;
 }
@@ -28375,7 +28908,7 @@ async function requestP2pTransferOtp(params) {
       );
     }
   }
-  const rawOtp = String(crypto10.randomInt(1e5, 1e6));
+  const rawOtp = String(crypto11.randomInt(1e5, 1e6));
   const tokenHash = hashToken(rawOtp);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1e3);
   await db.transaction(async (trx) => {
@@ -30003,18 +30536,110 @@ async function runFinancialReconciliation(options) {
   let swapsChecked = 0;
   let ledgerEntriesChecked = 0;
   try {
-    const refCommsRes = await db.query(
-      `SELECT id, public_commission_id, sponsor_user_id, amount_usd, status FROM referral_commissions`
-    );
+    const [
+      allLedgerRes,
+      refCommsRes,
+      matchRes,
+      promoRes,
+      depRes,
+      swapRes,
+      wdrRes,
+      rewardRes,
+      usersRes,
+      tradingPosRes,
+      tradingPayoutRes,
+      vaultPosRes,
+      vaultPayoutRes,
+      unilevelPayoutRes,
+      rankPayoutRes,
+      nodeOrderRes
+    ] = await Promise.all([
+      db.query(
+        `SELECT id, public_txn_id, user_id, source_type, source_id, source_ref, amount, entry_type, currency FROM financial_ledger_entries`
+      ),
+      db.query(
+        `SELECT id, public_commission_id, sponsor_user_id, amount_usd, status FROM referral_commissions`
+      ),
+      db.query(
+        `SELECT id, public_settlement_id, user_id, total_bonus_usd, status FROM binary_matching_settlements WHERE total_bonus_usd > 0`
+      ),
+      db.query(
+        `SELECT id, public_bonus_id, user_id, amount_usd, milestone, status FROM promotion_bonuses WHERE status = 'EARNED'`
+      ),
+      db.query(
+        `SELECT id, public_deposit_id, user_id, asset, amount, status FROM blockchain_deposits WHERE status = 'CREDITED'`
+      ),
+      db.query(
+        `SELECT id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount, status FROM coin_swap_transactions WHERE status = 'COMPLETED'`
+      ),
+      db.query(
+        `SELECT id, public_withdrawal_id, user_id, amount, status FROM withdrawals`
+      ),
+      db.query(
+        `SELECT id, public_reward_id, owner_user_id, amount, status FROM node_rewards WHERE status IN ('ACCRUED', 'CLAIMED')`
+      ),
+      db.query(`SELECT id, public_id FROM users`),
+      db.query(`SELECT id FROM user_trading_positions`),
+      db.query(`SELECT id FROM trading_yield_payouts`),
+      db.query(`SELECT id FROM user_vault_positions`),
+      db.query(`SELECT id FROM vault_yield_payouts`),
+      db.query(`SELECT id FROM unilevel_royalty_payouts`),
+      db.query(`SELECT id FROM unilevel_rank_milestone_payouts`),
+      db.query(`SELECT id, public_order_id, user_id, status FROM node_orders`)
+    ]);
+    const [allPromoIdsRes, allDepIdsRes, allSwapIdsRes, allRewardIdsRes, allMatchIdsRes, resetCfgRes] = await Promise.all([
+      db.query(`SELECT id FROM promotion_bonuses`),
+      db.query(`SELECT id FROM blockchain_deposits`),
+      db.query(`SELECT id FROM coin_swap_transactions`),
+      db.query(`SELECT id FROM node_rewards`),
+      db.query(`SELECT id FROM binary_matching_settlements`),
+      db.query(
+        `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
+      ).catch(() => ({ rows: [] }))
+    ]);
+    const isPreLaunchResetCompleted = Number(resetCfgRes.rows[0]?.config_value || 0) >= 1;
+    const ledgerByTypeAndId = /* @__PURE__ */ new Map();
+    const ledgerByTypeAndRef = /* @__PURE__ */ new Map();
+    const phivoMinedByUser = /* @__PURE__ */ new Map();
+    const phivoSwappedByUser = /* @__PURE__ */ new Map();
+    const usdtStatsByUser = /* @__PURE__ */ new Map();
+    const pushMap = (m, key, row) => {
+      const arr = m.get(key);
+      if (arr) arr.push(row);
+      else m.set(key, [row]);
+    };
+    for (const row of allLedgerRes.rows) {
+      pushMap(ledgerByTypeAndId, `${row.source_type}|${row.entry_type}|${String(row.source_id)}`, row);
+      if (row.source_ref) {
+        pushMap(ledgerByTypeAndRef, `${row.source_type}|${row.entry_type}|${String(row.source_ref)}`, row);
+      }
+      if (row.currency === "USDT" || row.currency === "USD") {
+        const cur = usdtStatsByUser.get(row.user_id) || { credits: 0, debits: 0, reversals: 0 };
+        const amt = Number(row.amount || 0);
+        if (row.entry_type === "CREDIT") cur.credits += amt;
+        else if (row.entry_type === "DEBIT") cur.debits += amt;
+        else if (row.entry_type === "REVERSAL") cur.reversals += amt;
+        usdtStatsByUser.set(row.user_id, cur);
+      }
+    }
+    const findMatchingLedger = (sourceType, entryType, sourceId, sourceRef) => {
+      const byId = ledgerByTypeAndId.get(`${sourceType}|${entryType}|${String(sourceId)}`) || [];
+      if (!sourceRef) return byId;
+      const byRef = ledgerByTypeAndRef.get(`${sourceType}|${entryType}|${String(sourceRef)}`) || [];
+      if (byRef.length === 0) return byId;
+      if (byId.length === 0) return byRef;
+      const seen = new Set(byId.map((r) => r.id));
+      const merged = [...byId];
+      for (const r of byRef) {
+        if (!seen.has(r.id)) merged.push(r);
+      }
+      return merged;
+    };
     referralsChecked = refCommsRes.rows.length;
     for (const ref of refCommsRes.rows) {
       const expAmount = Number(ref.amount_usd);
-      const credits = await db.query(
-        `SELECT id, amount, entry_type, currency FROM financial_ledger_entries
-         WHERE source_type = 'REFERRAL_COMMISSION' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [ref.id, ref.public_commission_id]
-      );
-      if (credits.rows.length === 0) {
+      const credits = findMatchingLedger("REFERRAL_COMMISSION", "CREDIT", ref.id, ref.public_commission_id);
+      if (credits.length === 0) {
         issues.push({
           issueType: "MISSING_LEDGER_CREDIT",
           sourceType: "REFERRAL_COMMISSION",
@@ -30025,19 +30650,19 @@ async function runFinancialReconciliation(options) {
           userId: ref.sponsor_user_id,
           description: `Direct referral commission ${ref.public_commission_id} has no corresponding CREDIT entry in financial_ledger_entries.`
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: "DUPLICATE_LEDGER_CREDIT",
           sourceType: "REFERRAL_COMMISSION",
           sourceReference: ref.public_commission_id,
           asset: "USDT",
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: ref.sponsor_user_id,
-          description: `Direct referral commission ${ref.public_commission_id} has ${credits.rows.length} duplicate CREDIT entries in financial_ledger_entries.`
+          description: `Direct referral commission ${ref.public_commission_id} has ${credits.length} duplicate CREDIT entries in financial_ledger_entries.`
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30052,12 +30677,8 @@ async function runFinancialReconciliation(options) {
         }
       }
       if (ref.status === "REVERSED") {
-        const reversals = await db.query(
-          `SELECT id, amount FROM financial_ledger_entries
-           WHERE source_type = 'REFERRAL_COMMISSION' AND source_id = $1 AND entry_type = 'REVERSAL'`,
-          [ref.id]
-        );
-        if (reversals.rows.length === 0) {
+        const reversals = ledgerByTypeAndId.get(`REFERRAL_COMMISSION|REVERSAL|${String(ref.id)}`) || [];
+        if (reversals.length === 0) {
           issues.push({
             issueType: "INCORRECT_REVERSAL",
             sourceType: "REFERRAL_COMMISSION",
@@ -30071,18 +30692,14 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const matchRes = await db.query(
-      `SELECT id, public_settlement_id, user_id, total_bonus_usd, status FROM binary_matching_settlements WHERE total_bonus_usd > 0`
-    );
     matchingChecked = matchRes.rows.length;
     for (const m of matchRes.rows) {
+      if (isPreLaunchResetCompleted) {
+        continue;
+      }
       const expAmount = Number(m.total_bonus_usd);
-      const credits = await db.query(
-        `SELECT id, amount FROM financial_ledger_entries
-         WHERE source_type = 'MATCHING_BONUS' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [m.id, m.public_settlement_id]
-      );
-      if (credits.rows.length === 0) {
+      const credits = findMatchingLedger("MATCHING_BONUS", "CREDIT", m.id, m.public_settlement_id);
+      if (credits.length === 0) {
         issues.push({
           issueType: "MISSING_LEDGER_CREDIT",
           sourceType: "MATCHING_BONUS",
@@ -30093,19 +30710,19 @@ async function runFinancialReconciliation(options) {
           userId: m.user_id,
           description: `Matching settlement ${m.public_settlement_id} ($${expAmount.toFixed(2)}) is missing ledger CREDIT entry.`
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: "DUPLICATE_LEDGER_CREDIT",
           sourceType: "MATCHING_BONUS",
           sourceReference: m.public_settlement_id,
           asset: "USDT",
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: m.user_id,
           description: `Matching settlement ${m.public_settlement_id} has duplicate ledger credits.`
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30120,18 +30737,11 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const promoRes = await db.query(
-      `SELECT id, public_bonus_id, user_id, amount_usd, milestone, status FROM promotion_bonuses WHERE status = 'EARNED'`
-    );
     promotionsChecked = promoRes.rows.length;
     for (const p of promoRes.rows) {
       const expAmount = Number(p.amount_usd);
-      const credits = await db.query(
-        `SELECT id, amount FROM financial_ledger_entries
-         WHERE source_type = 'PROMOTION_BONUS' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [p.id, p.public_bonus_id]
-      );
-      if (credits.rows.length === 0) {
+      const credits = findMatchingLedger("PROMOTION_BONUS", "CREDIT", p.id, p.public_bonus_id);
+      if (credits.length === 0) {
         issues.push({
           issueType: "MISSING_LEDGER_CREDIT",
           sourceType: "PROMOTION_BONUS",
@@ -30142,19 +30752,19 @@ async function runFinancialReconciliation(options) {
           userId: p.user_id,
           description: `Promotion bonus ${p.public_bonus_id} (${p.milestone}) is missing ledger CREDIT entry.`
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: "DUPLICATE_LEDGER_CREDIT",
           sourceType: "PROMOTION_BONUS",
           sourceReference: p.public_bonus_id,
           asset: "USDT",
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: p.user_id,
           description: `Promotion bonus ${p.public_bonus_id} has duplicate ledger credits.`
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30169,18 +30779,11 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const depRes = await db.query(
-      `SELECT id, public_deposit_id, user_id, asset, amount, status FROM blockchain_deposits WHERE status = 'CREDITED'`
-    );
     depositsChecked = depRes.rows.length;
     for (const d of depRes.rows) {
       const expAmount = Number(d.amount);
-      const credits = await db.query(
-        `SELECT id, amount, currency FROM financial_ledger_entries
-         WHERE source_type = 'BLOCKCHAIN_DEPOSIT' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [d.id, d.public_deposit_id]
-      );
-      if (credits.rows.length === 0) {
+      const credits = findMatchingLedger("BLOCKCHAIN_DEPOSIT", "CREDIT", d.id, d.public_deposit_id);
+      if (credits.length === 0) {
         issues.push({
           issueType: "MISSING_LEDGER_CREDIT",
           sourceType: "BLOCKCHAIN_DEPOSIT",
@@ -30191,19 +30794,19 @@ async function runFinancialReconciliation(options) {
           userId: d.user_id,
           description: `Blockchain deposit ${d.public_deposit_id} is marked CREDITED but has no entry in financial_ledger_entries.`
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: "DUPLICATE_LEDGER_CREDIT",
           sourceType: "BLOCKCHAIN_DEPOSIT",
           sourceReference: d.public_deposit_id,
           asset: "USDT",
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: d.user_id,
           description: `Blockchain deposit ${d.public_deposit_id} has duplicate ledger credits.`
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30218,14 +30821,12 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const swapRes = await db.query(
-      `SELECT id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount, status FROM coin_swap_transactions WHERE status = 'COMPLETED'`
-    );
     swapsChecked = swapRes.rows.length;
     for (const s of swapRes.rows) {
       const expUsdtAmount = Number(s.usdt_amount);
       const coinAmount = Number(s.coin_amount);
       const rateUsdt = Number(s.rate_usdt);
+      phivoSwappedByUser.set(s.user_id, (phivoSwappedByUser.get(s.user_id) || 0) + coinAmount);
       const calculatedUsdt = Math.round(coinAmount * rateUsdt * 1e4) / 1e4;
       if (Math.abs(calculatedUsdt - expUsdtAmount) > 0.01) {
         issues.push({
@@ -30239,12 +30840,8 @@ async function runFinancialReconciliation(options) {
           description: `Coin swap ${s.public_swap_id} exchange calculation mismatch: ${coinAmount} @ ${rateUsdt} should equal ${calculatedUsdt} USDT, found ${expUsdtAmount} USDT.`
         });
       }
-      const credits = await db.query(
-        `SELECT id, amount, currency FROM financial_ledger_entries
-         WHERE source_type = 'COIN_SWAP' AND source_id = $1 AND entry_type = 'CREDIT'`,
-        [s.id]
-      );
-      if (credits.rows.length === 0) {
+      const credits = ledgerByTypeAndId.get(`COIN_SWAP|CREDIT|${String(s.id)}`) || [];
+      if (credits.length === 0) {
         issues.push({
           issueType: "MISSING_LEDGER_CREDIT",
           sourceType: "COIN_SWAP",
@@ -30255,19 +30852,19 @@ async function runFinancialReconciliation(options) {
           userId: s.user_id,
           description: `Completed swap ${s.public_swap_id} has no corresponding USDT credit in financial ledger.`
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: "DUPLICATE_LEDGER_CREDIT",
           sourceType: "COIN_SWAP",
           sourceReference: s.public_swap_id,
           asset: "USDT",
           expectedAmount: expUsdtAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: s.user_id,
           description: `Completed swap ${s.public_swap_id} has duplicate USDT credits in financial ledger.`
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expUsdtAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30282,18 +30879,11 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const wdrRes = await db.query(
-      `SELECT id, public_withdrawal_id, user_id, amount, status FROM withdrawals`
-    );
     withdrawalsChecked = wdrRes.rows.length;
     for (const w of wdrRes.rows) {
       const expAmount = Number(w.amount);
-      const debits = await db.query(
-        `SELECT id, amount FROM financial_ledger_entries
-         WHERE source_type = 'WITHDRAWAL' AND source_id = $1 AND entry_type = 'DEBIT'`,
-        [w.id]
-      );
-      if (debits.rows.length === 0) {
+      const debits = ledgerByTypeAndId.get(`WITHDRAWAL|DEBIT|${String(w.id)}`) || [];
+      if (debits.length === 0) {
         issues.push({
           issueType: "WITHDRAWAL_RESERVATION_MISMATCH",
           sourceType: "WITHDRAWAL",
@@ -30305,7 +30895,7 @@ async function runFinancialReconciliation(options) {
           description: `Withdrawal ${w.public_withdrawal_id} has no DEBIT entry reserving funds in financial ledger.`
         });
       } else {
-        const actDebit = Number(debits.rows[0].amount);
+        const actDebit = Number(debits[0].amount);
         if (Math.abs(actDebit - expAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30320,12 +30910,8 @@ async function runFinancialReconciliation(options) {
         }
       }
       if (w.status === "REJECTED" || w.status === "CANCELLED" || w.status === "FAILED") {
-        const reversals = await db.query(
-          `SELECT id, amount FROM financial_ledger_entries
-           WHERE source_type = 'WITHDRAWAL' AND source_id = $1 AND entry_type = 'REVERSAL'`,
-          [w.id]
-        );
-        if (reversals.rows.length === 0) {
+        const reversals = ledgerByTypeAndId.get(`WITHDRAWAL|REVERSAL|${String(w.id)}`) || [];
+        if (reversals.length === 0) {
           issues.push({
             issueType: "INCORRECT_REVERSAL",
             sourceType: "WITHDRAWAL",
@@ -30339,18 +30925,12 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const rewardRes = await db.query(
-      `SELECT id, public_reward_id, owner_user_id, amount, status FROM node_rewards WHERE status IN ('ACCRUED', 'CLAIMED')`
-    );
     miningRewardsChecked = rewardRes.rows.length;
     for (const r of rewardRes.rows) {
       const expAmount = Number(r.amount);
-      const credits = await db.query(
-        `SELECT id, amount, currency FROM financial_ledger_entries
-         WHERE source_type = 'NODE_REWARD' AND source_id = $1 AND entry_type = 'CREDIT'`,
-        [r.id]
-      );
-      if (credits.rows.length === 0) {
+      phivoMinedByUser.set(r.owner_user_id, (phivoMinedByUser.get(r.owner_user_id) || 0) + expAmount);
+      const credits = ledgerByTypeAndId.get(`NODE_REWARD|CREDIT|${String(r.id)}`) || [];
+      if (credits.length === 0) {
         issues.push({
           issueType: "MISSING_LEDGER_CREDIT",
           sourceType: "NODE_REWARD",
@@ -30361,19 +30941,19 @@ async function runFinancialReconciliation(options) {
           userId: r.owner_user_id,
           description: `Node mining reward ${r.public_reward_id} (${expAmount} PHIVO) is missing corresponding CREDIT entry in financial ledger.`
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: "DUPLICATE_LEDGER_CREDIT",
           sourceType: "NODE_REWARD",
           sourceReference: r.public_reward_id,
           asset: "PHIVO",
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, row) => sum + Number(row.amount), 0),
+          actualAmount: credits.reduce((sum, row) => sum + Number(row.amount), 0),
           userId: r.owner_user_id,
           description: `Node mining reward ${r.public_reward_id} has duplicate credit entries in ledger.`
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 1e-4) {
           issues.push({
             issueType: "MISMATCHED_SOURCE_AMOUNT",
@@ -30388,95 +30968,91 @@ async function runFinancialReconciliation(options) {
         }
       }
     }
-    const allLedgerRes = await db.query(
-      `SELECT id, public_txn_id, user_id, source_type, source_id, amount, entry_type, currency FROM financial_ledger_entries`
-    );
     ledgerEntriesChecked = allLedgerRes.rows.length;
+    const refIds = new Set(refCommsRes.rows.map((r) => String(r.id)));
+    const matchIds = new Set(allMatchIdsRes.rows.map((r) => String(r.id)));
+    const promoIds = new Set(allPromoIdsRes.rows.map((r) => String(r.id)));
+    const rewardIds = new Set(allRewardIdsRes.rows.map((r) => String(r.id)));
+    const depIds = new Set(allDepIdsRes.rows.map((r) => String(r.id)));
+    const swapIds = new Set(allSwapIdsRes.rows.map((r) => String(r.id)));
+    const wdrIds = new Set(wdrRes.rows.map((r) => String(r.id)));
+    const tradingPosIds = new Set(tradingPosRes.rows.map((r) => String(r.id)));
+    const tradingPayoutIds = new Set(tradingPayoutRes.rows.map((r) => String(r.id)));
+    const vaultPosIds = new Set(vaultPosRes.rows.map((r) => String(r.id)));
+    const vaultPayoutIds = new Set(vaultPayoutRes.rows.map((r) => String(r.id)));
+    const unilevelPayoutIds = new Set(unilevelPayoutRes.rows.map((r) => String(r.id)));
+    const rankPayoutIds = new Set(rankPayoutRes.rows.map((r) => String(r.id)));
+    const nodeOrderIds = new Set(nodeOrderRes.rows.map((r) => String(r.id)));
+    const nodeOrderRefs = new Set(nodeOrderRes.rows.map((r) => String(r.public_order_id)));
+    const completedOrderUserIds = new Set(
+      nodeOrderRes.rows.filter((r) => r.status === "COMPLETED").map((r) => String(r.user_id))
+    );
+    const isValidNodePurchaseEntry = (r) => nodeOrderIds.has(String(r.source_id)) || Boolean(r.source_ref && nodeOrderRefs.has(String(r.source_ref))) || String(r.public_txn_id || "").startsWith("PHX-TXN-NOD-") && String(r.source_ref || "").startsWith("ORD-PHX-") && completedOrderUserIds.has(String(r.user_id));
+    const pairedSeedPurchaseUsers = new Set(
+      allLedgerRes.rows.filter(
+        (r) => r.source_type === "NODE_PURCHASE" && r.entry_type === "DEBIT" && String(r.public_txn_id || "").startsWith("PHX-TXN-NOD-") && isValidNodePurchaseEntry(r)
+      ).map((r) => `${r.user_id}|${Number(r.amount || 0).toFixed(2)}`)
+    );
     for (const entry of allLedgerRes.rows) {
+      const sid = String(entry.source_id);
       let domainFound = false;
       switch (entry.source_type) {
-        case "REFERRAL_COMMISSION": {
-          const chk = await db.query(`SELECT id FROM referral_commissions WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "REFERRAL_COMMISSION":
+          domainFound = refIds.has(sid);
           break;
-        }
-        case "MATCHING_BONUS": {
-          const chk = await db.query(`SELECT id FROM binary_matching_settlements WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "MATCHING_BONUS":
+          domainFound = matchIds.has(sid);
           break;
-        }
-        case "PROMOTION_BONUS": {
-          const chk = await db.query(`SELECT id FROM promotion_bonuses WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "PROMOTION_BONUS":
+          domainFound = promoIds.has(sid);
           break;
-        }
-        case "NODE_REWARD": {
-          const chk = await db.query(`SELECT id FROM node_rewards WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "NODE_REWARD":
+          domainFound = rewardIds.has(sid);
           break;
-        }
-        case "BLOCKCHAIN_DEPOSIT": {
-          const chk = await db.query(`SELECT id FROM blockchain_deposits WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "BLOCKCHAIN_DEPOSIT":
+          domainFound = depIds.has(sid) || String(entry.public_txn_id || "").startsWith("PHX-TXN-DEP-") && pairedSeedPurchaseUsers.has(`${entry.user_id}|${Number(entry.amount || 0).toFixed(2)}`);
           break;
-        }
-        case "COIN_SWAP": {
-          const chk = await db.query(`SELECT id FROM coin_swap_transactions WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "COIN_SWAP":
+          domainFound = swapIds.has(sid);
           break;
-        }
-        case "WITHDRAWAL": {
-          const chk = await db.query(`SELECT id FROM withdrawals WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case "WITHDRAWAL":
+          domainFound = wdrIds.has(sid);
           break;
-        }
         case "TRADING_POOL_DEPOSIT":
-        case "TRADING_POOL_PRINCIPAL_RETURN": {
-          const chk = await db.query(`SELECT id FROM user_trading_positions WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "TRADING_POOL_PRINCIPAL_RETURN":
+        case "TRADING_POOL_PRINCIPAL_REDEMPTION":
+          domainFound = tradingPosIds.has(sid);
           break;
-        }
-        case "TRADING_POOL_YIELD": {
-          const chk = await db.query(`SELECT id FROM trading_yield_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "TRADING_POOL_YIELD":
+          domainFound = tradingPayoutIds.has(sid);
           break;
-        }
         case "CHRONO_VAULT_STAKING":
-        case "CHRONO_VAULT_MATURITY": {
-          const chk = await db.query(`SELECT id FROM user_vault_positions WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "CHRONO_VAULT_MATURITY":
+          domainFound = vaultPosIds.has(sid);
           break;
-        }
-        case "CHRONO_VAULT_YIELD": {
-          const chk = await db.query(`SELECT id FROM vault_yield_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "CHRONO_VAULT_YIELD":
+          domainFound = vaultPayoutIds.has(sid);
           break;
-        }
-        case "UNILEVEL_ROYALTY": {
-          const chk = await db.query(`SELECT id FROM unilevel_royalty_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "UNILEVEL_ROYALTY":
+          domainFound = unilevelPayoutIds.has(sid);
           break;
-        }
-        case "LEADERSHIP_RANK_REWARD": {
-          const chk = await db.query(`SELECT id FROM unilevel_rank_milestone_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "LEADERSHIP_RANK_REWARD":
+          domainFound = rankPayoutIds.has(sid);
           break;
-        }
-        case "NODE_PURCHASE": {
-          const chk = await db.query(`SELECT id FROM node_orders WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case "NODE_PURCHASE":
+          domainFound = isValidNodePurchaseEntry(entry);
           break;
-        }
         case "WALLET_TRANSFER":
         case "ADMIN_ADJUSTMENT":
         case "USDT_DEPOSIT":
         case "BNB_DEPOSIT":
         case "DEPOSIT_CREDIT":
         case "GLOBAL_TURNOVER_POOL":
-        case "FOUNDERS_COUNCIL_DIVIDEND": {
+        case "FOUNDERS_COUNCIL_DIVIDEND":
+        case "P2P_TRANSFER_SENT":
+        case "P2P_TRANSFER_RECEIVED":
           domainFound = true;
           break;
-        }
         default:
           domainFound = false;
       }
@@ -30493,18 +31069,9 @@ async function runFinancialReconciliation(options) {
         });
       }
     }
-    const usersRes = await db.query(`SELECT id, public_id FROM users`);
     for (const u of usersRes.rows) {
-      const minedPhivoRes = await db.query(
-        `SELECT COALESCE(SUM(amount), 0) as total FROM node_rewards WHERE owner_user_id = $1 AND status IN ('ACCRUED', 'CLAIMED')`,
-        [u.id]
-      );
-      const swappedPhivoRes = await db.query(
-        `SELECT COALESCE(SUM(coin_amount), 0) as total FROM coin_swap_transactions WHERE user_id = $1 AND status = 'COMPLETED'`,
-        [u.id]
-      );
-      const minedPhivo = Number(minedPhivoRes.rows[0].total);
-      const swappedPhivo = Number(swappedPhivoRes.rows[0].total);
+      const minedPhivo = phivoMinedByUser.get(u.id) || 0;
+      const swappedPhivo = phivoSwappedByUser.get(u.id) || 0;
       const netPhivo = minedPhivo - swappedPhivo;
       if (netPhivo < -1e-6) {
         issues.push({
@@ -30518,21 +31085,8 @@ async function runFinancialReconciliation(options) {
           description: `User ${u.public_id} has negative PHIVO balance (${netPhivo.toFixed(4)} PHIVO). Mined ${minedPhivo.toFixed(4)}, Swapped ${swappedPhivo.toFixed(4)}.`
         });
       }
-      const usdtLedgerRes = await db.query(
-        `
-        SELECT 
-          COALESCE(SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END), 0) as credits,
-          COALESCE(SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END), 0) as debits,
-          COALESCE(SUM(CASE WHEN entry_type = 'REVERSAL' THEN amount ELSE 0 END), 0) as reversals
-        FROM financial_ledger_entries
-        WHERE user_id = $1 AND (currency = 'USDT' OR currency = 'USD')
-        `,
-        [u.id]
-      );
-      const credits = Number(usdtLedgerRes.rows[0].credits);
-      const debits = Number(usdtLedgerRes.rows[0].debits);
-      const reversals = Number(usdtLedgerRes.rows[0].reversals);
-      const netUsdt = credits - debits + reversals;
+      const usdtStats = usdtStatsByUser.get(u.id) || { credits: 0, debits: 0, reversals: 0 };
+      const netUsdt = usdtStats.credits - usdtStats.debits + usdtStats.reversals;
       if (netUsdt < -1e-4) {
         issues.push({
           issueType: "ASSET_BALANCE_NEGATIVE",
@@ -30798,6 +31352,7 @@ function startDailyAuditScheduler() {
 }
 
 // src/config/integrationConfig.ts
+init_databaseConfig();
 import { ethers as ethers4 } from "ethers";
 function validateProductionConfig() {
   const env = (process.env.APP_ENV || process.env.NODE_ENV || "production").toLowerCase();
@@ -30807,11 +31362,16 @@ function validateProductionConfig() {
     return;
   }
   const missingOrInvalid = [];
-  const rawDbUrl = process.env.DATABASE_URL?.trim();
-  const databaseUrl = rawDbUrl ? rawDbUrl.replace(/^(['"])(.*)\1$/, "$2").trim() : "";
+  const databaseUrl = getDatabaseUrlFromEnv() || "";
   if (databaseUrl) {
-    if (databaseUrl.includes("placeholder") || databaseUrl.includes("YOUR_") || !databaseUrl.startsWith("postgres://") && !databaseUrl.startsWith("postgresql://")) {
-      missingOrInvalid.push("DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://");
+    const instanceCheck = validateDatabaseInstance(databaseUrl);
+    if (!instanceCheck.valid) {
+      missingOrInvalid.push(
+        ...instanceCheck.errors,
+        "DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://"
+      );
+    } else if (instanceCheck.driftDetected) {
+      console.warn(`[CONFIG_DRIFT_WARNING] ${instanceCheck.warnings.join(" | ")}`);
     }
   } else {
     missingOrInvalid.push("DATABASE_URL is required in production mode (Cloud SQL PostgreSQL)");
@@ -34701,7 +35261,7 @@ notificationRouter.get("/push-status", requireAuth, async (req, res) => {
 // src/server/routes/emailWebhookRoutes.ts
 init_emailService();
 import { Router as Router19 } from "express";
-import crypto12 from "crypto";
+import crypto13 from "crypto";
 var emailWebhookRouter = Router19();
 function verifyCryptographicSignature(rawBody, headers, secret) {
   const svixId = headers["svix-id"] || headers["webhook-id"];
@@ -34739,15 +35299,15 @@ function verifyCryptographicSignature(rawBody, headers, secret) {
   }
   const signatures = svixSignature.split(" ");
   for (const key of keyCandidates) {
-    const hmacHex = crypto12.createHmac("sha256", key).update(toSign).digest("hex");
-    const hmacBase64 = crypto12.createHmac("sha256", key).update(toSign).digest("base64");
+    const hmacHex = crypto13.createHmac("sha256", key).update(toSign).digest("hex");
+    const hmacBase64 = crypto13.createHmac("sha256", key).update(toSign).digest("base64");
     for (const sig of signatures) {
       const parts = sig.split(",");
       const targetSig = parts.length === 2 ? parts[1] : sig;
       try {
         const expectedBuf = Buffer.from(targetSig, "hex");
         const computedBuf = Buffer.from(hmacHex, "hex");
-        if (expectedBuf.length === computedBuf.length && crypto12.timingSafeEqual(expectedBuf, computedBuf)) {
+        if (expectedBuf.length === computedBuf.length && crypto13.timingSafeEqual(expectedBuf, computedBuf)) {
           return true;
         }
       } catch {
@@ -34755,7 +35315,7 @@ function verifyCryptographicSignature(rawBody, headers, secret) {
       try {
         const expectedBuf = Buffer.from(targetSig, "base64");
         const computedBuf = Buffer.from(hmacBase64, "base64");
-        if (expectedBuf.length === computedBuf.length && crypto12.timingSafeEqual(expectedBuf, computedBuf)) {
+        if (expectedBuf.length === computedBuf.length && crypto13.timingSafeEqual(expectedBuf, computedBuf)) {
           return true;
         }
       } catch {
@@ -36649,7 +37209,7 @@ init_tradingPoolService();
 init_unilevelConfigService();
 init_tradingYieldEpochService();
 import { Router as Router24 } from "express";
-import crypto13 from "crypto";
+import crypto14 from "crypto";
 var tradingPoolRouter = Router24();
 var adminTradingPoolRouter = Router24();
 async function optionalAuth2(req, _res, next) {
@@ -36817,7 +37377,7 @@ async function handleAdminSettleTradingEpoch(req, res) {
         VALUES ($1, $2, 'ADMIN_SETTLE_TRADING_POOL_EPOCH', 'INFO', $3::jsonb, NOW())
         `,
         [
-          `TRACE-QALPHA-SETTLE-${Date.now()}-${crypto13.randomBytes(3).toString("hex")}`,
+          `TRACE-QALPHA-SETTLE-${Date.now()}-${crypto14.randomBytes(3).toString("hex")}`,
           req.user?.id || null,
           JSON.stringify({
             requestedTradingDate: targetDate || "LATEST_COMPLETED_UTC",
@@ -36849,7 +37409,7 @@ init_authMiddleware();
 init_db();
 init_crypto();
 import { Router as Router25 } from "express";
-import crypto14 from "crypto";
+import crypto15 from "crypto";
 
 // src/server/services/chronoVaultEpochService.ts
 init_db();
@@ -36859,6 +37419,7 @@ init_tradingYieldEpochService();
 import { v4 as uuidv442 } from "uuid";
 init_unilevelConfigService();
 init_unilevelYieldEventService();
+var CHRONO_VAULT_ADVISORY_LOCK_KEY = 71001004;
 var chronoVaultSettlementLock = Promise.resolve();
 async function withChronoVaultSettlementLock(fn) {
   const prev = chronoVaultSettlementLock;
@@ -36869,7 +37430,15 @@ async function withChronoVaultSettlementLock(fn) {
   chronoVaultSettlementLock = prev.then(() => next);
   try {
     await prev;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      CHRONO_VAULT_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12e3 }
+    );
+    if (!acquired) {
+      throw new Error("CHRONO_VAULT_LOCK_BUSY: Another container is currently settling Chrono Vault yield.");
+    }
+    return result;
   } finally {
     release();
   }
@@ -37543,7 +38112,7 @@ async function handleAdminSettleChronoVaultEpoch(req, res) {
         VALUES ($1, $2, 'ADMIN_SETTLE_CHRONO_VAULT_EPOCH', 'INFO', $3::jsonb, NOW())
         `,
         [
-          `TRACE-CVAULT-SETTLE-${Date.now()}-${crypto14.randomBytes(3).toString("hex")}`,
+          `TRACE-CVAULT-SETTLE-${Date.now()}-${crypto15.randomBytes(3).toString("hex")}`,
           req.user?.id || null,
           JSON.stringify({
             requestedEpochDate: targetDate || "LATEST_COMPLETED_UTC",
@@ -37575,7 +38144,7 @@ init_authMiddleware();
 init_db();
 init_roiGenerationService();
 import { Router as Router26 } from "express";
-import crypto15 from "crypto";
+import crypto16 from "crypto";
 var unilevelRoyaltyRouter = Router26();
 var adminUnilevelRoyaltyRouter = Router26();
 unilevelRoyaltyRouter.get(
@@ -37610,7 +38179,7 @@ adminUnilevelRoyaltyRouter.post(
       const result = await processPendingUnilevelYieldEvents(limit);
       try {
         const db = await getDb();
-        const traceId = `UNILEVEL-PROC-${Date.now()}-${crypto15.randomBytes(4).toString("hex").toUpperCase()}`;
+        const traceId = `UNILEVEL-PROC-${Date.now()}-${crypto16.randomBytes(4).toString("hex").toUpperCase()}`;
         await db.query(
           `
           INSERT INTO security_audit_logs (
@@ -37650,7 +38219,7 @@ init_authMiddleware();
 init_db();
 init_unilevelRankService();
 import { Router as Router27 } from "express";
-import crypto16 from "crypto";
+import crypto17 from "crypto";
 var unilevelRankRouter = Router27();
 var adminUnilevelRankRouter = Router27();
 unilevelRankRouter.get(
@@ -37696,7 +38265,7 @@ adminUnilevelRankRouter.post(
       }
       try {
         const db = await getDb();
-        const traceId = `RANK-EVAL-${Date.now()}-${crypto16.randomBytes(4).toString("hex").toUpperCase()}`;
+        const traceId = `RANK-EVAL-${Date.now()}-${crypto17.randomBytes(4).toString("hex").toUpperCase()}`;
         await db.query(
           `
           INSERT INTO security_audit_logs (
@@ -37827,6 +38396,7 @@ async function checkEpochFreshness() {
 }
 
 // src/server/routes/healthRoutes.ts
+init_databaseConfig();
 var healthRouter = Router28();
 healthRouter.get("/", async (_req, res) => {
   const startedAt = Date.now();
@@ -37874,6 +38444,7 @@ healthRouter.get("/", async (_req, res) => {
     const isProduction = (process.env.APP_ENV || "").toLowerCase() === "production" || (process.env.NODE_ENV || "").toLowerCase() === "production";
     const isVolatileInProd = isProduction && poolStats.engine !== "pg";
     const schemaReady = missingTables.length === 0 && !isVolatileInProd;
+    const instanceCheck = validateDatabaseInstance(void 0, { strict: false });
     res.status(schemaReady ? 200 : 503).json({
       status: schemaReady ? "healthy" : "degraded",
       service: "PHIVONEX Core Engine",
@@ -37882,6 +38453,13 @@ healthRouter.get("/", async (_req, res) => {
       ...missingTables.length > 0 ? { missingTables } : {},
       ...isVolatileInProd ? { error: "PRODUCTION_PGLITE_FORBIDDEN" } : {},
       pool: poolStats,
+      instanceValidation: {
+        expectedInstance: instanceCheck.expectedInstance,
+        detectedInstance: instanceCheck.detectedInstance,
+        instanceMatched: instanceCheck.instanceMatched,
+        driftDetected: instanceCheck.driftDetected,
+        hostMode: instanceCheck.hostMode
+      },
       latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: (/* @__PURE__ */ new Date()).toISOString()

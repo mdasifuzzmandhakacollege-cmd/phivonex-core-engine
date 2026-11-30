@@ -1,4 +1,4 @@
-import { getDb, isTransientDbConnectionError, sanitizeDbErrorMessage } from '../db/db';
+import { getDb, isTransientDbConnectionError, sanitizeDbErrorMessage, withDistributedAdvisoryLock } from '../db/db';
 import { v4 as uuidv4 } from 'uuid';
 import { generateEpochPublicId, generateRewardPublicId } from '../utils/idGenerator';
 import { getConfiguredRewardPerNode, REWARD_CURRENCY } from '../config/rewardConfig';
@@ -12,7 +12,8 @@ import { parseAmountToScaledBigInt, formatScaledBigInt } from './tradingPoolServ
 import { processPendingUnilevelYieldEvents } from './roiGenerationService';
 import { isFeatureSwitchEnabled } from './unilevelConfigService';
 
-// Process-level mutex serializing automatic and manual reward epoch distributions
+// Process-level mutex + cross-container PostgreSQL advisory lock serializing reward epoch distributions
+const REWARD_SETTLEMENT_ADVISORY_LOCK_KEY = 71001001;
 let rewardSettlementLock: Promise<void> = Promise.resolve();
 async function withRewardSettlementLock<T>(fn: () => Promise<T>): Promise<T> {
   const prevLock = rewardSettlementLock;
@@ -23,7 +24,16 @@ async function withRewardSettlementLock<T>(fn: () => Promise<T>): Promise<T> {
   rewardSettlementLock = prevLock.then(() => nextLock);
   try {
     await prevLock;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      REWARD_SETTLEMENT_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12000 }
+    );
+    if (!acquired) {
+      console.log('[RewardAutomation] Peer Cloud Run container holds advisory lock; skipping duplicate sweep.');
+      return undefined as unknown as T;
+    }
+    return result as T;
   } finally {
     releaseLock();
   }
@@ -355,7 +365,6 @@ export async function closeAndSettleEpoch(
       AND owner_user_id IS NOT NULL 
       AND (activated_at IS NULL OR activated_at <= $2)
       AND COALESCE(distributed_phivo, 0) < COALESCE(lifetime_phivo_allocation, 10000.00)
-      AND ($3::boolean = false OR nodes.last_reward_date IS NULL OR nodes.last_reward_date < ($4::text)::date)
       AND ($1::text IS NULL OR id::text = $1 OR public_node_id = $1)
       AND (
         $3::boolean = false
@@ -720,7 +729,7 @@ export async function closeAndSettleEpoch(
 
   // Trigger 16-Generation Unilevel ROI-on-ROI payout processing for newly enqueued GENESIS_NODE yield events
   try {
-    await processPendingUnilevelYieldEvents(200);
+    await processPendingUnilevelYieldEvents(500);
   } catch (unilevelErr) {
     console.warn('[NodeReward] Notice processing pending Unilevel yield events:', unilevelErr);
   }
@@ -1566,27 +1575,37 @@ async function runDailyAutomaticRewardCheckCore(): Promise<void> {
     rangeStartDate > todayDate ? [] : buildUtcDateRange(rangeStartDate, todayDate);
   let latestSettledResult: EpochSettlementResult | null = null;
 
-  // Single batched lookup for all already-COMPLETED dates with active daily NRW-% rewards
-  const completedEpochDates = new Set<string>();
+  // Single batched check per UTC date for any eligible active node missing a non-reversed reward on that date.
+  // Never skips a partial COMPLETED epoch (e.g., where only a subset of eligible nodes were settled).
+  const datesMissingEligibleNodes = new Set<string>();
   if (candidateDates.length > 0) {
-    const existingDatesRes = await db.query<{ epoch_date: string }>(
+    const missingDatesRes = await db.query<{ missing_date: string }>(
       `
-      SELECT DISTINCT (re.start_at AT TIME ZONE 'UTC')::date::text AS epoch_date
-      FROM reward_epochs re
-      WHERE re.status = 'COMPLETED'
-        AND (re.start_at AT TIME ZONE 'UTC')::date BETWEEN $1::date AND $2::date
-        AND EXISTS (
-          SELECT 1 FROM node_rewards nr
-          WHERE nr.epoch_id = re.id
-            AND nr.status != 'REVERSED'
-            AND nr.public_reward_id NOT LIKE 'RWD-%'
-        )
+      WITH date_series AS (
+        SELECT d::date AS dt
+        FROM unnest($1::date[]) AS d
+      )
+      SELECT DISTINCT ds.dt::text AS missing_date
+      FROM date_series ds
+      JOIN nodes n
+        ON n.status IN ('ACTIVE', 'EMITTING')
+       AND n.owner_user_id IS NOT NULL
+       AND (n.activated_at IS NULL OR (n.activated_at AT TIME ZONE 'UTC')::date <= ds.dt)
+       AND COALESCE(n.distributed_phivo, 0) < COALESCE(n.lifetime_phivo_allocation, 10000.00)
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM node_rewards nr
+        WHERE nr.node_id = n.id
+          AND nr.status != 'REVERSED'
+          AND nr.business_date = ds.dt::text
+      )
+      ORDER BY ds.dt::text ASC
       `,
-      [rangeStartDate, todayDate]
+      [candidateDates]
     );
-    for (const row of existingDatesRes.rows) {
-      if (row.epoch_date) {
-        completedEpochDates.add(String(row.epoch_date).slice(0, 10));
+    for (const row of missingDatesRes.rows) {
+      if (row.missing_date) {
+        datesMissingEligibleNodes.add(String(row.missing_date).slice(0, 10));
       }
     }
   }
@@ -1597,7 +1616,7 @@ async function runDailyAutomaticRewardCheckCore(): Promise<void> {
       continue;
     }
 
-    if (completedEpochDates.has(dateStr)) {
+    if (!datesMissingEligibleNodes.has(dateStr)) {
       continue;
     }
 
@@ -1605,7 +1624,8 @@ async function runDailyAutomaticRewardCheckCore(): Promise<void> {
     const excludeLumpSumRange = isCatchup && dateStr >= '2026-11-06' && dateStr <= '2026-11-15';
     console.log(`[RewardAutomation] ⏰ Automatic daily mining reward settlement for UTC date ${dateStr}${isCatchup ? ' (catch-up)' : ''}`);
 
-    // Reuse matching OPEN epoch OR reopen an empty 0-reward epoch on this UTC date before creating a fresh one
+    // Reuse matching OPEN epoch, OR reopen the existing epoch for this UTC date (even if partially COMPLETED)
+    // so remaining missing nodes settle into the canonical date epoch safely without duplicate credits.
     let epochId: string | null = null;
     const matchingOpen = await db.query<{ id: string }>(
       `SELECT id FROM reward_epochs WHERE status = 'OPEN' AND (start_at AT TIME ZONE 'UTC')::date = $1::date ORDER BY created_at DESC LIMIT 1`,
@@ -1614,20 +1634,19 @@ async function runDailyAutomaticRewardCheckCore(): Promise<void> {
     if (matchingOpen.rows.length > 0) {
       epochId = matchingOpen.rows[0].id;
     } else {
-      const emptyCompleted = await db.query<{ id: string }>(
+      const existingDateEpoch = await db.query<{ id: string }>(
         `
         SELECT re.id
         FROM reward_epochs re
         WHERE re.status = 'COMPLETED'
           AND (re.start_at AT TIME ZONE 'UTC')::date = $1::date
-          AND NOT EXISTS (SELECT 1 FROM node_rewards nr WHERE nr.epoch_id = re.id)
         ORDER BY re.epoch_number ASC
         LIMIT 1
         `,
         [dateStr]
       );
-      if (emptyCompleted.rows.length > 0) {
-        epochId = emptyCompleted.rows[0].id;
+      if (existingDateEpoch.rows.length > 0) {
+        epochId = existingDateEpoch.rows[0].id;
         await db.query(`UPDATE reward_epochs SET status = 'OPEN' WHERE id = $1`, [epochId]);
       }
     }

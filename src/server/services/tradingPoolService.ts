@@ -237,7 +237,21 @@ export async function getUserMainUsdtBalanceExact(
         GREATEST(
           0,
           COALESCE(SUM(CASE
-            WHEN source_type = 'WALLET_TRANSFER' AND entry_type = 'CREDIT' AND (LOWER(description) LIKE '%main%' OR LOWER(description) LIKE '%transfer from%') THEN amount
+            WHEN source_type = 'WALLET_TRANSFER' AND entry_type = 'CREDIT'
+              AND (LOWER(description) LIKE '%from node purchase vault%' OR LOWER(description) LIKE '%from node activation vault%' OR LOWER(description) LIKE '%from node vault%')
+              THEN -amount
+            WHEN source_type = 'WALLET_TRANSFER' AND entry_type = 'CREDIT'
+              AND LOWER(description) NOT LIKE '%from node%'
+              AND (LOWER(description) LIKE '%main%' OR LOWER(description) LIKE '%transfer from%' OR LOWER(description) LIKE '%from mining%')
+              AND NOT EXISTS (
+                SELECT 1 FROM financial_ledger_entries deb
+                WHERE deb.user_id = financial_ledger_entries.user_id
+                  AND deb.source_type = 'WALLET_TRANSFER'
+                  AND deb.source_ref = financial_ledger_entries.source_ref
+                  AND deb.entry_type = 'DEBIT'
+                  AND LOWER(deb.description) LIKE '%to mining%'
+              )
+              THEN amount
             WHEN source_type = 'NODE_PURCHASE' AND entry_type = 'DEBIT' THEN -amount
             ELSE 0
           END), 0)

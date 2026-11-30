@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import { getDb, DatabaseClient } from '../db/db';
+import { getDb, DatabaseClient, withDistributedAdvisoryLock } from '../db/db';
 import { generateLedgerTransactionPublicId } from '../utils/idGenerator';
 import {
   parseAmountToScaledBigInt,
@@ -12,7 +12,8 @@ import { getNodeBasePriceUsd } from './economicService';
 import { UnilevelSourceProductType, UnilevelYieldEventStatus } from './unilevelYieldEventService';
 import { isFeatureSwitchEnabled } from './unilevelConfigService';
 
-// Process-level mutex preventing overlapping batch sweeps in the same Node process
+// Process-level mutex + distributed PG advisory lock preventing overlapping batch sweeps across Cloud Run instances
+const UNILEVEL_BATCH_ADVISORY_LOCK_KEY = 71001002;
 let unilevelBatchLock: Promise<void> = Promise.resolve();
 
 async function withUnilevelBatchLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -24,7 +25,15 @@ async function withUnilevelBatchLock<T>(fn: () => Promise<T>): Promise<T> {
   unilevelBatchLock = prev.then(() => next);
   try {
     await prev;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      UNILEVEL_BATCH_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12000 }
+    );
+    if (!acquired) {
+      throw new Error('UNILEVEL_BATCH_LOCK_BUSY: Another container is currently processing Unilevel yield events.');
+    }
+    return result as T;
   } finally {
     release();
   }

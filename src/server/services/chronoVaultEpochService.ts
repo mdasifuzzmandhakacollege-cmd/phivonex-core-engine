@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import { getDb, DatabaseClient } from '../db/db';
+import { getDb, DatabaseClient, withDistributedAdvisoryLock } from '../db/db';
 import { generateLedgerTransactionPublicId } from '../utils/idGenerator';
 import {
   parseAmountToScaledBigInt,
@@ -24,7 +24,8 @@ import {
 import { ChronoVaultPlanCode, isFeatureSwitchEnabled } from './unilevelConfigService';
 import { enqueueUnilevelYieldEvent } from './unilevelYieldEventService';
 
-// Process-level mutex preventing overlapping Chrono Vault settlement runs
+// Process-level mutex + distributed PG advisory lock preventing overlapping Chrono Vault settlement runs
+const CHRONO_VAULT_ADVISORY_LOCK_KEY = 71001004;
 let chronoVaultSettlementLock: Promise<void> = Promise.resolve();
 
 async function withChronoVaultSettlementLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -36,7 +37,15 @@ async function withChronoVaultSettlementLock<T>(fn: () => Promise<T>): Promise<T
   chronoVaultSettlementLock = prev.then(() => next);
   try {
     await prev;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      CHRONO_VAULT_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12000 }
+    );
+    if (!acquired) {
+      throw new Error('CHRONO_VAULT_LOCK_BUSY: Another container is currently settling Chrono Vault yield.');
+    }
+    return result as T;
   } finally {
     release();
   }

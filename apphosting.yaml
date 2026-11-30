@@ -100,3 +100,8 @@ env:
   #   secret: PAYOUT_PRIVATE_KEY
   #   availability:
   #     - RUNTIME
+  #
+  # - variable: PAYMENT_WEBHOOK_SECRET
+  #   secret: PAYMENT_WEBHOOK_SECRET
+  #   availability:
+  #     - RUNTIME

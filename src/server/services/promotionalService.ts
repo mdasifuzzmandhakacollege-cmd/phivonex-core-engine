@@ -74,7 +74,7 @@ export async function getPromotionalOffers(adminOnly: boolean = false): Promise<
           ON CONFLICT (id) DO UPDATE SET
             status = $17,
             title = COALESCE($2, promotional_offers.title),
-            claimed_slots = COALESCE($14, promotional_offers.claimed_slots)
+            claimed_slots = GREATEST(COALESCE(promotional_offers.claimed_slots, 0), COALESCE($14, 0))
         `, [
           offerId,
           fsData.title || 'Promotional Offer',
@@ -355,34 +355,60 @@ export async function claimAndPayPromotionalOffer(
 }> {
   const db = await getDb();
 
-  // 1. Verify offer existence and active status
+  // 1. Verify offer existence, active status, and remaining slots
   const offerRes = await db.query(
-    `SELECT * FROM promotional_offers WHERE id = $1 AND status = 'ACTIVE'`,
+    `
+    SELECT * FROM promotional_offers
+    WHERE id = $1
+      AND status = 'ACTIVE'
+      AND start_date <= CURRENT_TIMESTAMP
+      AND end_date >= CURRENT_TIMESTAMP
+      AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+    `,
     [offerId]
   );
 
   if (offerRes.rows.length === 0) {
-    throw new Error('Promotional offer is no longer active or available.');
+    throw new Error('Promotional offer is no longer active or all allocated slots have been claimed.');
   }
 
   const offerRow = offerRes.rows[0];
 
-  // 2. Execute node purchase through nodeOrderService
+  // 2. Execute node purchase through nodeOrderService (which atomically claims BOGO slot if offer_type = 'BOGO_FREE_NODE')
   const { purchaseNodeWithDepositBalance } = await import('./nodeOrderService');
   const purchaseResult = await purchaseNodeWithDepositBalance(userId, preferredAsset);
 
-  // 3. Increment claimed slots on the offer
-  await db.query(
-    `UPDATE promotional_offers SET claimed_slots = COALESCE(claimed_slots, 0) + 1 WHERE id = $1`,
-    [offerId]
-  );
+  // 3. Increment claimed slots only if offer is not BOGO_FREE_NODE (since settleNodeOrder already atomically increments BOGO slot)
+  let updatedClaimedSlots = Number(offerRow.claimed_slots || 0) + 1;
+  if (offerRow.offer_type !== 'BOGO_FREE_NODE') {
+    const slotRes = await db.query<{ claimed_slots: number }>(
+      `
+      UPDATE promotional_offers
+      SET claimed_slots = COALESCE(claimed_slots, 0) + 1
+      WHERE id = $1 AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+      RETURNING claimed_slots
+      `,
+      [offerId]
+    );
+    if (slotRes.rows.length > 0) {
+      updatedClaimedSlots = Number(slotRes.rows[0].claimed_slots);
+    }
+  } else {
+    const refreshedSlotRes = await db.query<{ claimed_slots: number }>(
+      `SELECT COALESCE(claimed_slots, 0) AS claimed_slots FROM promotional_offers WHERE id = $1`,
+      [offerId]
+    );
+    if (refreshedSlotRes.rows.length > 0) {
+      updatedClaimedSlots = Number(refreshedSlotRes.rows[0].claimed_slots);
+    }
+  }
 
   // 4. Update Firestore so the claimed count is reflected in real-time on all clients
   try {
     const { adminFirestore } = await import('../../lib/firebase-admin');
     await adminFirestore.collection('promotional_offers').doc(offerId).set(
       {
-        claimedSlots: (Number(offerRow.claimed_slots) || 0) + 1,
+        claimedSlots: updatedClaimedSlots,
         updatedAt: new Date().toISOString(),
       },
       { merge: true }
@@ -405,7 +431,7 @@ export async function claimAndPayPromotionalOffer(
     discountPercent: Number(offerRow.discount_percent || 0),
     badgeTag: offerRow.badge_tag || 'HOT_DEAL',
     totalAllocatedSlots: Number(offerRow.total_allocated_slots || 100),
-    claimedSlots: (Number(offerRow.claimed_slots) || 0) + 1,
+    claimedSlots: updatedClaimedSlots,
     startDate: offerRow.start_date,
     endDate: offerRow.end_date,
     status: offerRow.status,
@@ -638,7 +664,7 @@ export async function getLeaderboard(metric?: string): Promise<any[]> {
     `;
   } else if (activeMetric === 'NODE_SALES') {
     query = `
-      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(o.total_price_usd), 0)::numeric::float AS score
+      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(o.amount_usd), 0)::numeric::float AS score
       FROM users u
       INNER JOIN user_referrals ur ON u.id = ur.sponsor_user_id
       INNER JOIN node_orders o ON ur.user_id = o.user_id
@@ -649,18 +675,19 @@ export async function getLeaderboard(metric?: string): Promise<any[]> {
     `;
   } else if (activeMetric === 'BINARY_VOLUME') {
     query = `
-      SELECT u.id, u.public_id, u.full_name, (COALESCE(b.left_volume_units, 0) + COALESCE(b.right_volume_units, 0))::int AS score
+      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(COALESCE(b.left_units, 0) + COALESCE(b.right_units, 0)), 0)::int AS score
       FROM users u
-      INNER JOIN binary_volume_balances b ON u.id = b.user_id
-      GROUP BY u.id, u.public_id, u.full_name, b.left_volume_units, b.right_volume_units
+      INNER JOIN binary_daily_volumes b ON u.id = b.user_id
+      GROUP BY u.id, u.public_id, u.full_name
       ORDER BY score DESC, u.id
       LIMIT 10
     `;
   } else if (activeMetric === 'MATCHING_PERFORMANCE') {
     query = `
-      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(ms.bonus_usd), 0)::numeric::float AS score
+      SELECT u.id, u.public_id, u.full_name, COALESCE(SUM(ms.total_bonus_usd), 0)::numeric::float AS score
       FROM users u
       INNER JOIN binary_matching_settlements ms ON u.id = ms.user_id
+      WHERE ms.status = 'COMPLETED'
       GROUP BY u.id, u.public_id, u.full_name
       ORDER BY score DESC, u.id
       LIMIT 10

@@ -257,6 +257,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
     const nativeFetch = window.fetch.bind(window);
+    const ownDescriptor = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (ownDescriptor && ownDescriptor.configurable === false && !ownDescriptor.writable) {
+      return;
+    }
+
     const AUTH_FORM_PATHS = [
       '/api/auth/login',
       '/api/auth/register',
@@ -268,7 +273,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       '/api/auth/logout',
     ];
 
-    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
       let isSameOriginApi = false;
       let pathname = urlStr;
@@ -300,8 +305,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return res;
     };
 
+    let installed = false;
+    try {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+        enumerable: ownDescriptor ? ownDescriptor.enumerable : true,
+      });
+      installed = true;
+    } catch {
+      // Environment prevents redefining window.fetch (getter-only/non-configurable); fall back cleanly
+    }
+
     return () => {
-      window.fetch = nativeFetch;
+      if (!installed) return;
+      try {
+        if (ownDescriptor) {
+          Object.defineProperty(window, 'fetch', ownDescriptor);
+        } else {
+          delete (window as any).fetch;
+        }
+      } catch {
+        // Ignore cleanup errors on locked-down window properties
+      }
     };
   }, []);
 

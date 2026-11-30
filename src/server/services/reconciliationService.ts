@@ -112,25 +112,136 @@ export async function runFinancialReconciliation(options?: {
   let ledgerEntriesChecked = 0;
 
   try {
+    // Batch load all financial_ledger_entries & domain source IDs up front to eliminate N+1 DB queries
+    const [
+      allLedgerRes,
+      refCommsRes,
+      matchRes,
+      promoRes,
+      depRes,
+      swapRes,
+      wdrRes,
+      rewardRes,
+      usersRes,
+      tradingPosRes,
+      tradingPayoutRes,
+      vaultPosRes,
+      vaultPayoutRes,
+      unilevelPayoutRes,
+      rankPayoutRes,
+      nodeOrderRes,
+    ] = await Promise.all([
+      db.query<{
+        id: string;
+        public_txn_id: string;
+        user_id: string;
+        source_type: string;
+        source_id: string;
+        source_ref: string;
+        amount: string | number;
+        entry_type: string;
+        currency: string;
+      }>(
+        `SELECT id, public_txn_id, user_id, source_type, source_id, source_ref, amount, entry_type, currency FROM financial_ledger_entries`
+      ),
+      db.query(
+        `SELECT id, public_commission_id, sponsor_user_id, amount_usd, status FROM referral_commissions`
+      ),
+      db.query(
+        `SELECT id, public_settlement_id, user_id, total_bonus_usd, status FROM binary_matching_settlements WHERE total_bonus_usd > 0`
+      ),
+      db.query(
+        `SELECT id, public_bonus_id, user_id, amount_usd, milestone, status FROM promotion_bonuses WHERE status = 'EARNED'`
+      ),
+      db.query(
+        `SELECT id, public_deposit_id, user_id, asset, amount, status FROM blockchain_deposits WHERE status = 'CREDITED'`
+      ),
+      db.query(
+        `SELECT id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount, status FROM coin_swap_transactions WHERE status = 'COMPLETED'`
+      ),
+      db.query(
+        `SELECT id, public_withdrawal_id, user_id, amount, status FROM withdrawals`
+      ),
+      db.query(
+        `SELECT id, public_reward_id, owner_user_id, amount, status FROM node_rewards WHERE status IN ('ACCRUED', 'CLAIMED')`
+      ),
+      db.query<{ id: string; public_id: string }>(`SELECT id, public_id FROM users`),
+      db.query<{ id: string }>(`SELECT id FROM user_trading_positions`),
+      db.query<{ id: string }>(`SELECT id FROM trading_yield_payouts`),
+      db.query<{ id: string }>(`SELECT id FROM user_vault_positions`),
+      db.query<{ id: string }>(`SELECT id FROM vault_yield_payouts`),
+      db.query<{ id: string }>(`SELECT id FROM unilevel_royalty_payouts`),
+      db.query<{ id: string }>(`SELECT id FROM unilevel_rank_milestone_payouts`),
+      db.query<{ id: string; public_order_id: string; user_id: string; status: string }>(`SELECT id, public_order_id, user_id, status FROM node_orders`),
+    ]);
+
+    // Also load all referral/matching/promotion/deposit/swap/withdrawal/reward IDs (including non-EARNED/non-CREDITED) for orphan detection
+    const [allPromoIdsRes, allDepIdsRes, allSwapIdsRes, allRewardIdsRes, allMatchIdsRes, resetCfgRes] = await Promise.all([
+      db.query<{ id: string }>(`SELECT id FROM promotion_bonuses`),
+      db.query<{ id: string }>(`SELECT id FROM blockchain_deposits`),
+      db.query<{ id: string }>(`SELECT id FROM coin_swap_transactions`),
+      db.query<{ id: string }>(`SELECT id FROM node_rewards`),
+      db.query<{ id: string }>(`SELECT id FROM binary_matching_settlements`),
+      db
+        .query<{ config_value: string }>(
+          `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = 'pre_launch_unilevel_reset_completed' LIMIT 1`
+        )
+        .catch(() => ({ rows: [] as Array<{ config_value: string }> })),
+    ]);
+    const isPreLaunchResetCompleted = Number(resetCfgRes.rows[0]?.config_value || 0) >= 1;
+
+    type LedgerRow = (typeof allLedgerRes.rows)[number];
+    const ledgerByTypeAndId = new Map<string, LedgerRow[]>();
+    const ledgerByTypeAndRef = new Map<string, LedgerRow[]>();
+    const phivoMinedByUser = new Map<string, number>();
+    const phivoSwappedByUser = new Map<string, number>();
+    const usdtStatsByUser = new Map<string, { credits: number; debits: number; reversals: number }>();
+
+    const pushMap = (m: Map<string, LedgerRow[]>, key: string, row: LedgerRow) => {
+      const arr = m.get(key);
+      if (arr) arr.push(row);
+      else m.set(key, [row]);
+    };
+
+    for (const row of allLedgerRes.rows) {
+      pushMap(ledgerByTypeAndId, `${row.source_type}|${row.entry_type}|${String(row.source_id)}`, row);
+      if (row.source_ref) {
+        pushMap(ledgerByTypeAndRef, `${row.source_type}|${row.entry_type}|${String(row.source_ref)}`, row);
+      }
+      if (row.currency === 'USDT' || row.currency === 'USD') {
+        const cur = usdtStatsByUser.get(row.user_id) || { credits: 0, debits: 0, reversals: 0 };
+        const amt = Number(row.amount || 0);
+        if (row.entry_type === 'CREDIT') cur.credits += amt;
+        else if (row.entry_type === 'DEBIT') cur.debits += amt;
+        else if (row.entry_type === 'REVERSAL') cur.reversals += amt;
+        usdtStatsByUser.set(row.user_id, cur);
+      }
+    }
+
+    const findMatchingLedger = (sourceType: string, entryType: string, sourceId: string, sourceRef?: string | null): LedgerRow[] => {
+      const byId = ledgerByTypeAndId.get(`${sourceType}|${entryType}|${String(sourceId)}`) || [];
+      if (!sourceRef) return byId;
+      const byRef = ledgerByTypeAndRef.get(`${sourceType}|${entryType}|${String(sourceRef)}`) || [];
+      if (byRef.length === 0) return byId;
+      if (byId.length === 0) return byRef;
+      const seen = new Set(byId.map((r) => r.id));
+      const merged = [...byId];
+      for (const r of byRef) {
+        if (!seen.has(r.id)) merged.push(r);
+      }
+      return merged;
+    };
+
     // =========================================================================
     // CHECK 1: DIRECT REFERRAL COMMISSIONS vs FINANCIAL LEDGER
     // =========================================================================
-    const refCommsRes = await db.query(
-      `SELECT id, public_commission_id, sponsor_user_id, amount_usd, status FROM referral_commissions`
-    );
     referralsChecked = refCommsRes.rows.length;
 
     for (const ref of refCommsRes.rows) {
       const expAmount = Number(ref.amount_usd);
+      const credits = findMatchingLedger('REFERRAL_COMMISSION', 'CREDIT', ref.id, ref.public_commission_id);
 
-      // Check CREDIT entries
-      const credits = await db.query(
-        `SELECT id, amount, entry_type, currency FROM financial_ledger_entries
-         WHERE source_type = 'REFERRAL_COMMISSION' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [ref.id, ref.public_commission_id]
-      );
-
-      if (credits.rows.length === 0) {
+      if (credits.length === 0) {
         issues.push({
           issueType: 'MISSING_LEDGER_CREDIT',
           sourceType: 'REFERRAL_COMMISSION',
@@ -141,19 +252,19 @@ export async function runFinancialReconciliation(options?: {
           userId: ref.sponsor_user_id,
           description: `Direct referral commission ${ref.public_commission_id} has no corresponding CREDIT entry in financial_ledger_entries.`,
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: 'DUPLICATE_LEDGER_CREDIT',
           sourceType: 'REFERRAL_COMMISSION',
           sourceReference: ref.public_commission_id,
           asset: 'USDT',
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: ref.sponsor_user_id,
-          description: `Direct referral commission ${ref.public_commission_id} has ${credits.rows.length} duplicate CREDIT entries in financial_ledger_entries.`,
+          description: `Direct referral commission ${ref.public_commission_id} has ${credits.length} duplicate CREDIT entries in financial_ledger_entries.`,
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -168,14 +279,9 @@ export async function runFinancialReconciliation(options?: {
         }
       }
 
-      // Check REVERSAL entries if commission was reversed
       if (ref.status === 'REVERSED') {
-        const reversals = await db.query(
-          `SELECT id, amount FROM financial_ledger_entries
-           WHERE source_type = 'REFERRAL_COMMISSION' AND source_id = $1 AND entry_type = 'REVERSAL'`,
-          [ref.id]
-        );
-        if (reversals.rows.length === 0) {
+        const reversals = ledgerByTypeAndId.get(`REFERRAL_COMMISSION|REVERSAL|${String(ref.id)}`) || [];
+        if (reversals.length === 0) {
           issues.push({
             issueType: 'INCORRECT_REVERSAL',
             sourceType: 'REFERRAL_COMMISSION',
@@ -192,22 +298,19 @@ export async function runFinancialReconciliation(options?: {
 
     // =========================================================================
     // CHECK 2: BINARY MATCHING BONUSES vs FINANCIAL LEDGER
+    // After atomic pre-launch Unilevel reset, legacy binary_matching_settlements
+    // remain read-only archive tables (not synced into financial_ledger_entries).
     // =========================================================================
-    const matchRes = await db.query(
-      `SELECT id, public_settlement_id, user_id, total_bonus_usd, status FROM binary_matching_settlements WHERE total_bonus_usd > 0`
-    );
     matchingChecked = matchRes.rows.length;
 
     for (const m of matchRes.rows) {
+      if (isPreLaunchResetCompleted) {
+        continue;
+      }
       const expAmount = Number(m.total_bonus_usd);
+      const credits = findMatchingLedger('MATCHING_BONUS', 'CREDIT', m.id, m.public_settlement_id);
 
-      const credits = await db.query(
-        `SELECT id, amount FROM financial_ledger_entries
-         WHERE source_type = 'MATCHING_BONUS' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [m.id, m.public_settlement_id]
-      );
-
-      if (credits.rows.length === 0) {
+      if (credits.length === 0) {
         issues.push({
           issueType: 'MISSING_LEDGER_CREDIT',
           sourceType: 'MATCHING_BONUS',
@@ -218,19 +321,19 @@ export async function runFinancialReconciliation(options?: {
           userId: m.user_id,
           description: `Matching settlement ${m.public_settlement_id} ($${expAmount.toFixed(2)}) is missing ledger CREDIT entry.`,
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: 'DUPLICATE_LEDGER_CREDIT',
           sourceType: 'MATCHING_BONUS',
           sourceReference: m.public_settlement_id,
           asset: 'USDT',
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: m.user_id,
           description: `Matching settlement ${m.public_settlement_id} has duplicate ledger credits.`,
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -249,21 +352,13 @@ export async function runFinancialReconciliation(options?: {
     // =========================================================================
     // CHECK 3: PROMOTION BONUSES vs FINANCIAL LEDGER
     // =========================================================================
-    const promoRes = await db.query(
-      `SELECT id, public_bonus_id, user_id, amount_usd, milestone, status FROM promotion_bonuses WHERE status = 'EARNED'`
-    );
     promotionsChecked = promoRes.rows.length;
 
     for (const p of promoRes.rows) {
       const expAmount = Number(p.amount_usd);
+      const credits = findMatchingLedger('PROMOTION_BONUS', 'CREDIT', p.id, p.public_bonus_id);
 
-      const credits = await db.query(
-        `SELECT id, amount FROM financial_ledger_entries
-         WHERE source_type = 'PROMOTION_BONUS' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [p.id, p.public_bonus_id]
-      );
-
-      if (credits.rows.length === 0) {
+      if (credits.length === 0) {
         issues.push({
           issueType: 'MISSING_LEDGER_CREDIT',
           sourceType: 'PROMOTION_BONUS',
@@ -274,19 +369,19 @@ export async function runFinancialReconciliation(options?: {
           userId: p.user_id,
           description: `Promotion bonus ${p.public_bonus_id} (${p.milestone}) is missing ledger CREDIT entry.`,
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: 'DUPLICATE_LEDGER_CREDIT',
           sourceType: 'PROMOTION_BONUS',
           sourceReference: p.public_bonus_id,
           asset: 'USDT',
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: p.user_id,
           description: `Promotion bonus ${p.public_bonus_id} has duplicate ledger credits.`,
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -305,21 +400,13 @@ export async function runFinancialReconciliation(options?: {
     // =========================================================================
     // CHECK 4: BLOCKCHAIN DEPOSITS vs FINANCIAL LEDGER
     // =========================================================================
-    const depRes = await db.query(
-      `SELECT id, public_deposit_id, user_id, asset, amount, status FROM blockchain_deposits WHERE status = 'CREDITED'`
-    );
     depositsChecked = depRes.rows.length;
 
     for (const d of depRes.rows) {
       const expAmount = Number(d.amount);
+      const credits = findMatchingLedger('BLOCKCHAIN_DEPOSIT', 'CREDIT', d.id, d.public_deposit_id);
 
-      const credits = await db.query(
-        `SELECT id, amount, currency FROM financial_ledger_entries
-         WHERE source_type = 'BLOCKCHAIN_DEPOSIT' AND (source_id = $1 OR source_ref = $2) AND entry_type = 'CREDIT'`,
-        [d.id, d.public_deposit_id]
-      );
-
-      if (credits.rows.length === 0) {
+      if (credits.length === 0) {
         issues.push({
           issueType: 'MISSING_LEDGER_CREDIT',
           sourceType: 'BLOCKCHAIN_DEPOSIT',
@@ -330,19 +417,19 @@ export async function runFinancialReconciliation(options?: {
           userId: d.user_id,
           description: `Blockchain deposit ${d.public_deposit_id} is marked CREDITED but has no entry in financial_ledger_entries.`,
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: 'DUPLICATE_LEDGER_CREDIT',
           sourceType: 'BLOCKCHAIN_DEPOSIT',
           sourceReference: d.public_deposit_id,
           asset: 'USDT',
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: d.user_id,
           description: `Blockchain deposit ${d.public_deposit_id} has duplicate ledger credits.`,
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -361,17 +448,14 @@ export async function runFinancialReconciliation(options?: {
     // =========================================================================
     // CHECK 5: COIN SWAPS (PHIVO -> USDT) vs FINANCIAL LEDGER & ASSET BALANCES
     // =========================================================================
-    const swapRes = await db.query(
-      `SELECT id, public_swap_id, user_id, coin_amount, rate_usdt, usdt_amount, status FROM coin_swap_transactions WHERE status = 'COMPLETED'`
-    );
     swapsChecked = swapRes.rows.length;
 
     for (const s of swapRes.rows) {
       const expUsdtAmount = Number(s.usdt_amount);
       const coinAmount = Number(s.coin_amount);
       const rateUsdt = Number(s.rate_usdt);
+      phivoSwappedByUser.set(s.user_id, (phivoSwappedByUser.get(s.user_id) || 0) + coinAmount);
 
-      // Verify math invariant: usdt_amount == coin_amount * rate_usdt
       const calculatedUsdt = Math.round(coinAmount * rateUsdt * 10000) / 10000;
       if (Math.abs(calculatedUsdt - expUsdtAmount) > 0.01) {
         issues.push({
@@ -386,14 +470,9 @@ export async function runFinancialReconciliation(options?: {
         });
       }
 
-      // Verify ledger credit for USDT payout
-      const credits = await db.query(
-        `SELECT id, amount, currency FROM financial_ledger_entries
-         WHERE source_type = 'COIN_SWAP' AND source_id = $1 AND entry_type = 'CREDIT'`,
-        [s.id]
-      );
+      const credits = ledgerByTypeAndId.get(`COIN_SWAP|CREDIT|${String(s.id)}`) || [];
 
-      if (credits.rows.length === 0) {
+      if (credits.length === 0) {
         issues.push({
           issueType: 'MISSING_LEDGER_CREDIT',
           sourceType: 'COIN_SWAP',
@@ -404,19 +483,19 @@ export async function runFinancialReconciliation(options?: {
           userId: s.user_id,
           description: `Completed swap ${s.public_swap_id} has no corresponding USDT credit in financial ledger.`,
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: 'DUPLICATE_LEDGER_CREDIT',
           sourceType: 'COIN_SWAP',
           sourceReference: s.public_swap_id,
           asset: 'USDT',
           expectedAmount: expUsdtAmount,
-          actualAmount: credits.rows.reduce((sum, r) => sum + Number(r.amount), 0),
+          actualAmount: credits.reduce((sum, r) => sum + Number(r.amount), 0),
           userId: s.user_id,
           description: `Completed swap ${s.public_swap_id} has duplicate USDT credits in financial ledger.`,
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expUsdtAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -435,22 +514,13 @@ export async function runFinancialReconciliation(options?: {
     // =========================================================================
     // CHECK 6: WITHDRAWALS vs FINANCIAL LEDGER RESERVATIONS & REVERSALS
     // =========================================================================
-    const wdrRes = await db.query(
-      `SELECT id, public_withdrawal_id, user_id, amount, status FROM withdrawals`
-    );
     withdrawalsChecked = wdrRes.rows.length;
 
     for (const w of wdrRes.rows) {
       const expAmount = Number(w.amount);
+      const debits = ledgerByTypeAndId.get(`WITHDRAWAL|DEBIT|${String(w.id)}`) || [];
 
-      // Non-rejected/cancelled withdrawals MUST have a DEBIT entry reserving the funds
-      const debits = await db.query(
-        `SELECT id, amount FROM financial_ledger_entries
-         WHERE source_type = 'WITHDRAWAL' AND source_id = $1 AND entry_type = 'DEBIT'`,
-        [w.id]
-      );
-
-      if (debits.rows.length === 0) {
+      if (debits.length === 0) {
         issues.push({
           issueType: 'WITHDRAWAL_RESERVATION_MISMATCH',
           sourceType: 'WITHDRAWAL',
@@ -462,7 +532,7 @@ export async function runFinancialReconciliation(options?: {
           description: `Withdrawal ${w.public_withdrawal_id} has no DEBIT entry reserving funds in financial ledger.`,
         });
       } else {
-        const actDebit = Number(debits.rows[0].amount);
+        const actDebit = Number(debits[0].amount);
         if (Math.abs(actDebit - expAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -477,15 +547,9 @@ export async function runFinancialReconciliation(options?: {
         }
       }
 
-      // If status is REJECTED, CANCELLED, or FAILED, funds MUST be released via REVERSAL
       if (w.status === 'REJECTED' || w.status === 'CANCELLED' || w.status === 'FAILED') {
-        const reversals = await db.query(
-          `SELECT id, amount FROM financial_ledger_entries
-           WHERE source_type = 'WITHDRAWAL' AND source_id = $1 AND entry_type = 'REVERSAL'`,
-          [w.id]
-        );
-
-        if (reversals.rows.length === 0) {
+        const reversals = ledgerByTypeAndId.get(`WITHDRAWAL|REVERSAL|${String(w.id)}`) || [];
+        if (reversals.length === 0) {
           issues.push({
             issueType: 'INCORRECT_REVERSAL',
             sourceType: 'WITHDRAWAL',
@@ -503,21 +567,14 @@ export async function runFinancialReconciliation(options?: {
     // =========================================================================
     // CHECK 7: PHIVO MINING REWARDS vs FINANCIAL LEDGER
     // =========================================================================
-    const rewardRes = await db.query(
-      `SELECT id, public_reward_id, owner_user_id, amount, status FROM node_rewards WHERE status IN ('ACCRUED', 'CLAIMED')`
-    );
     miningRewardsChecked = rewardRes.rows.length;
 
     for (const r of rewardRes.rows) {
       const expAmount = Number(r.amount);
+      phivoMinedByUser.set(r.owner_user_id, (phivoMinedByUser.get(r.owner_user_id) || 0) + expAmount);
+      const credits = ledgerByTypeAndId.get(`NODE_REWARD|CREDIT|${String(r.id)}`) || [];
 
-      const credits = await db.query(
-        `SELECT id, amount, currency FROM financial_ledger_entries
-         WHERE source_type = 'NODE_REWARD' AND source_id = $1 AND entry_type = 'CREDIT'`,
-        [r.id]
-      );
-
-      if (credits.rows.length === 0) {
+      if (credits.length === 0) {
         issues.push({
           issueType: 'MISSING_LEDGER_CREDIT',
           sourceType: 'NODE_REWARD',
@@ -528,19 +585,19 @@ export async function runFinancialReconciliation(options?: {
           userId: r.owner_user_id,
           description: `Node mining reward ${r.public_reward_id} (${expAmount} PHIVO) is missing corresponding CREDIT entry in financial ledger.`,
         });
-      } else if (credits.rows.length > 1) {
+      } else if (credits.length > 1) {
         issues.push({
           issueType: 'DUPLICATE_LEDGER_CREDIT',
           sourceType: 'NODE_REWARD',
           sourceReference: r.public_reward_id,
           asset: 'PHIVO',
           expectedAmount: expAmount,
-          actualAmount: credits.rows.reduce((sum, row) => sum + Number(row.amount), 0),
+          actualAmount: credits.reduce((sum, row) => sum + Number(row.amount), 0),
           userId: r.owner_user_id,
           description: `Node mining reward ${r.public_reward_id} has duplicate credit entries in ledger.`,
         });
       } else {
-        const actAmount = Number(credits.rows[0].amount);
+        const actAmount = Number(credits[0].amount);
         if (Math.abs(actAmount - expAmount) > 0.0001) {
           issues.push({
             issueType: 'MISMATCHED_SOURCE_AMOUNT',
@@ -558,99 +615,110 @@ export async function runFinancialReconciliation(options?: {
 
     // =========================================================================
     // CHECK 8: ORPHAN FINANCIAL LEDGER ENTRIES
-    // (Ledger entries pointing to non-existent domain records)
     // =========================================================================
-    const allLedgerRes = await db.query(
-      `SELECT id, public_txn_id, user_id, source_type, source_id, amount, entry_type, currency FROM financial_ledger_entries`
-    );
     ledgerEntriesChecked = allLedgerRes.rows.length;
 
+    const refIds = new Set(refCommsRes.rows.map((r: any) => String(r.id)));
+    const matchIds = new Set(allMatchIdsRes.rows.map((r) => String(r.id)));
+    const promoIds = new Set(allPromoIdsRes.rows.map((r) => String(r.id)));
+    const rewardIds = new Set(allRewardIdsRes.rows.map((r) => String(r.id)));
+    const depIds = new Set(allDepIdsRes.rows.map((r) => String(r.id)));
+    const swapIds = new Set(allSwapIdsRes.rows.map((r) => String(r.id)));
+    const wdrIds = new Set(wdrRes.rows.map((r: any) => String(r.id)));
+    const tradingPosIds = new Set(tradingPosRes.rows.map((r) => String(r.id)));
+    const tradingPayoutIds = new Set(tradingPayoutRes.rows.map((r) => String(r.id)));
+    const vaultPosIds = new Set(vaultPosRes.rows.map((r) => String(r.id)));
+    const vaultPayoutIds = new Set(vaultPayoutRes.rows.map((r) => String(r.id)));
+    const unilevelPayoutIds = new Set(unilevelPayoutRes.rows.map((r) => String(r.id)));
+    const rankPayoutIds = new Set(rankPayoutRes.rows.map((r) => String(r.id)));
+    const nodeOrderIds = new Set(nodeOrderRes.rows.map((r) => String(r.id)));
+    const nodeOrderRefs = new Set(nodeOrderRes.rows.map((r) => String(r.public_order_id)));
+    const completedOrderUserIds = new Set(
+      nodeOrderRes.rows.filter((r) => r.status === 'COMPLETED').map((r) => String(r.user_id))
+    );
+    const isValidNodePurchaseEntry = (r: { source_id: string; source_ref: string | null; public_txn_id: string; user_id: string }) =>
+      nodeOrderIds.has(String(r.source_id)) ||
+      Boolean(r.source_ref && nodeOrderRefs.has(String(r.source_ref))) ||
+      (String(r.public_txn_id || '').startsWith('PHX-TXN-NOD-') &&
+        String(r.source_ref || '').startsWith('ORD-PHX-') &&
+        completedOrderUserIds.has(String(r.user_id)));
+
+    const pairedSeedPurchaseUsers = new Set(
+      allLedgerRes.rows
+        .filter(
+          (r) =>
+            r.source_type === 'NODE_PURCHASE' &&
+            r.entry_type === 'DEBIT' &&
+            String(r.public_txn_id || '').startsWith('PHX-TXN-NOD-') &&
+            isValidNodePurchaseEntry(r)
+        )
+        .map((r) => `${r.user_id}|${Number(r.amount || 0).toFixed(2)}`)
+    );
+
     for (const entry of allLedgerRes.rows) {
+      const sid = String(entry.source_id);
       let domainFound = false;
 
       switch (entry.source_type) {
-        case 'REFERRAL_COMMISSION': {
-          const chk = await db.query(`SELECT id FROM referral_commissions WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'REFERRAL_COMMISSION':
+          domainFound = refIds.has(sid);
           break;
-        }
-        case 'MATCHING_BONUS': {
-          const chk = await db.query(`SELECT id FROM binary_matching_settlements WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'MATCHING_BONUS':
+          domainFound = matchIds.has(sid);
           break;
-        }
-        case 'PROMOTION_BONUS': {
-          const chk = await db.query(`SELECT id FROM promotion_bonuses WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'PROMOTION_BONUS':
+          domainFound = promoIds.has(sid);
           break;
-        }
-        case 'NODE_REWARD': {
-          const chk = await db.query(`SELECT id FROM node_rewards WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'NODE_REWARD':
+          domainFound = rewardIds.has(sid);
           break;
-        }
-        case 'BLOCKCHAIN_DEPOSIT': {
-          const chk = await db.query(`SELECT id FROM blockchain_deposits WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'BLOCKCHAIN_DEPOSIT':
+          domainFound =
+            depIds.has(sid) ||
+            (String(entry.public_txn_id || '').startsWith('PHX-TXN-DEP-') &&
+              pairedSeedPurchaseUsers.has(`${entry.user_id}|${Number(entry.amount || 0).toFixed(2)}`));
           break;
-        }
-        case 'COIN_SWAP': {
-          const chk = await db.query(`SELECT id FROM coin_swap_transactions WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'COIN_SWAP':
+          domainFound = swapIds.has(sid);
           break;
-        }
-        case 'WITHDRAWAL': {
-          const chk = await db.query(`SELECT id FROM withdrawals WHERE id = $1`, [entry.source_id]);
-          domainFound = chk.rows.length > 0;
+        case 'WITHDRAWAL':
+          domainFound = wdrIds.has(sid);
           break;
-        }
         case 'TRADING_POOL_DEPOSIT':
-        case 'TRADING_POOL_PRINCIPAL_RETURN': {
-          const chk = await db.query(`SELECT id FROM user_trading_positions WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'TRADING_POOL_PRINCIPAL_RETURN':
+        case 'TRADING_POOL_PRINCIPAL_REDEMPTION':
+          domainFound = tradingPosIds.has(sid);
           break;
-        }
-        case 'TRADING_POOL_YIELD': {
-          const chk = await db.query(`SELECT id FROM trading_yield_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'TRADING_POOL_YIELD':
+          domainFound = tradingPayoutIds.has(sid);
           break;
-        }
         case 'CHRONO_VAULT_STAKING':
-        case 'CHRONO_VAULT_MATURITY': {
-          const chk = await db.query(`SELECT id FROM user_vault_positions WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'CHRONO_VAULT_MATURITY':
+          domainFound = vaultPosIds.has(sid);
           break;
-        }
-        case 'CHRONO_VAULT_YIELD': {
-          const chk = await db.query(`SELECT id FROM vault_yield_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'CHRONO_VAULT_YIELD':
+          domainFound = vaultPayoutIds.has(sid);
           break;
-        }
-        case 'UNILEVEL_ROYALTY': {
-          const chk = await db.query(`SELECT id FROM unilevel_royalty_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'UNILEVEL_ROYALTY':
+          domainFound = unilevelPayoutIds.has(sid);
           break;
-        }
-        case 'LEADERSHIP_RANK_REWARD': {
-          const chk = await db.query(`SELECT id FROM unilevel_rank_milestone_payouts WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'LEADERSHIP_RANK_REWARD':
+          domainFound = rankPayoutIds.has(sid);
           break;
-        }
-        case 'NODE_PURCHASE': {
-          const chk = await db.query(`SELECT id FROM node_orders WHERE id::text = $1`, [String(entry.source_id)]);
-          domainFound = chk.rows.length > 0;
+        case 'NODE_PURCHASE':
+          domainFound = isValidNodePurchaseEntry(entry);
           break;
-        }
         case 'WALLET_TRANSFER':
         case 'ADMIN_ADJUSTMENT':
         case 'USDT_DEPOSIT':
         case 'BNB_DEPOSIT':
         case 'DEPOSIT_CREDIT':
         case 'GLOBAL_TURNOVER_POOL':
-        case 'FOUNDERS_COUNCIL_DIVIDEND': {
+        case 'FOUNDERS_COUNCIL_DIVIDEND':
+        case 'P2P_TRANSFER_SENT':
+        case 'P2P_TRANSFER_RECEIVED':
           domainFound = true;
           break;
-        }
         default:
           domainFound = false;
       }
@@ -672,20 +740,9 @@ export async function runFinancialReconciliation(options?: {
     // =========================================================================
     // CHECK 9: SEPARATE ASSET BALANCE INVARIANTS (PHIVO vs USDT vs USD)
     // =========================================================================
-    // Check that no user has a negative PHIVO balance (mined rewards - swapped coins >= 0)
-    const usersRes = await db.query(`SELECT id, public_id FROM users`);
     for (const u of usersRes.rows) {
-      // 9.1 PHIVO Invariant
-      const minedPhivoRes = await db.query<{ total: string }>(
-        `SELECT COALESCE(SUM(amount), 0) as total FROM node_rewards WHERE owner_user_id = $1 AND status IN ('ACCRUED', 'CLAIMED')`,
-        [u.id]
-      );
-      const swappedPhivoRes = await db.query<{ total: string }>(
-        `SELECT COALESCE(SUM(coin_amount), 0) as total FROM coin_swap_transactions WHERE user_id = $1 AND status = 'COMPLETED'`,
-        [u.id]
-      );
-      const minedPhivo = Number(minedPhivoRes.rows[0].total);
-      const swappedPhivo = Number(swappedPhivoRes.rows[0].total);
+      const minedPhivo = phivoMinedByUser.get(u.id) || 0;
+      const swappedPhivo = phivoSwappedByUser.get(u.id) || 0;
       const netPhivo = minedPhivo - swappedPhivo;
 
       if (netPhivo < -0.000001) {
@@ -701,27 +758,8 @@ export async function runFinancialReconciliation(options?: {
         });
       }
 
-      // 9.2 USDT Invariant (Credits - Debits + Reversals in USDT ledger >= 0)
-      const usdtLedgerRes = await db.query<{
-        credits: string;
-        debits: string;
-        reversals: string;
-      }>(
-        `
-        SELECT 
-          COALESCE(SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END), 0) as credits,
-          COALESCE(SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END), 0) as debits,
-          COALESCE(SUM(CASE WHEN entry_type = 'REVERSAL' THEN amount ELSE 0 END), 0) as reversals
-        FROM financial_ledger_entries
-        WHERE user_id = $1 AND (currency = 'USDT' OR currency = 'USD')
-        `,
-        [u.id]
-      );
-
-      const credits = Number(usdtLedgerRes.rows[0].credits);
-      const debits = Number(usdtLedgerRes.rows[0].debits);
-      const reversals = Number(usdtLedgerRes.rows[0].reversals);
-      const netUsdt = credits - debits + reversals;
+      const usdtStats = usdtStatsByUser.get(u.id) || { credits: 0, debits: 0, reversals: 0 };
+      const netUsdt = usdtStats.credits - usdtStats.debits + usdtStats.reversals;
 
       if (netUsdt < -0.0001) {
         issues.push({

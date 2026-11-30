@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { getDb, getDbPoolStats } from '../db/db';
 import { checkEpochFreshness } from '../services/observabilityService';
 import { sanitizeCredentials } from '../utils/cloudSqlDiagnostic';
+import { validateDatabaseInstance } from '../../config/databaseConfig';
 
 export const healthRouter = Router();
 
@@ -63,6 +64,8 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
     const isVolatileInProd = isProduction && poolStats.engine !== 'pg';
     const schemaReady = missingTables.length === 0 && !isVolatileInProd;
 
+    const instanceCheck = validateDatabaseInstance(undefined, { strict: false });
+
     res.status(schemaReady ? 200 : 503).json({
       status: schemaReady ? 'healthy' : 'degraded',
       service: 'PHIVONEX Core Engine',
@@ -71,6 +74,13 @@ healthRouter.get('/', async (_req: Request, res: Response): Promise<void> => {
       ...(missingTables.length > 0 ? { missingTables } : {}),
       ...(isVolatileInProd ? { error: 'PRODUCTION_PGLITE_FORBIDDEN' } : {}),
       pool: poolStats,
+      instanceValidation: {
+        expectedInstance: instanceCheck.expectedInstance,
+        detectedInstance: instanceCheck.detectedInstance,
+        instanceMatched: instanceCheck.instanceMatched,
+        driftDetected: instanceCheck.driftDetected,
+        hostMode: instanceCheck.hostMode,
+      },
       latencyMs: Date.now() - startedAt,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),

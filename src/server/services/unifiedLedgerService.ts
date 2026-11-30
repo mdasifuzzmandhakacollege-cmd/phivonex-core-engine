@@ -234,6 +234,7 @@ export async function verifyUserLedgerReconciliation(
   const entriesRes = await db.query<{
     entry_type: LedgerEntryType;
     source_type: string;
+    source_ref: string | null;
     description: string | null;
     amount: string;
   }>(
@@ -241,6 +242,7 @@ export async function verifyUserLedgerReconciliation(
     SELECT
       entry_type,
       source_type,
+      source_ref,
       description,
       amount::numeric(20,8)::text AS amount
     FROM financial_ledger_entries
@@ -251,6 +253,18 @@ export async function verifyUserLedgerReconciliation(
     `,
     [userId]
   );
+
+  const miningTransferRefs = new Set<string>();
+  for (const r of entriesRes.rows) {
+    if (
+      r.source_type === 'WALLET_TRANSFER' &&
+      r.entry_type === 'DEBIT' &&
+      (r.description || '').toLowerCase().includes('to mining') &&
+      r.source_ref
+    ) {
+      miningTransferRefs.add(r.source_ref);
+    }
+  }
 
   let totalSettledCreditsScaled = 0n;
   let totalSettledDebitsScaled = 0n;
@@ -264,12 +278,22 @@ export async function verifyUserLedgerReconciliation(
   for (const row of entriesRes.rows) {
     const amtScaled = parseAmountToScaledBigInt(row.amount || '0');
     const desc = (row.description || '').toLowerCase();
+    const isNodeVaultOutTransferLeg =
+      row.source_type === 'WALLET_TRANSFER' &&
+      row.entry_type === 'CREDIT' &&
+      (desc.includes('from node purchase vault') ||
+        desc.includes('from node activation vault') ||
+        desc.includes('from node vault'));
     const isNodeVaultCreditLeg =
       row.source_type === 'WALLET_TRANSFER' &&
       row.entry_type === 'CREDIT' &&
-      (desc.includes('main') || desc.includes('transfer from'));
+      !isNodeVaultOutTransferLeg &&
+      !desc.includes('from node') &&
+      !(row.source_ref && miningTransferRefs.has(row.source_ref)) &&
+      (desc.includes('main') || desc.includes('transfer from') || desc.includes('from mining'));
     const isNodeVaultSpendLeg =
-      row.source_type === 'NODE_PURCHASE' && row.entry_type === 'DEBIT';
+      (row.source_type === 'NODE_PURCHASE' && row.entry_type === 'DEBIT') ||
+      isNodeVaultOutTransferLeg;
 
     if (row.entry_type === 'CREDIT') {
       totalSettledCreditsScaled += amtScaled;
@@ -277,6 +301,9 @@ export async function verifyUserLedgerReconciliation(
         nodeVaultCreditsScaled += amtScaled;
       } else {
         mainWalletCreditsScaled += amtScaled;
+      }
+      if (isNodeVaultOutTransferLeg) {
+        nodeVaultSpendsScaled += amtScaled;
       }
     } else if (row.entry_type === 'DEBIT') {
       totalSettledDebitsScaled += amtScaled;
@@ -342,7 +369,7 @@ export async function verifyUserLedgerReconciliation(
 }
 
 /**
- * Admin sweep verifying zero-sum ledger integrity across users.
+ * Admin sweep verifying zero-sum ledger integrity across users using batched SQL lookups.
  */
 export async function verifyAllUsersLedgerReconciliation(
   limit: number = 500
@@ -362,6 +389,72 @@ export async function verifyAllUsersLedgerReconciliation(
     [safeLimit]
   );
 
+  const userIds = usersRes.rows.map((r) => r.id);
+  if (userIds.length > 0) {
+    // Only sync users that actually have unsynced deposits/rewards/commissions in domain tables
+    const unsyncedRes = await db.query<{ user_id: string }>(
+      `
+      SELECT DISTINCT src.user_id
+      FROM (
+        SELECT sponsor_user_id AS user_id FROM referral_commissions rc
+        WHERE NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'REFERRAL_COMMISSION' AND fle.source_id = rc.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT user_id FROM binary_matching_settlements ms
+        WHERE ms.total_bonus_usd > 0 AND NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'MATCHING_BONUS' AND fle.source_id = ms.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT user_id FROM promotion_bonuses pb
+        WHERE NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'PROMOTION_BONUS' AND fle.source_id = pb.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT owner_user_id AS user_id FROM node_rewards nr
+        WHERE NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'NODE_REWARD' AND fle.source_id = nr.id AND fle.entry_type = 'CREDIT')
+        UNION
+        SELECT user_id FROM blockchain_deposits bd
+        WHERE bd.status IN ('CREDITED', 'CONFIRMED', 'SWEPT') AND NOT EXISTS (SELECT 1 FROM financial_ledger_entries fle WHERE fle.source_type = 'BLOCKCHAIN_DEPOSIT' AND fle.source_id = bd.id AND fle.entry_type = 'CREDIT')
+      ) src
+      WHERE src.user_id = ANY($1::uuid[])
+      `,
+      [userIds]
+    );
+    for (const row of unsyncedRes.rows) {
+      await syncUserLedger(row.user_id, db);
+    }
+  }
+
+  // Batch fetch all SETTLED USD/USDT entries across audited users in 1 query
+  const allEntriesRes = userIds.length === 0
+    ? { rows: [] as Array<{ user_id: string; entry_type: LedgerEntryType; source_type: string; source_ref: string | null; description: string | null; amount: string }> }
+    : await db.query<{
+        user_id: string;
+        entry_type: LedgerEntryType;
+        source_type: string;
+        source_ref: string | null;
+        description: string | null;
+        amount: string;
+      }>(
+        `
+        SELECT
+          user_id,
+          entry_type,
+          source_type,
+          source_ref,
+          description,
+          amount::numeric(20,8)::text AS amount
+        FROM financial_ledger_entries
+        WHERE user_id = ANY($1::uuid[])
+          AND (status = 'SETTLED' OR status IS NULL)
+          AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '')
+        ORDER BY created_at ASC, id ASC
+        `,
+        [userIds]
+      );
+
+  const entriesByUser = new Map<string, typeof allEntriesRes.rows>();
+  for (const row of allEntriesRes.rows) {
+    const list = entriesByUser.get(row.user_id);
+    if (list) list.push(row);
+    else entriesByUser.set(row.user_id, [row]);
+  }
+
   let totalCreditsScaled = 0n;
   let totalDebitsScaled = 0n;
   let totalNetLedgerScaled = 0n;
@@ -372,18 +465,126 @@ export async function verifyAllUsersLedgerReconciliation(
 
   const auditedUsers: UserLedgerReconciliationResult[] = [];
   const discrepancies: UserLedgerReconciliationResult[] = [];
+  const verifiedAt = new Date().toISOString();
 
-  for (const row of usersRes.rows) {
-    const rec = await verifyUserLedgerReconciliation(db, row.id);
+  for (const uid of userIds) {
+    const userRows = entriesByUser.get(uid) || [];
+    const miningTransferRefs = new Set<string>();
+    for (const r of userRows) {
+      if (
+        r.source_type === 'WALLET_TRANSFER' &&
+        r.entry_type === 'DEBIT' &&
+        (r.description || '').toLowerCase().includes('to mining') &&
+        r.source_ref
+      ) {
+        miningTransferRefs.add(r.source_ref);
+      }
+    }
+
+    let userCreditsScaled = 0n;
+    let userDebitsScaled = 0n;
+    let nodeVaultCreditsScaled = 0n;
+    let nodeVaultSpendsScaled = 0n;
+    let mainWalletCreditsScaled = 0n;
+    let mainWalletDebitsScaled = 0n;
+
+    for (const row of userRows) {
+      const amtScaled = parseAmountToScaledBigInt(row.amount || '0');
+      const desc = (row.description || '').toLowerCase();
+      const isNodeVaultOutTransferLeg =
+        row.source_type === 'WALLET_TRANSFER' &&
+        row.entry_type === 'CREDIT' &&
+        (desc.includes('from node purchase vault') ||
+          desc.includes('from node activation vault') ||
+          desc.includes('from node vault'));
+      const isNodeVaultCreditLeg =
+        row.source_type === 'WALLET_TRANSFER' &&
+        row.entry_type === 'CREDIT' &&
+        !isNodeVaultOutTransferLeg &&
+        !desc.includes('from node') &&
+        !(row.source_ref && miningTransferRefs.has(row.source_ref)) &&
+        (desc.includes('main') || desc.includes('transfer from') || desc.includes('from mining'));
+      const isNodeVaultSpendLeg =
+        (row.source_type === 'NODE_PURCHASE' && row.entry_type === 'DEBIT') ||
+        isNodeVaultOutTransferLeg;
+
+      if (row.entry_type === 'CREDIT') {
+        userCreditsScaled += amtScaled;
+        if (isNodeVaultCreditLeg) {
+          nodeVaultCreditsScaled += amtScaled;
+        } else {
+          mainWalletCreditsScaled += amtScaled;
+        }
+        if (isNodeVaultOutTransferLeg) {
+          nodeVaultSpendsScaled += amtScaled;
+        }
+      } else if (row.entry_type === 'DEBIT') {
+        userDebitsScaled += amtScaled;
+        if (isNodeVaultSpendLeg) {
+          nodeVaultSpendsScaled += amtScaled;
+        } else {
+          mainWalletDebitsScaled += amtScaled;
+        }
+      } else if (row.entry_type === 'REVERSAL') {
+        if (row.source_type === 'WITHDRAWAL') {
+          userCreditsScaled += amtScaled;
+          mainWalletCreditsScaled += amtScaled;
+        } else {
+          userDebitsScaled += amtScaled;
+          mainWalletDebitsScaled += amtScaled;
+        }
+      }
+    }
+
+    const mainFundedNodeSpendScaled =
+      nodeVaultSpendsScaled > nodeVaultCreditsScaled
+        ? nodeVaultSpendsScaled - nodeVaultCreditsScaled
+        : 0n;
+    mainWalletDebitsScaled += mainFundedNodeSpendScaled;
+
+    const netLedgerBalanceScaled = userCreditsScaled - userDebitsScaled;
+    const clampedNodeVaultNetScaled =
+      nodeVaultCreditsScaled > nodeVaultSpendsScaled
+        ? nodeVaultCreditsScaled - nodeVaultSpendsScaled
+        : 0n;
+    const mainWalletNetLedgerScaled = netLedgerBalanceScaled - clampedNodeVaultNetScaled;
+
+    const walletBalanceScaled = netLedgerBalanceScaled > 0n ? netLedgerBalanceScaled : 0n;
+    const nodeVaultBalanceScaled = clampedNodeVaultNetScaled;
+    const mainUsdtWalletBalanceScaled =
+      walletBalanceScaled > nodeVaultBalanceScaled
+        ? walletBalanceScaled - nodeVaultBalanceScaled
+        : 0n;
+
+    const discrepancyScaled = walletBalanceScaled - netLedgerBalanceScaled;
+    const mainWalletDiscrepancyScaled = mainUsdtWalletBalanceScaled - mainWalletNetLedgerScaled;
+
+    const rec: UserLedgerReconciliationResult = {
+      userId: uid,
+      totalSettledCredits: formatScaledBigInt(userCreditsScaled),
+      totalSettledDebits: formatScaledBigInt(userDebitsScaled),
+      netLedgerBalance: formatScaledBigInt(netLedgerBalanceScaled),
+      walletBalance: formatScaledBigInt(walletBalanceScaled),
+      mainUsdtWalletBalance: formatScaledBigInt(mainUsdtWalletBalanceScaled),
+      nodeVaultBalance: formatScaledBigInt(nodeVaultBalanceScaled),
+      mainWalletSettledCredits: formatScaledBigInt(mainWalletCreditsScaled),
+      mainWalletSettledDebits: formatScaledBigInt(mainWalletDebitsScaled),
+      mainWalletNetLedgerBalance: formatScaledBigInt(mainWalletNetLedgerScaled),
+      discrepancyUsd: formatScaledBigInt(discrepancyScaled),
+      mainWalletDiscrepancyUsd: formatScaledBigInt(mainWalletDiscrepancyScaled),
+      isBalanced: discrepancyScaled === 0n && mainWalletDiscrepancyScaled === 0n,
+      settledEntryCount: userRows.length,
+      verifiedAt,
+    };
+
     auditedUsers.push(rec);
-
-    totalCreditsScaled += parseAmountToScaledBigInt(rec.totalSettledCredits);
-    totalDebitsScaled += parseAmountToScaledBigInt(rec.totalSettledDebits);
-    totalNetLedgerScaled += parseAmountToScaledBigInt(rec.netLedgerBalance);
-    totalWalletScaled += parseAmountToScaledBigInt(rec.walletBalance);
-    totalMainWalletScaled += parseAmountToScaledBigInt(rec.mainUsdtWalletBalance);
-    totalNodeVaultScaled += parseAmountToScaledBigInt(rec.nodeVaultBalance);
-    totalDiscrepancyScaled += parseAmountToScaledBigInt(rec.discrepancyUsd);
+    totalCreditsScaled += userCreditsScaled;
+    totalDebitsScaled += userDebitsScaled;
+    totalNetLedgerScaled += netLedgerBalanceScaled;
+    totalWalletScaled += walletBalanceScaled;
+    totalMainWalletScaled += mainUsdtWalletBalanceScaled;
+    totalNodeVaultScaled += nodeVaultBalanceScaled;
+    totalDiscrepancyScaled += discrepancyScaled;
 
     if (!rec.isBalanced) {
       discrepancies.push(rec);
@@ -404,7 +605,7 @@ export async function verifyAllUsersLedgerReconciliation(
     isSystemBalanced: discrepancies.length === 0 && totalDiscrepancyScaled === 0n,
     discrepancies,
     auditedUsers,
-    verifiedAt: new Date().toISOString(),
+    verifiedAt,
   };
 }
 

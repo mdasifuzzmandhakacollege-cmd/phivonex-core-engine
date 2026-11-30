@@ -669,25 +669,77 @@ export async function settleNodeOrder(
 
   // 6b. Apply Active Promotional Offers (e.g. Buy 1 Genesis Node, Get 1 Free Promo Node)
   try {
-    const { getPromotionalOffers } = await import('./promotionalService');
-    const promoOffers = await getPromotionalOffers(false);
-    const bogoOffer = promoOffers.find(o => o.offerType === 'BOGO_FREE_NODE' || o.title.toLowerCase().includes('bogo') || o.title.toLowerCase().includes('free promo node'));
+    const promoResult = await db.transaction(async (promoTrx) => {
+      const offerRes = await promoTrx.query<{
+        id: string;
+        title: string;
+        bonus_nodes_count: number;
+      }>(
+        `
+        SELECT id, title, COALESCE(bonus_nodes_count, 1) AS bonus_nodes_count
+        FROM promotional_offers
+        WHERE status = 'ACTIVE'
+          AND start_date <= CURRENT_TIMESTAMP
+          AND end_date >= CURRENT_TIMESTAMP
+          AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+          AND (
+            offer_type = 'BOGO_FREE_NODE'
+            OR LOWER(title) LIKE '%bogo%'
+            OR LOWER(title) LIKE '%free promo node%'
+          )
+        ORDER BY priority_order ASC, created_at DESC
+        LIMIT 1
+        FOR UPDATE
+        `
+      );
 
-    if (bogoOffer && bogoOffer.bonusNodesCount > 0) {
-      const bonusCount = bogoOffer.bonusNodesCount || 1;
+      if (offerRes.rows.length === 0) {
+        return null;
+      }
+
+      const bogoOffer = offerRes.rows[0];
+      const bonusCount = Math.max(0, Number(bogoOffer.bonus_nodes_count || 1));
+      if (bonusCount <= 0) {
+        return null;
+      }
+
+      // Atomically reserve 1 promotional slot inside the same transaction
+      const claimedOfferRes = await promoTrx.query<{ id: string; claimed_slots: number }>(
+        `
+        UPDATE promotional_offers
+        SET claimed_slots = COALESCE(claimed_slots, 0) + 1
+        WHERE id = $1
+          AND COALESCE(claimed_slots, 0) < COALESCE(total_allocated_slots, 100)
+        RETURNING id, claimed_slots
+        `,
+        [bogoOffer.id]
+      );
+      if (claimedOfferRes.rows.length === 0) {
+        return null;
+      }
+
+      const allocated: Array<{ nodeNumber: number; publicNodeId: string }> = [];
       for (let i = 0; i < bonusCount; i++) {
-        const availNodeRes = await db.query<{ id: string; node_number: number; public_node_id: string }>(
-          `SELECT id, node_number, public_node_id FROM nodes WHERE status = 'AVAILABLE' ORDER BY node_number ASC LIMIT 1`
+        const availNodeRes = await promoTrx.query<{ id: string; node_number: number; public_node_id: string }>(
+          `
+          SELECT id, node_number, public_node_id
+          FROM nodes
+          WHERE status = 'AVAILABLE'
+          ORDER BY node_number ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+          `
         );
 
         if (availNodeRes.rows.length > 0) {
           const bonusNode = availNodeRes.rows[0];
-          await db.query(
+          await promoTrx.query(
             `
             UPDATE nodes
-            SET 
+            SET
               owner_user_id = $1,
               status = 'ACTIVE',
+              purchase_price_usd = 0.00,
               activated_at = CURRENT_TIMESTAMP,
               updated_at = CURRENT_TIMESTAMP
             WHERE id = $2
@@ -695,7 +747,16 @@ export async function settleNodeOrder(
             [order.user_id, bonusNode.id]
           );
 
-          await db.query(
+          await promoTrx.query(
+            `
+            UPDATE node_owners
+            SET is_current_owner = FALSE
+            WHERE node_id = $1 AND is_current_owner = TRUE AND user_id != $2
+            `,
+            [bonusNode.id, order.user_id]
+          );
+
+          await promoTrx.query(
             `
             INSERT INTO node_owners (id, node_id, user_id, acquired_via, acquired_at, is_current_owner)
             VALUES ($1, $2, $3, 'PROMOTIONAL_BONUS', CURRENT_TIMESTAMP, TRUE)
@@ -704,11 +765,33 @@ export async function settleNodeOrder(
             [uuidv4(), bonusNode.id, order.user_id]
           );
 
-          // NOTE: As explicitly required, Free Promo Nodes receive Daily Mining Coin Rewards,
-          // but generate NO binary matching volume and NO direct spot referral commission!
-          console.log(`[PromotionEngine] Allocated Free Bonus Promo Node #${bonusNode.node_number} (${bonusNode.public_node_id}) to user ${order.user_id} under offer "${bogoOffer.title}"`);
+          allocated.push({
+            nodeNumber: bonusNode.node_number,
+            publicNodeId: bonusNode.public_node_id,
+          });
         }
       }
+
+      return {
+        offerId: bogoOffer.id,
+        title: bogoOffer.title,
+        claimedSlots: Number(claimedOfferRes.rows[0].claimed_slots),
+        allocated,
+      };
+    });
+
+    if (promoResult) {
+      for (const bonusNode of promoResult.allocated) {
+        console.log(`[PromotionEngine] Allocated Free Bonus Promo Node #${bonusNode.nodeNumber} (${bonusNode.publicNodeId}) to user ${order.user_id} under offer "${promoResult.title}" (slot ${promoResult.claimedSlots})`);
+      }
+      // Best-effort Firestore slot mirror
+      try {
+        const { adminFirestore } = await import('../../lib/firebase-admin');
+        await adminFirestore.collection('promotional_offers').doc(promoResult.offerId).set(
+          { claimedSlots: promoResult.claimedSlots, updatedAt: new Date().toISOString() },
+          { merge: true }
+        );
+      } catch {}
     }
   } catch (promoErr) {
     console.warn('[PromotionEngine] Notice checking promotional node bonus:', promoErr);

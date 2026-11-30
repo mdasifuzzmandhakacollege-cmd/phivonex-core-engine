@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { getDb, DatabaseClient } from '../db/db';
+import { getDb, DatabaseClient, withDistributedAdvisoryLock } from '../db/db';
 import { generateLedgerTransactionPublicId } from '../utils/idGenerator';
 import {
   TradingPoolTierRecord,
@@ -17,7 +17,8 @@ import {
 import { TradingTierCode, isFeatureSwitchEnabled } from './unilevelConfigService';
 import { enqueueUnilevelYieldEvent } from './unilevelYieldEventService';
 
-// Process-level mutex preventing overlapping trading yield settlement runs
+// Process-level mutex + distributed PG advisory lock preventing overlapping trading yield settlement runs
+const TRADING_YIELD_ADVISORY_LOCK_KEY = 71001003;
 let tradingYieldSettlementLock: Promise<void> = Promise.resolve();
 
 async function withTradingYieldSettlementLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -29,7 +30,15 @@ async function withTradingYieldSettlementLock<T>(fn: () => Promise<T>): Promise<
   tradingYieldSettlementLock = prev.then(() => next);
   try {
     await prev;
-    return await fn();
+    const { acquired, result } = await withDistributedAdvisoryLock(
+      TRADING_YIELD_ADVISORY_LOCK_KEY,
+      fn,
+      { waitTimeoutMs: 12000 }
+    );
+    if (!acquired) {
+      throw new Error('TRADING_YIELD_LOCK_BUSY: Another container is currently settling Quantum Alpha yield.');
+    }
+    return result as T;
   } finally {
     release();
   }

@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import crypto from 'crypto';
 import { requireAuth, AuthRequest } from '../middleware/authMiddleware';
 import {
   createNodeReservation,
@@ -15,7 +16,23 @@ import {
 
 const router = Router();
 
-const PAYMENT_WEBHOOK_SECRET = process.env.PAYMENT_WEBHOOK_SECRET || 'phx_vault_webhook_secret_2026';
+function verifyWebhookSecretHeader(provided: string | string[] | undefined): { configured: boolean; valid: boolean } {
+  const expectedSecret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+  if (!expectedSecret) {
+    return { configured: false, valid: false };
+  }
+  const rawProvided = Array.isArray(provided) ? provided[0] : provided;
+  if (!rawProvided || typeof rawProvided !== 'string') {
+    return { configured: true, valid: false };
+  }
+  const normalized = rawProvided.startsWith('Bearer ') ? rawProvided.slice(7) : rawProvided;
+  const a = Buffer.from(normalized, 'utf8');
+  const b = Buffer.from(expectedSecret, 'utf8');
+  if (a.length !== b.length) {
+    return { configured: true, valid: false };
+  }
+  return { configured: true, valid: crypto.timingSafeEqual(a, b) };
+}
 
 /**
  * POST /api/node-orders/reserve (or /create)
@@ -135,9 +152,17 @@ router.post('/:orderId/settle', async (_req: Request, res: Response): Promise<vo
 router.post('/webhook/payment-settlement', async (req: Request, res: Response): Promise<void> => {
   try {
     const authHeader = req.headers['x-phx-webhook-secret'] || req.headers['authorization'];
-    const expectedSecret = PAYMENT_WEBHOOK_SECRET;
+    const verification = verifyWebhookSecretHeader(authHeader);
 
-    if (!authHeader || (authHeader !== expectedSecret && authHeader !== `Bearer ${expectedSecret}`)) {
+    if (!verification.configured) {
+      res.status(503).json({
+        error: 'WEBHOOK_NOT_CONFIGURED',
+        message: 'Payment webhook authentication is not configured on the server.',
+      });
+      return;
+    }
+
+    if (!verification.valid) {
       res.status(401).json({
         error: 'UNAUTHORIZED_WEBHOOK',
         message: 'Invalid or missing webhook signature/secret.',
