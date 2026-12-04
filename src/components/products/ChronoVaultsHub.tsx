@@ -13,11 +13,56 @@ import {
   X,
   FileCheck2,
   Layers,
+  Gift,
+  Server,
+  Award,
 } from 'lucide-react';
 
 interface ChronoVaultsHubProps {
   user: any;
   onNavigateTab: (tab: string) => void;
+  onSwitchProduct?: (product: 'alpha' | 'genesis' | 'chrono') => void;
+}
+
+interface ActiveChronoPromo {
+  id: string;
+  title: string;
+  description: string;
+  offerType: string;
+  minStakeAmountUsd: number;
+  eligibleVaultPlans: string[];
+  maxRedemptionsPerUser: number;
+  bonusNodesCount: number;
+  isActive: boolean;
+  userRedemptionsCount?: number;
+  userRemainingRedemptions?: number | null;
+}
+
+interface GenesisSupplyInfo {
+  totalCap: number;
+  allocatedCount: number;
+  activeCount: number;
+  availableCount: number;
+  remainingSupply: number;
+}
+
+interface BonusNodeAllocatedPayload {
+  offerId: string;
+  offerTitle: string;
+  redemptionId: string;
+  nodeId: string;
+  publicNodeId: string;
+  nodeNumber: number;
+  purchasePriceUsd: string;
+  status: string;
+  dailyPhivoEmission: string;
+  lifetimePhivoCap: string;
+  bonusNodesCount: number;
+  allAllocatedNodes?: Array<{
+    nodeId: string;
+    publicNodeId: string;
+    nodeNumber: number;
+  }>;
 }
 
 interface VaultPlanView {
@@ -121,7 +166,10 @@ function computeLockProgressPct(activatedAt: string, maturityAt: string): number
   return Math.min(100, (elapsed / (end - start)) * 100);
 }
 
-export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
+export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = ({
+  onNavigateTab,
+  onSwitchProduct,
+}) => {
   const [selectedPlanCode, setSelectedPlanCode] = useState<string>('CHRONO_5Y');
   const [amountInput, setAmountInput] = useState<string>('1000');
   const [overview, setOverview] = useState<any>(null);
@@ -131,6 +179,18 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [vaultSubscriptionsEnabled, setVaultSubscriptionsEnabled] = useState<boolean>(true);
 
+  // Active CHRONO_STAKE_FREE_NODE promo state
+  const [chronoPromo, setChronoPromo] = useState<ActiveChronoPromo | null>(null);
+  const [genesisSupply, setGenesisSupply] = useState<GenesisSupplyInfo | null>(null);
+
+  // Instant celebration modal when a Free Genesis Core™ Node is allocated
+  const [celebrationBonus, setCelebrationBonus] = useState<{
+    bonus: BonusNodeAllocatedPayload;
+    planName: string;
+    principalUsd: number;
+    maturityUtc: string;
+  } | null>(null);
+
   // Mandatory Chrono Vault Subscription Terms & Conditions Modal
   const [showTermsModal, setShowTermsModal] = useState(false);
   const [termsAccepted, setTermsAccepted] = useState(false);
@@ -138,9 +198,10 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
 
   const fetchOverview = useCallback(async () => {
     try {
-      const [res, cfgRes] = await Promise.all([
+      const [res, cfgRes, promoRes] = await Promise.all([
         fetch('/api/chrono-vaults/overview', { credentials: 'include' }),
         fetch('/api/public/ecosystem-config'),
+        fetch('/api/promotions/active', { credentials: 'include' }),
       ]);
       const data = await res.json();
       if (data.success || data.overview) {
@@ -153,6 +214,17 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
           typeof cfgData.featureSwitches.chrono_vaults_subscriptions_enabled === 'boolean'
         ) {
           setVaultSubscriptionsEnabled(cfgData.featureSwitches.chrono_vaults_subscriptions_enabled);
+        }
+      }
+      if (promoRes.ok) {
+        const promoData = await promoRes.json();
+        const promos: ActiveChronoPromo[] = promoData.promotions || promoData.offers || [];
+        const match = promos.find(
+          (p) => p.offerType === 'CHRONO_STAKE_FREE_NODE' && p.isActive !== false
+        );
+        setChronoPromo(match || null);
+        if (promoData.genesisNodeSupply) {
+          setGenesisSupply(promoData.genesisNodeSupply);
         }
       }
     } catch (err) {
@@ -192,6 +264,35 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
   const maturedPositions: VaultPositionRecord[] = overview?.maturedPositions || [];
   const allPositions: VaultPositionRecord[] = [...activePositions, ...maturedPositions];
 
+  // Promo qualification calculations
+  const promoMinStake = chronoPromo ? Number(chronoPromo.minStakeAmountUsd ?? 1000) : 1000;
+  const promoBonusCount = chronoPromo ? Math.max(1, Number(chronoPromo.bonusNodesCount ?? 1)) : 1;
+  const promoValueUsd = promoBonusCount * 1000;
+  const promoSupplyAvailable = !genesisSupply || genesisSupply.remainingSupply > 0;
+  const isPromoLive = Boolean(chronoPromo && chronoPromo.isActive && promoSupplyAvailable);
+  const isPlanEligibleForPromo = Boolean(
+    isPromoLive &&
+      (!chronoPromo?.eligibleVaultPlans?.length ||
+        chronoPromo.eligibleVaultPlans.includes(selectedPlanCode))
+  );
+  const hasRedemptionsLeft = Boolean(
+    !chronoPromo ||
+      chronoPromo.maxRedemptionsPerUser === 0 ||
+      chronoPromo.userRemainingRedemptions === undefined ||
+      chronoPromo.userRemainingRedemptions === null ||
+      chronoPromo.userRemainingRedemptions > 0
+  );
+  const qualifiesForFreeNode =
+    isPlanEligibleForPromo && hasRedemptionsLeft && numericAmount >= promoMinStake;
+
+  const handleGoToGenesisCore = () => {
+    setCelebrationBonus(null);
+    if (onSwitchProduct) {
+      onSwitchProduct('genesis');
+    }
+    onNavigateTab('products:genesis');
+  };
+
   const handleRequestLockModal = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -228,10 +329,21 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
       });
       const data = await res.json();
       if (res.ok && (data.success || data.positionId || data.position)) {
+        const allocatedBonus: BonusNodeAllocatedPayload | null = data.bonusNodeAllocated || null;
         setSuccessMsg(
-          `Locked $${numericAmount.toFixed(2)} USDT into ${activePlan.name} (${activePlan.durationDays} Days @ ${activePlan.dailyRate.toFixed(2)}%/day). Maturity: ${exactMaturityUtc}.`
+          allocatedBonus
+            ? `Locked $${numericAmount.toFixed(2)} USDT into ${activePlan.name} & unlocked FREE Genesis Core™ Node ${allocatedBonus.publicNodeId}!`
+            : `Locked $${numericAmount.toFixed(2)} USDT into ${activePlan.name} (${activePlan.durationDays} Days @ ${activePlan.dailyRate.toFixed(2)}%/day). Maturity: ${exactMaturityUtc}.`
         );
         setShowTermsModal(false);
+        if (allocatedBonus) {
+          setCelebrationBonus({
+            bonus: allocatedBonus,
+            planName: activePlan.name,
+            principalUsd: numericAmount,
+            maturityUtc: exactMaturityUtc,
+          });
+        }
         await fetchOverview();
       } else {
         setModalError(
@@ -247,6 +359,67 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
 
   return (
     <div className="space-y-8 animate-fadeIn">
+      {/* Active CHRONO_STAKE_FREE_NODE Promotional Banner (Metallic Gold #F5B800 & Electric Cyan #00E5FF) */}
+      {isPromoLive && chronoPromo && (
+        <div className="rounded-2xl bg-gradient-to-r from-[#F5B800]/14 via-[#071119] to-[#00E5FF]/14 border border-[#F5B800]/45 p-5 sm:p-6">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-2 max-w-3xl">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                <span className="text-[#F5B800] font-bold tracking-wide flex items-center gap-1.5">
+                  <Gift className="w-4 h-4" />
+                  <span>EXCLUSIVE PROMO</span>
+                </span>
+                <span className="text-slate-500" aria-hidden="true">·</span>
+                <span className="text-[#00E5FF] font-semibold">Instant Genesis Core™ Node Allocation</span>
+                {genesisSupply && (
+                  <>
+                    <span className="text-slate-500" aria-hidden="true">·</span>
+                    <span className="text-slate-300 tabular-nums">
+                      {genesisSupply.remainingSupply.toLocaleString()} / {genesisSupply.totalCap.toLocaleString()} Supply Remaining
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <h2 className="text-base sm:text-lg font-extrabold text-white leading-snug">
+                EXCLUSIVE PROMO: Stake ${promoMinStake.toLocaleString()}+ USDT in any Chrono Vault &amp; Unlock{' '}
+                <span className="text-[#F5B800]">
+                  {promoBonusCount} Free Genesis Core™ {promoBonusCount === 1 ? 'Node' : 'Nodes'}
+                </span>{' '}
+                <span className="text-[#00E5FF]">(${promoValueUsd.toLocaleString()} Value)</span> Instantly!
+              </h2>
+
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 font-mono tabular-nums">
+                <span>15 PHIVO / Day Emission</span>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span>10,000 PHIVO Maturity Cap</span>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span>$0.00 Cost</span>
+                {chronoPromo.maxRedemptionsPerUser > 0 &&
+                  chronoPromo.userRemainingRedemptions !== undefined &&
+                  chronoPromo.userRemainingRedemptions !== null && (
+                    <>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-[#F5B800]">
+                        {chronoPromo.userRemainingRedemptions} / {chronoPromo.maxRedemptionsPerUser} Claims Left
+                      </span>
+                    </>
+                  )}
+              </div>
+            </div>
+
+            {numericAmount < promoMinStake && hasRedemptionsLeft && (
+              <button
+                type="button"
+                onClick={() => setAmountInput(String(promoMinStake))}
+                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#F5B800] to-[#00E5FF] text-[#050807] font-extrabold text-xs tracking-wide whitespace-nowrap shrink-0 cursor-pointer hover:brightness-110 transition-all"
+              >
+                Stake ${promoMinStake.toLocaleString()} Now
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {/* Hero Header */}
       <div className="rounded-[28px] bg-gradient-to-br from-[#050807] via-[#13100A] to-[#050807] border border-white/10 p-6 sm:p-8 shadow-2xl relative overflow-hidden">
         <div className="absolute -right-12 -top-12 w-96 h-96 bg-[#F5B800]/8 rounded-full blur-3xl pointer-events-none" />
@@ -412,6 +585,43 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
                     USDT
                   </div>
                 </div>
+
+                {/* Live Free Genesis Node Qualification Indicator */}
+                {isPlanEligibleForPromo && hasRedemptionsLeft && (
+                  <div className="mt-2.5">
+                    {qualifiesForFreeNode ? (
+                      <div className="px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-[#00E676]/14 via-[#F5B800]/12 to-[#00E5FF]/10 border border-[#00E676]/40 flex items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-[#69F0AE] flex items-center gap-2">
+                          <CheckCircle2 className="w-4 h-4 text-[#F5B800] shrink-0" />
+                          <span>
+                            ✓ Qualifies for {promoBonusCount} FREE Genesis Core™{' '}
+                            {promoBonusCount === 1 ? 'Node' : 'Nodes'} (PHX-NODE)!
+                          </span>
+                        </span>
+                        <span className="text-[11px] font-mono text-[#F5B800] font-semibold whitespace-nowrap shrink-0">
+                          +${promoValueUsd.toLocaleString()} Value
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="px-3.5 py-2 rounded-xl bg-[#F5B800]/8 border border-[#F5B800]/25 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-300 font-mono tabular-nums">
+                          Add{' '}
+                          <strong className="text-[#F5B800]">
+                            ${Math.max(0, promoMinStake - numericAmount).toFixed(2)} USDT
+                          </strong>{' '}
+                          more to unlock {promoBonusCount} FREE Genesis Core™ Node (${promoValueUsd.toLocaleString()} Value)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAmountInput(String(promoMinStake))}
+                          className="text-[11px] font-mono font-bold text-[#00E5FF] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Set ${promoMinStake.toLocaleString()}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-4 gap-2">
@@ -683,6 +893,30 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
                 </div>
               </div>
 
+              {/* Promotional Bonus Callout Inside Subscription Terms Modal */}
+              {isPromoLive && (
+                <div className="rounded-2xl bg-gradient-to-r from-[#F5B800]/14 via-[#09151E] to-[#00E5FF]/14 border border-[#F5B800]/40 p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className="text-[#F5B800] font-bold flex items-center gap-1.5">
+                      <Gift className="w-3.5 h-3.5" />
+                      <span>EXCLUSIVE PROMO</span>
+                    </span>
+                    <span className={qualifiesForFreeNode ? 'text-[#00E676] font-bold' : 'text-slate-400'}>
+                      {qualifiesForFreeNode ? '✓ Qualified for Instant Bonus' : `Min $${promoMinStake.toLocaleString()} USDT Required`}
+                    </span>
+                  </div>
+                  <p className="text-xs text-white font-semibold leading-relaxed">
+                    Stake ${promoMinStake.toLocaleString()}+ USDT in any Chrono Vault &amp; Unlock {promoBonusCount} Free Genesis Core™{' '}
+                    {promoBonusCount === 1 ? 'Node' : 'Nodes'} (${promoValueUsd.toLocaleString()} Value) Instantly!
+                  </p>
+                  {qualifiesForFreeNode && (
+                    <p className="text-[11px] font-mono text-[#00E5FF]">
+                      Included automatically on confirmation · Active immediately · 15 PHIVO/day up to 10,000 PHIVO cap
+                    </p>
+                  )}
+                </div>
+              )}
+
               {/* Settlement Terms Box */}
               <div className="rounded-2xl bg-[#050807]/90 border border-white/10 p-4 space-y-2.5 text-xs text-[#98A2B3] leading-relaxed">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-white font-bold flex items-center gap-1.5 mb-1">
@@ -749,6 +983,91 @@ export const ChronoVaultsHub: React.FC<ChronoVaultsHubProps> = () => {
                       <span>Confirm &amp; Lock Capital</span>
                     </>
                   )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Instant Celebration Modal when Free Genesis Core™ Node is Allocated */}
+      {celebrationBonus && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fadeIn">
+          <div className="w-full max-w-lg rounded-3xl bg-[#071018] border border-[#F5B800]/50 shadow-2xl overflow-hidden">
+            <div className="p-6 border-b border-white/10 bg-gradient-to-r from-[#F5B800]/18 via-[#071018] to-[#00E5FF]/16 flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="text-xs font-mono font-bold text-[#F5B800] flex items-center gap-1.5">
+                  <Award className="w-4 h-4" />
+                  <span>FREE GENESIS CORE™ NODE UNLOCKED</span>
+                </div>
+                <h3 className="text-xl font-extrabold text-white">
+                  Chrono Vault Active &amp; Bonus Node Issued
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCelebrationBonus(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                aria-label="Close celebration modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {/* Newly Minted Node Serial Card */}
+              <div className="p-5 rounded-2xl bg-[#050807] border border-[#00E5FF]/35 text-center space-y-2">
+                <div className="text-xs font-mono text-[#00E5FF]">Allocated Validator Serial ID</div>
+                <div className="text-2xl sm:text-3xl font-extrabold font-mono text-[#F5B800] tracking-wider tabular-nums">
+                  {celebrationBonus.bonus.publicNodeId}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 text-xs font-mono text-slate-300 tabular-nums pt-1">
+                  <span className="text-[#00E676] font-bold">ACTIVE</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{celebrationBonus.bonus.dailyPhivoEmission} PHIVO / Day</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{Number(celebrationBonus.bonus.lifetimePhivoCap).toLocaleString()} PHIVO Cap</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#F5B800]">$1,000 Value (FREE)</span>
+                </div>
+              </div>
+
+              {/* Vault Confirmation Details */}
+              <div className="grid grid-cols-2 gap-3 font-mono text-xs tabular-nums">
+                <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10">
+                  <span className="text-[10px] text-slate-400 block">Locked Vault</span>
+                  <span className="text-sm font-bold text-white mt-0.5 block">
+                    {celebrationBonus.planName}
+                  </span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10">
+                  <span className="text-[10px] text-slate-400 block">Principal Locked</span>
+                  <span className="text-sm font-bold text-[#00E676] mt-0.5 block">
+                    ${celebrationBonus.principalUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Your new Genesis Core™ Node (<span className="font-mono text-white font-semibold">{celebrationBonus.bonus.publicNodeId}</span>) is now active in your portfolio and scheduled for automated daily PHIVO emissions.
+              </p>
+
+              <div className="flex flex-col sm:flex-row items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setCelebrationBonus(null)}
+                  className="w-full sm:flex-1 py-3 px-4 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/15 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                >
+                  Stay in Chrono Vaults™
+                </button>
+                <button
+                  type="button"
+                  onClick={handleGoToGenesisCore}
+                  className="w-full sm:flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-[#F5B800] to-[#00E5FF] text-[#050807] font-extrabold text-xs tracking-wide flex items-center justify-center gap-2 cursor-pointer hover:brightness-110 transition-all whitespace-nowrap"
+                >
+                  <Server className="w-4 h-4" />
+                  <span>View in Genesis Core™</span>
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
             </div>

@@ -62,6 +62,12 @@ import {
   exportDatabaseSnapshot,
   importDatabaseSnapshot,
 } from '../services/databaseSnapshotService';
+import {
+  getAdminPromotionsOverview,
+  createAdminPromotion,
+  patchAdminPromotion,
+} from '../services/promotionEngineService';
+import { broadcastSystemConfigChange } from '../services/systemConfigBroadcaster';
 
 export const adminRouter = Router();
 
@@ -1482,6 +1488,210 @@ adminRouter.post('/users/:userId/actions/credit-reward', async (req: AuthRequest
     });
   }
 });
+
+// ============================================================================
+// PROMOTION ENGINE MANAGEMENT (GET / POST / PATCH /api/admin/promotions)
+// Protected by requireAdmin (two-tier RBAC) + security_audit_logs
+// ============================================================================
+
+/**
+ * GET /api/admin/promotions
+ * Returns all promotional offers with campaign free node issuance counts and remaining global Genesis Node supply.
+ */
+adminRouter.get('/promotions', async (_req: AuthRequest, res: Response) => {
+  try {
+    const overview = await getAdminPromotionsOverview();
+    return res.status(200).json({
+      success: true,
+      promotions: overview.promotions,
+      offers: overview.promotions,
+      genesisNodeSupply: overview.genesisNodeSupply,
+      totalCampaignNodesIssued: overview.totalCampaignNodesIssued,
+    });
+  } catch (err: any) {
+    console.error('[Admin API] Error in GET /api/admin/promotions:', err);
+    return res.status(500).json({
+      error: 'SERVER_ERROR',
+      message: 'Failed to retrieve promotional campaigns.',
+    });
+  }
+});
+
+/**
+ * POST /api/admin/promotions
+ * Creates a new promotional campaign (supports CHRONO_STAKE_FREE_NODE, BOGO_FREE_NODE, etc.).
+ */
+adminRouter.post('/promotions', async (req: AuthRequest, res: Response) => {
+  try {
+    const admin = req.user || { id: '', public_id: 'ADMIN_KEY', email: 'admin@phivonex.online' };
+    const body = req.body || {};
+
+    const title = String(body.title || '').trim();
+    if (!title || title.length < 3) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'Promotion title is required (minimum 3 characters).',
+      });
+    }
+
+    const minStakeAmountUsd =
+      body.minStakeAmountUsd ?? body.min_stake_amount_usd ?? 1000;
+    const bonusNodesCount =
+      body.bonusNodesCount ?? body.bonus_nodes_count ?? 1;
+    const maxRedemptionsPerUser =
+      body.maxRedemptionsPerUser ?? body.max_redemptions_per_user ?? 5;
+    const eligibleVaultPlans =
+      body.eligibleVaultPlans ?? body.eligible_vault_plans;
+
+    if (!Number.isFinite(Number(minStakeAmountUsd)) || Number(minStakeAmountUsd) < 0) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'minStakeAmountUsd must be a valid non-negative number.',
+      });
+    }
+    if (!Number.isFinite(Number(bonusNodesCount)) || Number(bonusNodesCount) < 1 || Number(bonusNodesCount) > 10) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'bonusNodesCount must be an integer between 1 and 10.',
+      });
+    }
+    if (!Number.isFinite(Number(maxRedemptionsPerUser)) || Number(maxRedemptionsPerUser) < 0) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'maxRedemptionsPerUser must be 0 (unlimited) or a positive integer.',
+      });
+    }
+
+    const created = await createAdminPromotion(
+      { id: admin.id, publicId: admin.public_id, email: admin.email },
+      {
+        title,
+        description: body.description,
+        bannerImage: body.bannerImage ?? body.banner_image,
+        offerType: body.offerType ?? body.offer_type ?? 'CHRONO_STAKE_FREE_NODE',
+        minStakeAmountUsd: Number(minStakeAmountUsd),
+        eligibleVaultPlans,
+        maxRedemptionsPerUser: Number(maxRedemptionsPerUser),
+        bonusNodesCount: Number(bonusNodesCount),
+        bonusMiningRewards: body.bonusMiningRewards ?? body.bonus_mining_rewards ?? true,
+        bonusMatchingEnabled: body.bonusMatchingEnabled ?? body.bonus_matching_enabled ?? false,
+        bonusReferralCommission: body.bonusReferralCommission ?? body.bonus_referral_commission ?? false,
+        promotionalPriceUsd: body.promotionalPriceUsd ?? body.promotional_price_usd,
+        discountPercent: body.discountPercent ?? body.discount_percent,
+        badgeTag: body.badgeTag ?? body.badge_tag,
+        totalAllocatedSlots: body.totalAllocatedSlots ?? body.total_allocated_slots,
+        startDate: body.startDate ?? body.start_date,
+        endDate: body.endDate ?? body.end_date,
+        status: body.status,
+        isActive: body.isActive ?? body.is_active,
+        targetAudience: body.targetAudience ?? body.target_audience,
+        priorityOrder: body.priorityOrder ?? body.priority_order,
+      }
+    );
+
+    broadcastSystemConfigChange('PROMOTIONAL_OFFERS_UPDATED', {
+      offerId: created.id,
+      offerType: created.offerType,
+      timestamp: new Date().toISOString(),
+    });
+
+    return res.status(201).json({
+      success: true,
+      promotion: created,
+      offer: created,
+    });
+  } catch (err: any) {
+    console.error('[Admin API] Error in POST /api/admin/promotions:', err);
+    return res.status(err.statusCode || 500).json({
+      error: err.code || 'SERVER_ERROR',
+      message: err.message || 'Failed to create promotional campaign.',
+    });
+  }
+});
+
+/**
+ * PATCH /api/admin/promotions/:id
+ * Partial update for toggling ON/OFF or editing min_stake_amount_usd, bonus_nodes_count,
+ * max_redemptions_per_user, eligible_vault_plans, and valid date range.
+ */
+adminRouter.patch('/promotions/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const admin = req.user || { id: '', public_id: 'ADMIN_KEY', email: 'admin@phivonex.online' };
+    const { id } = req.params;
+    const body = req.body || {};
+
+    const minStakeRaw = body.minStakeAmountUsd ?? body.min_stake_amount_usd;
+    const bonusNodesRaw = body.bonusNodesCount ?? body.bonus_nodes_count;
+    const maxRedemptionsRaw = body.maxRedemptionsPerUser ?? body.max_redemptions_per_user;
+
+    if (minStakeRaw !== undefined && (!Number.isFinite(Number(minStakeRaw)) || Number(minStakeRaw) < 0)) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'minStakeAmountUsd must be a valid non-negative number.',
+      });
+    }
+    if (bonusNodesRaw !== undefined && (!Number.isFinite(Number(bonusNodesRaw)) || Number(bonusNodesRaw) < 1 || Number(bonusNodesRaw) > 10)) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'bonusNodesCount must be an integer between 1 and 10.',
+      });
+    }
+    if (maxRedemptionsRaw !== undefined && (!Number.isFinite(Number(maxRedemptionsRaw)) || Number(maxRedemptionsRaw) < 0)) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'maxRedemptionsPerUser must be 0 (unlimited) or a positive integer.',
+      });
+    }
+
+    const updated = await patchAdminPromotion(
+      { id: admin.id, publicId: admin.public_id, email: admin.email },
+      id,
+      {
+        title: body.title,
+        description: body.description,
+        bannerImage: body.bannerImage ?? body.banner_image,
+        offerType: body.offerType ?? body.offer_type,
+        minStakeAmountUsd: minStakeRaw !== undefined ? Number(minStakeRaw) : undefined,
+        eligibleVaultPlans: body.eligibleVaultPlans ?? body.eligible_vault_plans,
+        maxRedemptionsPerUser: maxRedemptionsRaw !== undefined ? Number(maxRedemptionsRaw) : undefined,
+        bonusNodesCount: bonusNodesRaw !== undefined ? Number(bonusNodesRaw) : undefined,
+        bonusMiningRewards: body.bonusMiningRewards ?? body.bonus_mining_rewards,
+        bonusMatchingEnabled: body.bonusMatchingEnabled ?? body.bonus_matching_enabled,
+        bonusReferralCommission: body.bonusReferralCommission ?? body.bonus_referral_commission,
+        promotionalPriceUsd: body.promotionalPriceUsd ?? body.promotional_price_usd,
+        discountPercent: body.discountPercent ?? body.discount_percent,
+        badgeTag: body.badgeTag ?? body.badge_tag,
+        totalAllocatedSlots: body.totalAllocatedSlots ?? body.total_allocated_slots,
+        startDate: body.startDate ?? body.start_date,
+        endDate: body.endDate ?? body.end_date,
+        status: body.status,
+        isActive: body.isActive ?? body.is_active,
+        targetAudience: body.targetAudience ?? body.target_audience,
+        priorityOrder: body.priorityOrder ?? body.priority_order,
+      }
+    );
+
+    broadcastSystemConfigChange('PROMOTIONAL_OFFERS_UPDATED', {
+      offerId: updated.id,
+      offerType: updated.offerType,
+      isActive: updated.isActive,
+      timestamp: new Date().toISOString(),
+    });
+
+    return res.status(200).json({
+      success: true,
+      promotion: updated,
+      offer: updated,
+    });
+  } catch (err: any) {
+    console.error('[Admin API] Error in PATCH /api/admin/promotions/:id:', err);
+    return res.status(err.statusCode || 500).json({
+      error: err.code || 'SERVER_ERROR',
+      message: err.message || 'Failed to update promotional campaign.',
+    });
+  }
+});
+
 
 
 

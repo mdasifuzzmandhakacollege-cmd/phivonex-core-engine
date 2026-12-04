@@ -67,10 +67,15 @@ chronoVaultRouter.post('/subscribe', requireAuth, async (req: AuthRequest, res: 
       amountUsd: rawAmount,
     });
 
+    const bonusNote = result.bonusNodeAllocated
+      ? ` Plus, you unlocked ${result.bonusNodeAllocated.bonusNodesCount} FREE Genesis Core™ Node (${result.bonusNodeAllocated.publicNodeId})!`
+      : '';
+
     return res.status(201).json({
       success: true,
-      message: `Successfully locked $${result.position.principalAmount} USDT into ${result.plan.planName} (${result.plan.durationDays} Days @ ${Number(result.plan.dailyRatePct).toFixed(2)}%/day).`,
+      message: `Successfully locked $${result.position.principalAmount} USDT into ${result.plan.planName} (${result.plan.durationDays} Days @ ${Number(result.plan.dailyRatePct).toFixed(2)}%/day).${bonusNote}`,
       ...result,
+      bonusNodeAllocated: result.bonusNodeAllocated,
     });
   } catch (err: any) {
     console.error('[ChronoVaultRoutes] Error in POST /subscribe:', err);

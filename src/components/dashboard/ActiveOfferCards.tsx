@@ -132,6 +132,8 @@ export const ActiveOfferCards: React.FC<ActiveOfferCardsProps> = ({ onNavigateTa
   const getBadgeTag = (offer: PromotionalOffer) => {
     if (offer.badgeTag) return offer.badgeTag;
     switch (offer.offerType) {
+      case 'CHRONO_STAKE_FREE_NODE':
+        return 'CHRONO VAULTS PROMO';
       case 'BOGO_FREE_NODE':
         return '🔥 LIMITED BOGO DECK';
       case 'FREE_BONUS_NODE':
@@ -293,11 +295,21 @@ export const ActiveOfferCards: React.FC<ActiveOfferCardsProps> = ({ onNavigateTa
             <div className="flex items-center gap-3 w-full sm:w-auto">
               <button
                 type="button"
-                onClick={() => setSelectedOfferForPay(currentOffer)}
+                onClick={() => {
+                  if (currentOffer.offerType === 'CHRONO_STAKE_FREE_NODE') {
+                    onNavigateTab?.('products:chrono');
+                  } else {
+                    setSelectedOfferForPay(currentOffer);
+                  }
+                }}
                 className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 via-indigo-600 to-purple-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs font-mono flex items-center justify-center gap-2 shadow-xl shadow-purple-600/30 cursor-pointer transition-all active:scale-95"
               >
                 <Zap className="w-4 h-4 text-purple-200" />
-                <span>Claim &amp; Pay Now</span>
+                <span>
+                  {currentOffer.offerType === 'CHRONO_STAKE_FREE_NODE'
+                    ? 'Stake in Chrono Vaults™'
+                    : 'Claim & Pay Now'}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>

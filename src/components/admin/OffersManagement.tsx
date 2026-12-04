@@ -28,7 +28,10 @@ export interface PromotionalOffer {
   title: string;
   description: string;
   bannerImage: string;
-  offerType: 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+  offerType: 'CHRONO_STAKE_FREE_NODE' | 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+  minStakeAmountUsd?: number;
+  eligibleVaultPlans?: string[];
+  maxRedemptionsPerUser?: number;
   bonusNodesCount: number;
   bonusMiningRewards: boolean;
   bonusMatchingEnabled: boolean;
@@ -38,12 +41,23 @@ export interface PromotionalOffer {
   badgeTag?: string;
   totalAllocatedSlots?: number;
   claimedSlots?: number;
+  totalFreeNodesIssued?: number;
+  uniqueUsersClaimed?: number;
   startDate: string;
   endDate: string;
   status: 'ACTIVE' | 'INACTIVE';
+  isActive?: boolean;
   targetAudience: 'ALL' | 'NEW' | 'VIP';
   priorityOrder: number;
   createdAt: string;
+}
+
+interface GenesisNodeSupplyMetrics {
+  totalCap: number;
+  allocatedCount: number;
+  activeCount: number;
+  availableCount: number;
+  remainingSupply: number;
 }
 
 interface OffersManagementProps {
@@ -51,6 +65,14 @@ interface OffersManagementProps {
   isReadOnlyAdmin?: boolean;
   onLogAction?: (action: string, targetType: string, targetId: string, details: string) => void;
 }
+
+const ALL_CHRONO_PLANS = [
+  { code: 'CHRONO_200D', label: '200D Bronze' },
+  { code: 'CHRONO_1Y', label: '1Y Silver' },
+  { code: 'CHRONO_2Y', label: '2Y Cyan' },
+  { code: 'CHRONO_5Y', label: '5Y Gold' },
+  { code: 'CHRONO_10Y', label: '10Y Sovereign' },
+];
 
 const PRESET_BANNERS = [
   {
@@ -71,10 +93,13 @@ const PRESET_BANNERS = [
   }
 ];
 
-export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, isReadOnlyAdmin = false, onLogAction }) => {
+export const OffersManagement: React.FC<OffersManagementProps> = ({ isReadOnlyAdmin = false, onLogAction }) => {
   const [offers, setOffers] = useState<PromotionalOffer[]>([]);
+  const [genesisSupply, setGenesisSupply] = useState<GenesisNodeSupplyMetrics | null>(null);
+  const [totalCampaignNodesIssued, setTotalCampaignNodesIssued] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Modal State
@@ -91,7 +116,10 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
     title: string;
     description: string;
     bannerImage: string;
-    offerType: 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+    offerType: 'CHRONO_STAKE_FREE_NODE' | 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+    minStakeAmountUsd: number;
+    eligibleVaultPlans: string[];
+    maxRedemptionsPerUser: number;
     bonusNodesCount: number;
     bonusMiningRewards: boolean;
     bonusMatchingEnabled: boolean;
@@ -108,18 +136,21 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   }>({
     title: '',
     description: '',
-    bannerImage: PRESET_BANNERS[0].url,
-    offerType: 'BOGO_FREE_NODE',
+    bannerImage: '',
+    offerType: 'CHRONO_STAKE_FREE_NODE',
+    minStakeAmountUsd: 1000,
+    eligibleVaultPlans: ALL_CHRONO_PLANS.map((p) => p.code),
+    maxRedemptionsPerUser: 5,
     bonusNodesCount: 1,
-    bonusMiningRewards: true, // Free bonus node earns daily coin mining rewards
-    bonusMatchingEnabled: false, // Free bonus node does NOT generate binary matching spots/volume
-    bonusReferralCommission: false, // Free bonus node does NOT generate direct referral spot commissions
+    bonusMiningRewards: true,
+    bonusMatchingEnabled: false,
+    bonusReferralCommission: false,
     promotionalPriceUsd: 1000.00,
     discountPercent: 0.00,
-    badgeTag: '🔥 HOT_DEAL',
-    totalAllocatedSlots: 100,
+    badgeTag: 'CHRONO_FREE_NODE',
+    totalAllocatedSlots: 1000,
     startDate: new Date().toISOString().slice(0, 16),
-    endDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16),
+    endDate: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16),
     status: 'ACTIVE',
     targetAudience: 'ALL',
     priorityOrder: 1,
@@ -128,10 +159,14 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   const fetchOffers = useCallback(async () => {
     try {
       setRefreshing(true);
-      const res = await fetch('/api/promotions/admin/offers', { credentials: 'include' });
+      const res = await fetch('/api/admin/promotions', { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
-        setOffers(data.offers || []);
+        setOffers(data.promotions || data.offers || []);
+        if (data.genesisNodeSupply) {
+          setGenesisSupply(data.genesisNodeSupply);
+        }
+        setTotalCampaignNodesIssued(Number(data.totalCampaignNodesIssued || 0));
       }
     } catch (err) {
       console.error('[OffersManagement] Error fetching promotional offers:', err);
@@ -149,20 +184,23 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
     if (isReadOnlyAdmin) return;
     setEditingOffer(null);
     setFormData({
-      title: 'Buy 1 Genesis Node, Get 1 Free Promo Node (BOGO)',
-      description: 'Acquire 1 Genesis Validator Node and receive 1 Free Promo Node automatically. The Free Node earns full daily mining coin rewards with 0 binary matching spot generation.',
-      bannerImage: PRESET_BANNERS[0].url,
-      offerType: 'BOGO_FREE_NODE',
+      title: 'Stake $1,000+ in Chrono Vaults™, Get 1 Free Genesis Node ($1,000 Value)',
+      description: 'EXCLUSIVE PROMO: Stake $1,000+ USDT in any PHIVONEX Chrono Vault™ plan and automatically unlock 1 Free Genesis Core™ Node ($1,000 Value, 15 PHIVO/day emission up to 10,000 PHIVO maturity cap).',
+      bannerImage: '',
+      offerType: 'CHRONO_STAKE_FREE_NODE',
+      minStakeAmountUsd: 1000,
+      eligibleVaultPlans: ALL_CHRONO_PLANS.map((p) => p.code),
+      maxRedemptionsPerUser: 5,
       bonusNodesCount: 1,
       bonusMiningRewards: true,
       bonusMatchingEnabled: false,
       bonusReferralCommission: false,
       promotionalPriceUsd: 1000.00,
       discountPercent: 0.00,
-      badgeTag: '🔥 HOT_DEAL',
-      totalAllocatedSlots: 100,
+      badgeTag: 'CHRONO_FREE_NODE',
+      totalAllocatedSlots: 1000,
       startDate: new Date().toISOString().slice(0, 16),
-      endDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16),
+      endDate: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16),
       status: 'ACTIVE',
       targetAudience: 'ALL',
       priorityOrder: 1,
@@ -177,24 +215,45 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
     setFormData({
       title: offer.title,
       description: offer.description,
-      bannerImage: offer.bannerImage,
+      bannerImage: offer.bannerImage || '',
       offerType: offer.offerType,
+      minStakeAmountUsd: Number(offer.minStakeAmountUsd ?? 1000),
+      eligibleVaultPlans:
+        offer.eligibleVaultPlans && offer.eligibleVaultPlans.length > 0
+          ? offer.eligibleVaultPlans
+          : ALL_CHRONO_PLANS.map((p) => p.code),
+      maxRedemptionsPerUser: Number(offer.maxRedemptionsPerUser ?? 5),
       bonusNodesCount: offer.bonusNodesCount,
       bonusMiningRewards: offer.bonusMiningRewards,
       bonusMatchingEnabled: offer.bonusMatchingEnabled,
       bonusReferralCommission: offer.bonusReferralCommission,
       promotionalPriceUsd: offer.promotionalPriceUsd ?? 1000.00,
       discountPercent: offer.discountPercent ?? 0.00,
-      badgeTag: offer.badgeTag || '🔥 HOT_DEAL',
-      totalAllocatedSlots: offer.totalAllocatedSlots ?? 100,
+      badgeTag: offer.badgeTag || 'CHRONO_FREE_NODE',
+      totalAllocatedSlots: offer.totalAllocatedSlots ?? 1000,
       startDate: new Date(offer.startDate).toISOString().slice(0, 16),
       endDate: new Date(offer.endDate).toISOString().slice(0, 16),
-      status: offer.status,
+      status: offer.isActive === false ? 'INACTIVE' : offer.status,
       targetAudience: offer.targetAudience,
       priorityOrder: offer.priorityOrder,
     });
     setFeedback(null);
     setIsModalOpen(true);
+  };
+
+  const toggleEligiblePlan = (planCode: string) => {
+    setFormData((prev) => {
+      const exists = prev.eligibleVaultPlans.includes(planCode);
+      if (exists && prev.eligibleVaultPlans.length === 1) {
+        return prev; // Keep at least 1 plan selected
+      }
+      return {
+        ...prev,
+        eligibleVaultPlans: exists
+          ? prev.eligibleVaultPlans.filter((p) => p !== planCode)
+          : [...prev.eligibleVaultPlans, planCode],
+      };
+    });
   };
 
   const handleSaveOffer = async (e: React.FormEvent) => {
@@ -215,21 +274,29 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
         description: formData.description.trim(),
         bannerImage: formData.bannerImage.trim(),
         offerType: formData.offerType,
-        bonusNodesCount: Number(formData.bonusNodesCount) || 1,
+        minStakeAmountUsd: Number(formData.minStakeAmountUsd) || 1000,
+        eligibleVaultPlans: formData.eligibleVaultPlans,
+        maxRedemptionsPerUser: Math.max(0, Number(formData.maxRedemptionsPerUser) || 0),
+        bonusNodesCount: Math.max(1, Number(formData.bonusNodesCount) || 1),
         bonusMiningRewards: formData.bonusMiningRewards,
         bonusMatchingEnabled: formData.bonusMatchingEnabled,
         bonusReferralCommission: formData.bonusReferralCommission,
+        promotionalPriceUsd: Number(formData.promotionalPriceUsd) || 1000,
+        discountPercent: Number(formData.discountPercent) || 0,
+        badgeTag: formData.badgeTag.trim() || 'PROMO',
+        totalAllocatedSlots: Math.max(1, Number(formData.totalAllocatedSlots) || 1000),
         startDate: new Date(formData.startDate).toISOString(),
         endDate: new Date(formData.endDate).toISOString(),
         status: formData.status,
+        isActive: formData.status === 'ACTIVE',
         targetAudience: formData.targetAudience,
         priorityOrder: Number(formData.priorityOrder) || 1,
       };
 
       const url = editingOffer
-        ? `/api/promotions/admin/offers/${editingOffer.id}`
-        : '/api/promotions/admin/offers';
-      const method = editingOffer ? 'PUT' : 'POST';
+        ? `/api/admin/promotions/${editingOffer.id}`
+        : '/api/admin/promotions';
+      const method = editingOffer ? 'PATCH' : 'POST';
 
       const res = await fetch(url, {
         method,
@@ -247,16 +314,16 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
       setFeedback({
         type: 'success',
         message: editingOffer
-          ? `Offer "${formData.title}" updated successfully!`
-          : `New promotional offer "${formData.title}" created successfully!`
+          ? `Offer "${formData.title}" updated successfully.`
+          : `New promotional offer "${formData.title}" created successfully.`
       });
 
       if (onLogAction) {
         onLogAction(
           editingOffer ? 'UPDATE_OFFER' : 'CREATE_OFFER',
           'promotional_offers',
-          editingOffer ? editingOffer.id : resData.offer?.id || 'new',
-          `Admin saved offer: ${formData.title} (Type: ${formData.offerType}, Bonus Nodes: ${formData.bonusNodesCount})`
+          editingOffer ? editingOffer.id : resData.promotion?.id || 'new',
+          `Admin saved offer: ${formData.title} (Type: ${formData.offerType}, Min Stake: $${formData.minStakeAmountUsd}, Bonus Nodes: ${formData.bonusNodesCount})`
         );
       }
 
@@ -273,24 +340,29 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   const handleToggleStatus = async (offer: PromotionalOffer) => {
     if (isReadOnlyAdmin) return;
     try {
-      const nextStatus = offer.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
-      const res = await fetch(`/api/promotions/admin/offers/${offer.id}`, {
-        method: 'PUT',
+      setTogglingId(offer.id);
+      const currentlyActive = offer.isActive !== undefined ? offer.isActive : offer.status === 'ACTIVE';
+      const nextIsActive = !currentlyActive;
+      const nextStatus = nextIsActive ? 'ACTIVE' : 'INACTIVE';
+
+      const res = await fetch(`/api/admin/promotions/${offer.id}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          ...offer,
+          isActive: nextIsActive,
           status: nextStatus,
         }),
       });
 
+      const resData = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error('Failed to toggle offer status');
+        throw new Error(resData.message || 'Failed to toggle offer status');
       }
 
       setFeedback({
         type: 'success',
-        message: `Offer "${offer.title}" is now ${nextStatus}.`
+        message: `Campaign "${offer.title}" is now ${nextIsActive ? 'ACTIVE (ON)' : 'INACTIVE (OFF)'}.`
       });
 
       if (onLogAction) {
@@ -305,6 +377,8 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
       await fetchOffers();
     } catch (err: any) {
       setFeedback({ type: 'error', message: err.message || 'Could not toggle status' });
+    } finally {
+      setTogglingId(null);
     }
   };
 
@@ -339,42 +413,83 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <div className="p-6 rounded-2xl bg-gradient-to-r from-purple-950/50 via-slate-900 to-indigo-950/50 border border-purple-800/30 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="p-6 rounded-2xl bg-slate-900/90 border border-white/10 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 mb-2">
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-500/20 text-purple-300 border border-purple-500/30 flex items-center gap-1">
-              <Gift className="w-3.5 h-3.5" /> Promotional Engine
-            </span>
-            <span className="text-xs text-slate-400">Dynamic Offers & BOGO Management</span>
+          <div className="flex items-center gap-2 text-xs text-slate-400 mb-1.5">
+            <span className="text-[#F5B800] font-semibold">Promotion Engine</span>
+            <span aria-hidden="true">·</span>
+            <span>Chrono Vaults™ Free Genesis Node &amp; BOGO Rules</span>
           </div>
-          <h2 className="text-xl font-bold text-white flex items-center gap-2">
-            Promotional Offers & Bonus Node Rules
+          <h2 className="text-xl font-bold text-white">
+            Promotional Campaigns &amp; Bonus Node Allocation
           </h2>
           <p className="text-xs text-slate-400 mt-1 max-w-2xl">
-            Create real-time promotional offers (e.g. Buy 1 Genesis Node, Get 1 Free Promo Node). Free promotional nodes earn daily mining coin rewards without generating binary MLM matching spots or direct sponsor spot commissions.
+            Manage automated Genesis Core™ Node bonuses for Chrono Vaults™ staking ($1,000+ USDT) and BOGO node offers. Bonus nodes accrue 15 PHIVO/day up to 10,000 PHIVO with zero spot referral commission or binary volume.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 shrink-0">
           <button
+            type="button"
             onClick={fetchOffers}
             disabled={refreshing}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-medium flex items-center gap-1.5 transition-all shadow-sm"
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            Refresh
+            <span>Refresh</span>
           </button>
           <button
+            type="button"
             onClick={openCreateModal}
             disabled={isReadOnlyAdmin}
             title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-purple-600/20 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#F5B800] to-[#00E5FF] text-[#050807] text-xs font-bold flex items-center gap-2 transition-all hover:brightness-110 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
-            Create New Offer
+            <span>Create Campaign</span>
           </button>
         </div>
       </div>
+
+      {/* Global Genesis Supply & Campaign Issuance Telemetry Strip */}
+      {genesisSupply && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="p-4 rounded-xl bg-slate-900/75 border border-white/10">
+            <div className="text-xs text-slate-400">Global Genesis Node Supply</div>
+            <div className="text-xl font-bold text-white font-mono tabular-nums mt-1">
+              {genesisSupply.allocatedCount.toLocaleString()}{' '}
+              <span className="text-xs font-normal text-slate-400">
+                / {genesisSupply.totalCap.toLocaleString()}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400 mt-1 font-mono tabular-nums">
+              {genesisSupply.activeCount.toLocaleString()} active · hard cap enforced
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-900/75 border border-[#00E5FF]/25">
+            <div className="text-xs text-slate-400">Remaining Global Supply</div>
+            <div className="text-xl font-bold text-[#00E5FF] font-mono tabular-nums mt-1">
+              {genesisSupply.remainingSupply.toLocaleString()}{' '}
+              <span className="text-xs font-normal text-slate-400">Nodes Left</span>
+            </div>
+            <div className="text-[11px] text-slate-400 mt-1 font-mono tabular-nums">
+              {((genesisSupply.remainingSupply / genesisSupply.totalCap) * 100).toFixed(2)}% of 10,000 cap remaining
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-900/75 border border-[#F5B800]/30">
+            <div className="text-xs text-slate-400">Campaign Free Nodes Issued</div>
+            <div className="text-xl font-bold text-[#F5B800] font-mono tabular-nums mt-1">
+              {totalCampaignNodesIssued.toLocaleString()}{' '}
+              <span className="text-xs font-normal text-slate-400">Nodes</span>
+            </div>
+            <div className="text-[11px] text-slate-400 mt-1 font-mono tabular-nums">
+              ${(totalCampaignNodesIssued * 1000).toLocaleString()} USD face value allocated
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Feedback message */}
       {feedback && (
@@ -424,147 +539,179 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {offers.map((offer) => {
-            const isActive = offer.status === 'ACTIVE';
-            const isBogo = offer.offerType === 'BOGO_FREE_NODE' || offer.bonusNodesCount > 0;
+            const isActive = offer.isActive !== undefined ? offer.isActive : offer.status === 'ACTIVE';
+            const isChronoPromo = offer.offerType === 'CHRONO_STAKE_FREE_NODE';
 
             return (
               <div
                 key={offer.id}
                 className={`rounded-2xl border transition-all overflow-hidden flex flex-col justify-between ${
-                  isActive
-                    ? 'bg-slate-900/80 border-purple-800/40 shadow-lg shadow-purple-950/20'
-                    : 'bg-slate-900/40 border-slate-800/60 opacity-75'
+                  isChronoPromo && isActive
+                    ? 'bg-slate-900/90 border-[#F5B800]/45'
+                    : isActive
+                    ? 'bg-slate-900/80 border-white/15'
+                    : 'bg-slate-900/45 border-slate-800/70 opacity-80'
                 }`}
               >
                 <div>
-                  {/* Top Image Banner */}
-                  <div className="relative h-36 overflow-hidden bg-slate-950">
-                    <img
-                      src={offer.bannerImage}
-                      alt={offer.title}
-                      className="w-full h-full object-cover opacity-80 hover:scale-105 transition-transform duration-500"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-transparent to-transparent" />
-                    
-                    <div className="absolute top-3 left-3 flex items-center gap-2">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase border shadow-sm ${
-                          isActive
-                            ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                            : 'bg-slate-800/80 border-slate-700 text-slate-400'
-                        }`}
-                      >
-                        {offer.status}
-                      </span>
-                      {isBogo && (
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-purple-500/30 border border-purple-400/40 text-purple-200">
-                          +{offer.bonusNodesCount} Free Node
+                  {/* Top Header Strip */}
+                  {isChronoPromo || !offer.bannerImage ? (
+                    <div className="p-5 bg-gradient-to-r from-[#F5B800]/12 via-slate-900 to-[#00E5FF]/12 border-b border-white/10">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono mb-2">
+                        <span className={isActive ? 'text-emerald-400 font-bold' : 'text-slate-400 font-semibold'}>
+                          {isActive ? 'ACTIVE · ON' : 'INACTIVE · OFF'}
                         </span>
-                      )}
+                        <span className="text-[#00E5FF]">
+                          {isChronoPromo ? 'CHRONO VAULTS PROMO' : offer.offerType}
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-bold text-white leading-snug">{offer.title}</h3>
                     </div>
-
-                    <div className="absolute top-3 right-3">
-                      <span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-black/60 text-slate-300 border border-white/10">
-                        Audience: {offer.targetAudience}
-                      </span>
+                  ) : (
+                    <div className="relative h-32 overflow-hidden bg-slate-950 border-b border-white/10">
+                      <img
+                        src={offer.bannerImage}
+                        alt={offer.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover opacity-75"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-slate-900/35 to-transparent" />
+                      <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-[11px] font-mono">
+                        <span className={isActive ? 'text-emerald-400 font-bold' : 'text-slate-400 font-semibold'}>
+                          {isActive ? 'ACTIVE · ON' : 'INACTIVE · OFF'}
+                        </span>
+                        <span className="text-slate-200">+{offer.bonusNodesCount} Free Node</span>
+                      </div>
                     </div>
-                  </div>
+                  )}
 
                   {/* Body Content */}
-                  <div className="p-5 space-y-3">
-                    <h3 className="text-base font-bold text-white line-clamp-1">{offer.title}</h3>
+                  <div className="p-5 space-y-3.5">
+                    {!isChronoPromo && offer.bannerImage && (
+                      <h3 className="text-sm font-bold text-white line-clamp-1">{offer.title}</h3>
+                    )}
                     <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">{offer.description}</p>
 
-                    {/* Operational Rule Indicators */}
-                    <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-2 text-[11px]">
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-400 flex items-center gap-1.5">
-                          <Coins className="w-3.5 h-3.5 text-amber-400" /> Daily Mining Rewards:
-                        </span>
-                        <span className={`font-semibold ${offer.bonusMiningRewards ? 'text-emerald-400' : 'text-slate-500'}`}>
-                          {offer.bonusMiningRewards ? 'Active (Yields Coin)' : 'Disabled'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-400 flex items-center gap-1.5">
-                          <Layers className="w-3.5 h-3.5 text-indigo-400" /> MLM Matching Spots:
-                        </span>
-                        <span className={`font-semibold ${offer.bonusMatchingEnabled ? 'text-amber-400' : 'text-slate-400'}`}>
-                          {offer.bonusMatchingEnabled ? 'Enabled' : 'None (No Spot)'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-400 flex items-center gap-1.5">
-                          <Users className="w-3.5 h-3.5 text-cyan-400" /> Direct Sponsor Spot:
-                        </span>
-                        <span className={`font-semibold ${offer.bonusReferralCommission ? 'text-amber-400' : 'text-slate-400'}`}>
-                          {offer.bonusReferralCommission ? 'Enabled' : 'None (No Spot)'}
-                        </span>
-                      </div>
-                    </div>
+                    {/* Campaign Metrics & Rules */}
+                    <div className="pt-2 border-t border-white/[0.06] space-y-2 text-[11px] font-mono tabular-nums">
+                      {isChronoPromo && (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">Min Chrono Stake</span>
+                            <span className="font-bold text-[#F5B800]">
+                              ${Number(offer.minStakeAmountUsd ?? 1000).toLocaleString()} USDT
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">Free Bonus Nodes</span>
+                            <span className="font-bold text-[#00E5FF]">
+                              +{offer.bonusNodesCount} Genesis Node
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">Max / User</span>
+                            <span className="text-white">
+                              {Number(offer.maxRedemptionsPerUser ?? 5) === 0
+                                ? 'Unlimited'
+                                : `${offer.maxRedemptionsPerUser} redemptions`}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">Free Nodes Issued</span>
+                            <span className="font-bold text-emerald-400">
+                              {Number(offer.totalFreeNodesIssued ?? 0).toLocaleString()} issued
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-400 shrink-0">Eligible Plans</span>
+                            <span className="text-slate-200 truncate text-right">
+                              {(offer.eligibleVaultPlans || [])
+                                .map((p) => p.replace('CHRONO_', ''))
+                                .join(' · ')}
+                            </span>
+                          </div>
+                        </>
+                      )}
 
-                    {/* Validity Dates */}
-                    <div className="text-[11px] text-slate-400 flex items-center justify-between pt-1">
-                      <span className="flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5 text-slate-500" />
-                        Valid until:
-                      </span>
-                      <span className="font-mono text-slate-300">
-                        {new Date(offer.endDate).toLocaleDateString()}
-                      </span>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Mining Emission</span>
+                        <span className={offer.bonusMiningRewards ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>
+                          {offer.bonusMiningRewards ? '15 PHIVO/day (10k Cap)' : 'Disabled'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Referral / Binary</span>
+                        <span className="text-slate-300">
+                          {offer.bonusReferralCommission || offer.bonusMatchingEnabled ? 'Custom' : 'Zero ($0 Spot / 0 Vol)'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Valid Window</span>
+                        <span className="text-slate-300">
+                          {new Date(offer.startDate).toLocaleDateString()} – {new Date(offer.endDate).toLocaleDateString()}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </div>
 
                 {/* Card Actions Footer */}
-                <div className="p-4 bg-slate-950/40 border-t border-slate-800/60 flex items-center justify-between gap-2">
+                <div className="p-4 bg-slate-950/50 border-t border-white/[0.06] flex items-center justify-between gap-2">
                   <button
+                    type="button"
                     onClick={() => handleToggleStatus(offer)}
-                    disabled={isReadOnlyAdmin}
+                    disabled={isReadOnlyAdmin || togglingId === offer.id}
                     title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : undefined}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap ${
                       isActive
-                        ? 'bg-amber-950/30 border-amber-800/40 text-amber-300 hover:bg-amber-900/40'
-                        : 'bg-emerald-950/30 border-emerald-800/40 text-emerald-300 hover:bg-emerald-900/40'
+                        ? 'bg-amber-950/40 border-amber-700/50 text-amber-300 hover:bg-amber-900/50'
+                        : 'bg-emerald-950/40 border-emerald-700/50 text-emerald-300 hover:bg-emerald-900/50'
                     }`}
                   >
-                    {isActive ? 'Deactivate' : 'Activate'}
+                    {togglingId === offer.id ? 'Updating...' : isActive ? 'Turn OFF' : 'Turn ON'}
                   </button>
 
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => openEditModal(offer)}
                       disabled={isReadOnlyAdmin}
-                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Edit Offer'}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Edit Campaign'}
                     >
                       <Edit2 className="w-3.5 h-3.5" />
+                      <span>Edit</span>
                     </button>
-                    {deleteConfirmId === offer.id ? (
-                      <div className="flex items-center gap-1">
+                    {!isChronoPromo && (
+                      deleteConfirmId === offer.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteOffer(offer.id)}
+                            disabled={isReadOnlyAdmin || deleting}
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteConfirmId(null)}
+                            className="px-2 py-1 rounded bg-slate-800 text-slate-400 text-[10px] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
                         <button
-                          onClick={() => handleDeleteOffer(offer.id)}
-                          disabled={isReadOnlyAdmin || deleting}
-                          className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          type="button"
+                          onClick={() => !isReadOnlyAdmin && setDeleteConfirmId(offer.id)}
+                          disabled={isReadOnlyAdmin}
+                          className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 border border-rose-800/40 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Delete Offer'}
                         >
-                          Confirm
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          onClick={() => setDeleteConfirmId(null)}
-                          className="px-2 py-1 rounded bg-slate-800 text-slate-400 text-[10px]"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => !isReadOnlyAdmin && setDeleteConfirmId(offer.id)}
-                        disabled={isReadOnlyAdmin}
-                        className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 border border-rose-800/40 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                        title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Delete Offer'}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      )
                     )}
                   </div>
                 </div>
@@ -627,8 +774,9 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                   <select
                     value={formData.offerType}
                     onChange={(e: any) => setFormData({ ...formData, offerType: e.target.value })}
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500"
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-[#F5B800]"
                   >
+                    <option value="CHRONO_STAKE_FREE_NODE">Chrono Vaults™ Stake → Free Genesis Node</option>
                     <option value="BOGO_FREE_NODE">Buy 1 Get 1 Free (BOGO)</option>
                     <option value="FREE_BONUS_NODE">Free Bonus Node Promotion</option>
                     <option value="DISCOUNT">Discount Pricing</option>
@@ -644,10 +792,76 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                     max="10"
                     value={formData.bonusNodesCount}
                     onChange={(e) => setFormData({ ...formData, bonusNodesCount: parseInt(e.target.value, 10) || 1 })}
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500 font-mono"
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-[#F5B800] font-mono tabular-nums"
                   />
                 </div>
               </div>
+
+              {/* Chrono Stake Threshold, Max Redemptions & Eligible Plans */}
+              {formData.offerType === 'CHRONO_STAKE_FREE_NODE' && (
+                <div className="p-4 rounded-xl bg-slate-950 border border-[#F5B800]/30 space-y-3">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">
+                        Minimum Stake (USDT)
+                      </label>
+                      <input
+                        type="number"
+                        step="1"
+                        min="100"
+                        value={formData.minStakeAmountUsd}
+                        onChange={(e) =>
+                          setFormData({ ...formData, minStakeAmountUsd: parseFloat(e.target.value) || 1000 })
+                        }
+                        className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs font-mono tabular-nums focus:outline-none focus:border-[#F5B800]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">
+                        Max Redemptions / User (0 = Unlimited)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        value={formData.maxRedemptionsPerUser}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            maxRedemptionsPerUser: Math.max(0, parseInt(e.target.value, 10) || 0),
+                          })
+                        }
+                        className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs font-mono tabular-nums focus:outline-none focus:border-[#F5B800]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-2">
+                      Eligible Chrono Vault Plans
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      {ALL_CHRONO_PLANS.map((plan) => {
+                        const selected = formData.eligibleVaultPlans.includes(plan.code);
+                        return (
+                          <button
+                            key={plan.code}
+                            type="button"
+                            onClick={() => toggleEligiblePlan(plan.code)}
+                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[#F5B800]/20 border-[#F5B800]/60 text-[#F5B800] font-semibold'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {plan.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Pricing, Discount, Badge Tag, and Allocation Slots */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -784,16 +998,18 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                 </div>
               </div>
 
-              {/* Banner Image URL Selection */}
+              {/* Banner Image URL Selection (Optional for Chrono Vaults banner) */}
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">Banner Image URL</label>
-                <div className="flex gap-2 mb-2">
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Banner Image URL {formData.offerType === 'CHRONO_STAKE_FREE_NODE' && <span className="text-slate-500">(Optional)</span>}
+                </label>
+                <div className="flex flex-wrap gap-2 mb-2">
                   {PRESET_BANNERS.map((b, idx) => (
                     <button
                       type="button"
                       key={idx}
                       onClick={() => setFormData({ ...formData, bannerImage: b.url })}
-                      className={`text-[10px] px-2 py-1 rounded-md border ${
+                      className={`text-[10px] px-2 py-1 rounded-md border cursor-pointer ${
                         formData.bannerImage === b.url
                           ? 'bg-purple-600/30 border-purple-500 text-purple-200'
                           : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
@@ -805,10 +1021,10 @@ export const OffersManagement: React.FC<OffersManagementProps> = ({ adminEmail, 
                 </div>
                 <input
                   type="url"
-                  required
+                  required={formData.offerType !== 'CHRONO_STAKE_FREE_NODE'}
                   value={formData.bannerImage}
                   onChange={(e) => setFormData({ ...formData, bannerImage: e.target.value })}
-                  placeholder="https://..."
+                  placeholder="https://... (optional for Chrono Vaults promo)"
                   className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500"
                 />
               </div>

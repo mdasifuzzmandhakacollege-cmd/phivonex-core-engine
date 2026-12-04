@@ -104,7 +104,13 @@ export const PhivonexProductSuite: React.FC<PhivonexProductSuiteProps> = ({
       <div className="pt-1 min-w-0">
         {activeProduct === 'alpha' && <QuantumAlphaHub user={user} onNavigateTab={onNavigateTab} />}
         {activeProduct === 'genesis' && <GenesisCoreHub user={user} onNavigateTab={onNavigateTab} />}
-        {activeProduct === 'chrono' && <ChronoVaultsHub user={user} onNavigateTab={onNavigateTab} />}
+        {activeProduct === 'chrono' && (
+          <ChronoVaultsHub
+            user={user}
+            onNavigateTab={onNavigateTab}
+            onSwitchProduct={setActiveProduct}
+          />
+        )}
       </div>
     </div>
   );

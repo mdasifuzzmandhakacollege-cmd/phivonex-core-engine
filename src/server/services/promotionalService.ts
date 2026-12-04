@@ -8,7 +8,10 @@ export interface PromotionalOffer {
   title: string;
   description: string;
   bannerImage: string;
-  offerType: 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+  offerType: 'CHRONO_STAKE_FREE_NODE' | 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+  minStakeAmountUsd?: number;
+  eligibleVaultPlans?: string[];
+  maxRedemptionsPerUser?: number;
   bonusNodesCount: number;
   bonusMiningRewards: boolean;
   bonusMatchingEnabled: boolean;
@@ -21,6 +24,7 @@ export interface PromotionalOffer {
   startDate: string;
   endDate: string;
   status: 'ACTIVE' | 'INACTIVE';
+  isActive?: boolean;
   targetAudience: 'ALL' | 'NEW' | 'VIP';
   priorityOrder: number;
   createdAt: string;
@@ -105,18 +109,22 @@ export async function getPromotionalOffers(adminOnly: boolean = false): Promise<
   let query = `
     SELECT id, title, description, banner_image, offer_type, bonus_nodes_count,
            bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
+           COALESCE(min_stake_amount_usd, 1000.00000000) AS min_stake_amount_usd,
+           COALESCE(eligible_vault_plans, '["CHRONO_200D","CHRONO_1Y","CHRONO_2Y","CHRONO_5Y","CHRONO_10Y"]'::jsonb) AS eligible_vault_plans,
+           COALESCE(max_redemptions_per_user, 5) AS max_redemptions_per_user,
            COALESCE(promotional_price_usd, 1000.00) AS promotional_price_usd,
            COALESCE(discount_percent, 0.00) AS discount_percent,
            COALESCE(badge_tag, 'HOT_DEAL') AS badge_tag,
            COALESCE(total_allocated_slots, 100) AS total_allocated_slots,
-           COALESCE(claimed_slots, 18) AS claimed_slots,
-           start_date, end_date, status, target_audience, priority_order, created_at 
+           COALESCE(claimed_slots, 0) AS claimed_slots,
+           start_date, end_date, status, COALESCE(is_active, status = 'ACTIVE') AS is_active,
+           target_audience, priority_order, created_at 
     FROM promotional_offers
   `;
   const params: any[] = [];
 
   if (!adminOnly) {
-    query += ` WHERE status = 'ACTIVE' AND start_date <= CURRENT_TIMESTAMP AND end_date >= CURRENT_TIMESTAMP `;
+    query += ` WHERE status = 'ACTIVE' AND COALESCE(is_active, TRUE) = TRUE AND start_date <= CURRENT_TIMESTAMP AND end_date >= CURRENT_TIMESTAMP `;
   }
 
   query += ` ORDER BY priority_order ASC, created_at DESC `;
@@ -128,6 +136,9 @@ export async function getPromotionalOffers(adminOnly: boolean = false): Promise<
     description: r.description,
     bannerImage: r.banner_image,
     offerType: r.offer_type || 'BOGO_FREE_NODE',
+    minStakeAmountUsd: Number(r.min_stake_amount_usd ?? 1000),
+    eligibleVaultPlans: Array.isArray(r.eligible_vault_plans) ? r.eligible_vault_plans : ['CHRONO_200D', 'CHRONO_1Y', 'CHRONO_2Y', 'CHRONO_5Y', 'CHRONO_10Y'],
+    maxRedemptionsPerUser: Number(r.max_redemptions_per_user ?? 5),
     bonusNodesCount: Number(r.bonus_nodes_count ?? 1),
     bonusMiningRewards: r.bonus_mining_rewards ?? true,
     bonusMatchingEnabled: r.bonus_matching_enabled ?? false,
@@ -136,10 +147,11 @@ export async function getPromotionalOffers(adminOnly: boolean = false): Promise<
     discountPercent: Number(r.discount_percent ?? 0),
     badgeTag: r.badge_tag || 'HOT_DEAL',
     totalAllocatedSlots: Number(r.total_allocated_slots ?? 100),
-    claimedSlots: Number(r.claimed_slots ?? 18),
+    claimedSlots: Number(r.claimed_slots ?? 0),
     startDate: r.start_date,
     endDate: r.end_date,
     status: r.status,
+    isActive: Boolean(r.is_active) && r.status === 'ACTIVE',
     targetAudience: r.target_audience,
     priorityOrder: r.priority_order,
     createdAt: r.created_at
@@ -236,14 +248,20 @@ export async function updatePromotionalOffer(
     throw new Error('Offer not found');
   }
 
+  const isActive = offer.isActive !== undefined ? Boolean(offer.isActive) : offer.status === 'ACTIVE';
+  const normalizedStatus: 'ACTIVE' | 'INACTIVE' = isActive ? 'ACTIVE' : 'INACTIVE';
+
   await db.query(
     `
     UPDATE promotional_offers
     SET title = $1, description = $2, banner_image = $3, offer_type = $4, bonus_nodes_count = $5,
         bonus_mining_rewards = $6, bonus_matching_enabled = $7, bonus_referral_commission = $8,
         promotional_price_usd = $9, discount_percent = $10, badge_tag = $11, total_allocated_slots = $12, claimed_slots = $13,
-        start_date = $14, end_date = $15, status = $16, target_audience = $17, priority_order = $18
-    WHERE id = $19
+        start_date = $14, end_date = $15, status = $16, is_active = $17, target_audience = $18, priority_order = $19,
+        min_stake_amount_usd = COALESCE($20::numeric(20,8), min_stake_amount_usd),
+        eligible_vault_plans = COALESCE($21::jsonb, eligible_vault_plans),
+        max_redemptions_per_user = COALESCE($22, max_redemptions_per_user)
+    WHERE id = $23
     `,
     [
       offer.title,
@@ -261,9 +279,13 @@ export async function updatePromotionalOffer(
       offer.claimedSlots ?? (oldRes.rows[0].claimed_slots || 0),
       offer.startDate,
       offer.endDate,
-      offer.status,
+      normalizedStatus,
+      isActive,
       offer.targetAudience,
       offer.priorityOrder,
+      offer.minStakeAmountUsd !== undefined ? Number(offer.minStakeAmountUsd).toFixed(8) : null,
+      offer.eligibleVaultPlans ? JSON.stringify(offer.eligibleVaultPlans) : null,
+      offer.maxRedemptionsPerUser !== undefined ? Number(offer.maxRedemptionsPerUser) : null,
       id
     ]
   );

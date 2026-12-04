@@ -9,6 +9,10 @@ import {
   formatScaledBigInt,
   getUserMainUsdtBalanceExact,
 } from './tradingPoolService';
+import {
+  allocateChronoVaultPromoNodeInTx,
+  BonusNodeAllocationDetails,
+} from './promotionEngineService';
 
 export interface ChronoVaultPlanRecord {
   id: string;
@@ -73,6 +77,7 @@ export interface ChronoVaultSubscriptionResult {
   walletBalanceAfterUsd: string;
   spotCommissionUsd: '0.00000000';
   binaryVolumeAddedUsd: '0.00000000';
+  bonusNodeAllocated: BonusNodeAllocationDetails | null;
 }
 
 const VALID_PLAN_CODES: ChronoVaultPlanCode[] = [
@@ -387,6 +392,15 @@ export async function subscribeChronoVault(params: {
     const walletBalanceAfterScaled = availableBalanceScaled - amountScaled;
     const walletBalanceAfterStr = formatScaledBigInt(walletBalanceAfterScaled);
 
+    // 6b. Atomically evaluate & allocate Free Bonus Genesis Core™ Node if CHRONO_STAKE_FREE_NODE promo qualifies
+    const bonusNodeAllocated = await allocateChronoVaultPromoNodeInTx(trx, {
+      userId,
+      vaultPositionId: positionId,
+      planCode: plan.planCode,
+      principalAmountStr: amountStr,
+      activatedAt: effectiveActivatedAt,
+    });
+
     // 7. Record immutable security audit log entry
     await trx.query(
       `
@@ -410,6 +424,15 @@ export async function subscribeChronoVault(params: {
           publicTxnId,
           spotCommissionUsd: '0.00000000',
           binaryVolumeAddedUsd: '0.00000000',
+          bonusNodeAllocated: bonusNodeAllocated
+            ? {
+                offerId: bonusNodeAllocated.offerId,
+                redemptionId: bonusNodeAllocated.redemptionId,
+                publicNodeId: bonusNodeAllocated.publicNodeId,
+                nodeNumber: bonusNodeAllocated.nodeNumber,
+                bonusNodesCount: bonusNodeAllocated.bonusNodesCount,
+              }
+            : null,
         }),
       ]
     );
@@ -459,6 +482,7 @@ export async function subscribeChronoVault(params: {
       walletBalanceAfterUsd: walletBalanceAfterStr,
       spotCommissionUsd: '0.00000000' as const,
       binaryVolumeAddedUsd: '0.00000000' as const,
+      bonusNodeAllocated,
     };
   });
 

@@ -1,5 +1,5 @@
 import { Router, Response } from 'express';
-import { requireAuth, requireAdmin, AuthRequest } from '../middleware/authMiddleware';
+import { requireAuth, requireAdmin, optionalAuth, AuthRequest } from '../middleware/authMiddleware';
 import { evaluateUserPromotions } from '../services/promotionBonusService';
 import {
   getPromotionRules,
@@ -26,9 +26,33 @@ import {
   updatePerformancePopupSettings,
   getPerformancePopupData,
 } from '../services/promotionalService';
+import { getActivePromotionsForPublic } from '../services/promotionEngineService';
 import { broadcastSystemConfigChange } from '../services/systemConfigBroadcaster';
 
 export const promotionRouter = Router();
+
+/**
+ * GET /api/promotions/active
+ * Lightweight public/user read endpoint returning active promotions (including CHRONO_STAKE_FREE_NODE)
+ * and remaining Genesis Core™ Node supply.
+ */
+promotionRouter.get('/active', optionalAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await getActivePromotionsForPublic(req.user?.id || null);
+    return res.status(200).json({
+      success: true,
+      promotions: data.promotions,
+      offers: data.promotions,
+      genesisNodeSupply: data.genesisNodeSupply,
+    });
+  } catch (err: any) {
+    console.error('[Promotion API] Error in GET /api/promotions/active:', err);
+    return res.status(500).json({
+      error: 'SERVER_ERROR',
+      message: 'Failed to retrieve active promotions.',
+    });
+  }
+});
 
 /**
  * GET /api/promotions/ranks/me and GET /api/promotions/my-status

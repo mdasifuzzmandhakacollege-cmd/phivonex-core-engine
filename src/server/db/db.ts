@@ -673,6 +673,114 @@ export async function closeDb(): Promise<void> {
   globalThis.__phivonexDbPromise = undefined;
 }
 
+/**
+ * Idempotent migration for PHIVONEX Chrono Vaults™ -> Free Genesis Core™ Node Promotion Engine.
+ * Runs safely during both fast-path startup (existing Cloud SQL DBs) and full schema bootstrap
+ * without overwriting any Admin edits or toggle states.
+ */
+async function ensureChronoPromoSchema(client: DatabaseClient): Promise<void> {
+  try {
+    await client.exec(`
+      CREATE TABLE IF NOT EXISTS promotional_offers (
+        id UUID PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        banner_image TEXT NOT NULL DEFAULT '',
+        offer_type VARCHAR(50) NOT NULL DEFAULT 'BOGO_FREE_NODE',
+        min_stake_amount_usd NUMERIC(20, 8) NOT NULL DEFAULT 1000.00000000,
+        eligible_vault_plans JSONB NOT NULL DEFAULT '["CHRONO_200D","CHRONO_1Y","CHRONO_2Y","CHRONO_5Y","CHRONO_10Y"]'::jsonb,
+        max_redemptions_per_user INT NOT NULL DEFAULT 5,
+        bonus_nodes_count INTEGER NOT NULL DEFAULT 1,
+        bonus_mining_rewards BOOLEAN NOT NULL DEFAULT TRUE,
+        bonus_matching_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        bonus_referral_commission BOOLEAN NOT NULL DEFAULT FALSE,
+        promotional_price_usd NUMERIC(12, 2) NOT NULL DEFAULT 1000.00,
+        discount_percent NUMERIC(5, 2) NOT NULL DEFAULT 0.00,
+        badge_tag VARCHAR(50) NOT NULL DEFAULT 'EXCLUSIVE_PROMO',
+        total_allocated_slots INTEGER NOT NULL DEFAULT 1000,
+        claimed_slots INTEGER NOT NULL DEFAULT 0,
+        start_date TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        end_date TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '180 days'),
+        status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        target_audience VARCHAR(20) NOT NULL DEFAULT 'ALL',
+        priority_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+
+      ALTER TABLE promotional_offers ADD COLUMN IF NOT EXISTS min_stake_amount_usd NUMERIC(20, 8) NOT NULL DEFAULT 1000.00000000;
+      ALTER TABLE promotional_offers ADD COLUMN IF NOT EXISTS eligible_vault_plans JSONB NOT NULL DEFAULT '["CHRONO_200D","CHRONO_1Y","CHRONO_2Y","CHRONO_5Y","CHRONO_10Y"]'::jsonb;
+      ALTER TABLE promotional_offers ADD COLUMN IF NOT EXISTS max_redemptions_per_user INT NOT NULL DEFAULT 5;
+      ALTER TABLE promotional_offers ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+
+      UPDATE promotional_offers
+      SET is_active = (status = 'ACTIVE')
+      WHERE is_active IS DISTINCT FROM (status = 'ACTIVE');
+
+      CREATE TABLE IF NOT EXISTS promotional_offer_redemptions (
+        id UUID PRIMARY KEY,
+        offer_id UUID NOT NULL REFERENCES promotional_offers(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        source_vault_position_id UUID NULL,
+        source_node_order_id UUID NULL,
+        allocated_node_id UUID NULL REFERENCES nodes(id) ON DELETE SET NULL,
+        allocated_public_node_id VARCHAR(50) NULL,
+        allocated_node_number INTEGER NULL,
+        bonus_nodes_issued INTEGER NOT NULL DEFAULT 1,
+        allocated_nodes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        stake_amount_usd NUMERIC(20, 8) NOT NULL DEFAULT 0.00000000,
+        vault_plan_code VARCHAR(50) NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_promo_redemption_offer_vault UNIQUE (offer_id, source_vault_position_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_promo_redemptions_offer_user
+        ON promotional_offer_redemptions (offer_id, user_id);
+      CREATE INDEX IF NOT EXISTS idx_promo_redemptions_user
+        ON promotional_offer_redemptions (user_id);
+
+      -- Seed default active Chrono Vaults™ -> Free Genesis Core™ Node offer (idempotent; preserves Admin edits)
+      INSERT INTO promotional_offers (
+        id, title, description, banner_image, offer_type,
+        min_stake_amount_usd, eligible_vault_plans, max_redemptions_per_user,
+        bonus_nodes_count, bonus_mining_rewards, bonus_matching_enabled, bonus_referral_commission,
+        promotional_price_usd, discount_percent, badge_tag, total_allocated_slots, claimed_slots,
+        start_date, end_date, status, is_active, target_audience, priority_order
+      )
+      SELECT
+        'c7a0b1d2-4e5f-4a6b-8c9d-0e1f2a3b4c5d'::uuid,
+        'Stake $1,000+ in Chrono Vaults™, Get 1 Free Genesis Node ($1,000 Value)',
+        'EXCLUSIVE PROMO: Stake $1,000+ USDT in any PHIVONEX Chrono Vault™ plan and automatically unlock 1 Free Genesis Core™ Node ($1,000 Value, 15 PHIVO/day emission up to 10,000 PHIVO maturity cap). Zero spot referral commission or binary volume generated.',
+        '',
+        'CHRONO_STAKE_FREE_NODE',
+        1000.00000000,
+        '["CHRONO_200D","CHRONO_1Y","CHRONO_2Y","CHRONO_5Y","CHRONO_10Y"]'::jsonb,
+        5,
+        1,
+        TRUE,
+        FALSE,
+        FALSE,
+        1000.00,
+        0.00,
+        'CHRONO_FREE_NODE',
+        1000,
+        0,
+        CURRENT_TIMESTAMP - INTERVAL '1 day',
+        CURRENT_TIMESTAMP + INTERVAL '180 days',
+        'ACTIVE',
+        TRUE,
+        'ALL',
+        0
+      WHERE NOT EXISTS (
+        SELECT 1 FROM promotional_offers WHERE offer_type = 'CHRONO_STAKE_FREE_NODE'
+      )
+      ON CONFLICT (id) DO NOTHING;
+    `);
+  } catch (err) {
+    console.warn('[DB Migration] Chrono Vault promotional engine schema warning:', err);
+  }
+}
+
 async function initSchema(client: DatabaseClient) {
   try {
     // 0. Fast-path check: if PostgreSQL already has the full current schema & 10,000 Genesis Nodes,
@@ -707,6 +815,7 @@ async function initSchema(client: DatabaseClient) {
       if (row && Number(row.table_count) === 14 && Number(row.has_accrued_phivo) === 1 && Number(row.has_kyc_status) === 1) {
         const nodeCountRes = await client.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM nodes`);
         if (Number(nodeCountRes.rows[0]?.count || 0) >= GENESIS_NODE_CAP) {
+          await ensureChronoPromoSchema(client);
           console.log('[DB] Fast-path schema verification passed (PostgreSQL already initialized).');
           return;
         }
@@ -1884,7 +1993,11 @@ async function initSchema(client: DatabaseClient) {
           ('leaderboard_metric', '"DIRECT_REFERRALS"'),
           ('performance_popup', '{"enabled":true,"metric":"DIRECT_REFERRALS","topCount":3,"durationSeconds":5}')
         ON CONFLICT (key) DO NOTHING;
+      `);
 
+      await ensureChronoPromoSchema(client);
+
+      await client.exec(`
         -- Binance-Grade KYC Verifications Table
         CREATE TABLE IF NOT EXISTS kyc_verifications (
           id UUID PRIMARY KEY,

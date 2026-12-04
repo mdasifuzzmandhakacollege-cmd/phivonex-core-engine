@@ -22,7 +22,10 @@ export interface PromotionalOffer {
   title: string;
   description: string;
   bannerImage: string;
-  offerType: 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+  offerType: 'CHRONO_STAKE_FREE_NODE' | 'BOGO_FREE_NODE' | 'FREE_BONUS_NODE' | 'DISCOUNT' | 'CUSTOM';
+  minStakeAmountUsd?: number;
+  eligibleVaultPlans?: string[];
+  maxRedemptionsPerUser?: number;
   bonusNodesCount: number;
   bonusMiningRewards: boolean;
   bonusMatchingEnabled: boolean;
@@ -35,6 +38,7 @@ export interface PromotionalOffer {
   startDate: string;
   endDate: string;
   status: 'ACTIVE' | 'INACTIVE';
+  isActive?: boolean;
   targetAudience: 'ALL' | 'NEW' | 'VIP';
   priorityOrder: number;
 }
