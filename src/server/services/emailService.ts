@@ -392,21 +392,96 @@ export async function updateEmailTemplate(
   return updated;
 }
 
+export type BroadcastAudienceCohort = 'ALL' | 'ACTIVE_USERS' | 'NODE_HOLDERS' | 'INDIVIDUAL';
+
+const RFC_EMAIL_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+export function normalizeAndValidateTargetEmail(rawEmail: unknown): string | null {
+  if (typeof rawEmail !== 'string') return null;
+  const normalized = rawEmail.trim().toLowerCase();
+  if (!normalized || normalized.length > 254) return null;
+  if (/[\r\n\0]/.test(normalized)) return null;
+  const atIdx = normalized.indexOf('@');
+  if (atIdx <= 0 || atIdx > 64 || normalized.indexOf('@', atIdx + 1) !== -1) return null;
+  const localPart = normalized.slice(0, atIdx);
+  const domainPart = normalized.slice(atIdx + 1);
+  if (localPart.startsWith('.') || localPart.endsWith('.') || localPart.includes('..')) return null;
+  if (domainPart.includes('..')) return null;
+  const tld = domainPart.split('.').pop() || '';
+  if (tld.length < 2) return null;
+  if (!RFC_EMAIL_REGEX.test(normalized)) return null;
+  return normalized;
+}
+
 export async function sendBroadcastCampaign(
   adminUserId: string,
   adminPublicId: string,
   campaign: {
     subject: string;
     bodyHtml: string;
-    audience: 'ALL' | 'ACTIVE_USERS' | 'NODE_HOLDERS';
+    audience: BroadcastAudienceCohort;
+    targetEmail?: string;
   }
-): Promise<{ queuedCount: number }> {
+): Promise<{ queuedCount: number; cohort: BroadcastAudienceCohort; targetEmail?: string }> {
   const db = await getDb();
+  const cohort = campaign.audience;
+
+  // Individual single-recipient dispatch: validate strictly & bypass bulk DB cohort queries
+  if (cohort === 'INDIVIDUAL') {
+    const normalizedEmail = normalizeAndValidateTargetEmail(campaign.targetEmail);
+    if (!normalizedEmail) {
+      const err: any = new Error('A valid recipient email address is required for Individual Recipient broadcasts.');
+      err.code = 'INVALID_TARGET_EMAIL';
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const renderedSubject = campaign.subject
+      .replace(/{{displayName}}/g, 'Valued Operator')
+      .replace(/{{publicId}}/g, 'DIRECT');
+    const renderedBodyHtml = campaign.bodyHtml
+      .replace(/{{displayName}}/g, 'Valued Operator')
+      .replace(/{{publicId}}/g, 'DIRECT');
+
+    const queueId = uuidv4();
+    await db.query(
+      `
+      INSERT INTO email_queue (id, to_email, subject, body_html, status)
+      VALUES ($1, $2, $3, $4, 'QUEUED')
+      `,
+      [queueId, normalizedEmail, renderedSubject, renderedBodyHtml]
+    );
+
+    // Trigger immediate async processing
+    processEmailQueue().catch(err => {
+      console.error('[EmailEngine] Campaign queue processing error:', err);
+    });
+
+    await logAdminAction({
+      adminUserId,
+      adminPublicId,
+      action: 'SEND_EMAIL_CAMPAIGN',
+      targetType: 'email_queue',
+      targetId: 'broadcast_campaign',
+      details: `Broadcast campaign "${renderedSubject}" dispatched to individual recipient "${normalizedEmail}" (cohort: "INDIVIDUAL")`,
+      metadata: {
+        cohort: 'INDIVIDUAL',
+        audience: 'INDIVIDUAL',
+        targetEmail: normalizedEmail,
+        queuedCount: 1,
+        queueId,
+        subject: renderedSubject,
+      },
+    });
+
+    return { queuedCount: 1, cohort: 'INDIVIDUAL', targetEmail: normalizedEmail };
+  }
 
   let userQuery = `SELECT id, email, full_name, public_id FROM users WHERE status = 'ACTIVE'`;
-  if (campaign.audience === 'ACTIVE_USERS') {
+  if (cohort === 'ACTIVE_USERS') {
     userQuery = `SELECT id, email, full_name, public_id FROM users WHERE status = 'ACTIVE'`;
-  } else if (campaign.audience === 'NODE_HOLDERS') {
+  } else if (cohort === 'NODE_HOLDERS') {
     userQuery = `
       SELECT DISTINCT u.id, u.email, u.full_name, u.public_id 
       FROM users u
@@ -463,10 +538,16 @@ export async function sendBroadcastCampaign(
     action: 'SEND_EMAIL_CAMPAIGN',
     targetType: 'email_queue',
     targetId: 'broadcast_campaign',
-    details: `Broadcast campaign "${campaign.subject}" sent to ${queuedCount} users of audience: "${campaign.audience}"`
+    details: `Broadcast campaign "${campaign.subject}" sent to ${queuedCount} users of audience: "${cohort}"`,
+    metadata: {
+      cohort,
+      audience: cohort,
+      queuedCount,
+      subject: campaign.subject,
+    },
   });
 
-  return { queuedCount };
+  return { queuedCount, cohort };
 }
 
 // ----------------------------------------------------------------------------

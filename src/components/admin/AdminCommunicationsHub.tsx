@@ -21,6 +21,7 @@ import {
   Zap,
   ShieldCheck,
   RotateCcw,
+  User,
   Users,
   Server,
   Code,
@@ -101,12 +102,24 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
   const [savingTemplate, setSavingTemplate] = useState<boolean>(false);
 
   // Campaigns State
-  const [campaignAudience, setCampaignAudience] = useState<'ALL' | 'ACTIVE_USERS' | 'NODE_HOLDERS'>('ALL');
+  const [campaignAudience, setCampaignAudience] = useState<'ALL' | 'ACTIVE_USERS' | 'NODE_HOLDERS' | 'INDIVIDUAL'>('ALL');
+  const [campaignTargetEmail, setCampaignTargetEmail] = useState<string>('');
   const [campaignSubject, setCampaignSubject] = useState<string>('');
   const [campaignBody, setCampaignBody] = useState<string>('');
   const [campaignPreviewMode, setCampaignPreviewMode] = useState<boolean>(false);
   const [sendingCampaign, setSendingCampaign] = useState<boolean>(false);
   const [showCampaignConfirm, setShowCampaignConfirm] = useState<boolean>(false);
+
+  const normalizedCampaignTargetEmail = campaignTargetEmail.trim().toLowerCase();
+  const isTargetEmailValid =
+    campaignAudience !== 'INDIVIDUAL' ||
+    /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalizedCampaignTargetEmail);
+  const canDispatchCampaign =
+    !isReadOnlyAdmin &&
+    !sendingCampaign &&
+    Boolean(campaignSubject.trim()) &&
+    Boolean(campaignBody.trim()) &&
+    isTargetEmailValid;
 
   // Automation Rules State
   const [rules, setRules] = useState<AutomationRuleItem[]>([]);
@@ -273,20 +286,30 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
       setFeedback({ type: 'error', message: 'Subject and HTML message content are required.' });
       return;
     }
+    if (campaignAudience === 'INDIVIDUAL' && !isTargetEmailValid) {
+      setFeedback({ type: 'error', message: 'Please enter a valid recipient email address.' });
+      return;
+    }
 
     try {
       setSendingCampaign(true);
       setFeedback(null);
       setShowCampaignConfirm(false);
 
+      const payload: Record<string, string> = {
+        subject: campaignSubject,
+        bodyHtml: campaignBody,
+        audience: campaignAudience,
+        cohort: campaignAudience,
+      };
+      if (campaignAudience === 'INDIVIDUAL') {
+        payload.targetEmail = normalizedCampaignTargetEmail;
+      }
+
       const res = await fetch('/api/admin/email/campaign', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          subject: campaignSubject,
-          bodyHtml: campaignBody,
-          audience: campaignAudience,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const data = await res.json();
@@ -296,10 +319,16 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
 
       setFeedback({
         type: 'success',
-        message: `Campaign dispatched successfully! ${data.queuedCount} emails queued for transmission to audience (${campaignAudience}).`,
+        message:
+          campaignAudience === 'INDIVIDUAL'
+            ? `Email queued successfully for individual recipient (${data.targetEmail || normalizedCampaignTargetEmail}).`
+            : `Campaign dispatched successfully! ${data.queuedCount} emails queued for transmission to audience (${campaignAudience}).`,
       });
       setCampaignSubject('');
       setCampaignBody('');
+      if (campaignAudience === 'INDIVIDUAL') {
+        setCampaignTargetEmail('');
+      }
       fetchStats();
       fetchQueue(1);
     } catch (err: any) {
@@ -678,15 +707,16 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
             </div>
 
             {/* Target Audience Selector */}
-            <div className="space-y-2">
+            <div className="space-y-3">
               <label className="text-xs font-mono uppercase tracking-wider text-[#98A2B3]">
                 Target Audience Cohort
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
                 {[
                   { id: 'ALL', label: 'All Registered Operators', desc: 'Active platform user accounts', icon: Users },
                   { id: 'ACTIVE_USERS', label: 'Active Operators Only', desc: 'Non-suspended accounts', icon: CheckCircle2 },
                   { id: 'NODE_HOLDERS', label: 'Genesis Node Holders', desc: 'Operators holding confirmed nodes', icon: Server },
+                  { id: 'INDIVIDUAL', label: 'Individual Recipient', desc: 'Send to a single email address', icon: User },
                 ].map((aud) => {
                   const Icon = aud.icon;
                   const isSelected = campaignAudience === aud.id;
@@ -694,7 +724,7 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
                     <button
                       key={aud.id}
                       type="button"
-                      onClick={() => setCampaignAudience(aud.id as any)}
+                      onClick={() => setCampaignAudience(aud.id as 'ALL' | 'ACTIVE_USERS' | 'NODE_HOLDERS' | 'INDIVIDUAL')}
                       className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
                         isSelected
                           ? 'bg-[#00CFFF]/10 border-[#00CFFF] text-white shadow-md shadow-[#00CFFF]/10'
@@ -713,6 +743,38 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
                   );
                 })}
               </div>
+
+              {campaignAudience === 'INDIVIDUAL' && (
+                <div className="space-y-2 pt-1 animate-fadeIn">
+                  <label
+                    htmlFor="campaign-recipient-email"
+                    className="text-xs font-mono uppercase tracking-wider text-[#F5B800] flex items-center gap-1.5"
+                  >
+                    <Mail className="w-3.5 h-3.5 text-[#00CFFF]" />
+                    <span>RECIPIENT EMAIL ADDRESS</span>
+                    <span className="text-[#F04438]">*</span>
+                  </label>
+                  <input
+                    id="campaign-recipient-email"
+                    type="email"
+                    required
+                    value={campaignTargetEmail}
+                    onChange={(e) => setCampaignTargetEmail(e.target.value)}
+                    disabled={isReadOnlyAdmin}
+                    placeholder="e.g. candidate@example.com"
+                    className={`w-full px-4 py-2.5 rounded-xl bg-[#05070B] border text-white text-xs sm:text-sm focus:outline-none font-mono transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                      campaignTargetEmail.trim() && !isTargetEmailValid
+                        ? 'border-[#F04438]/70 focus:border-[#F04438]'
+                        : 'border-[#00CFFF]/35 focus:border-[#00CFFF]'
+                    }`}
+                  />
+                  {campaignTargetEmail.trim() && !isTargetEmailValid && (
+                    <p className="text-[11px] font-mono text-[#F04438]">
+                      Enter a valid email address to enable dispatch.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Campaign Subject */}
@@ -773,14 +835,19 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
             </div>
 
             {/* Actions */}
-            <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between">
+            <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between gap-3 flex-wrap">
               <div className="text-xs text-[#98A2B3]">
-                Target: <span className="text-[#00CFFF] font-mono font-bold">{campaignAudience}</span>
+                Target:{' '}
+                <span className="text-[#00CFFF] font-mono font-bold">
+                  {campaignAudience === 'INDIVIDUAL' && normalizedCampaignTargetEmail
+                    ? `INDIVIDUAL (${normalizedCampaignTargetEmail})`
+                    : campaignAudience}
+                </span>
               </div>
               <button
                 type="button"
-                onClick={() => { if (!isReadOnlyAdmin) setShowCampaignConfirm(true); }}
-                disabled={isReadOnlyAdmin || sendingCampaign || !campaignSubject.trim() || !campaignBody.trim()}
+                onClick={() => { if (canDispatchCampaign) setShowCampaignConfirm(true); }}
+                disabled={!canDispatchCampaign}
                 title={isReadOnlyAdmin ? 'View-Only Admin: Read-only audit access' : 'Dispatch Broadcast'}
                 className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#00CFFF] to-[#168BFF] hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed text-[#05070B] text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-lg shadow-[#00CFFF]/20"
               >
@@ -1333,8 +1400,17 @@ export const AdminCommunicationsHub: React.FC<AdminCommunicationsHubProps> = ({ 
             </div>
             <h3 className="text-base font-bold text-white">Confirm Broadcast Dispatch</h3>
             <p className="text-xs text-[#98A2B3]">
-              Are you sure you want to broadcast this message to audience cohort{' '}
-              <strong className="text-white font-mono">{campaignAudience}</strong>? This will create queue entries for all eligible operators.
+              {campaignAudience === 'INDIVIDUAL' ? (
+                <>
+                  Are you sure you want to send this message strictly to{' '}
+                  <strong className="text-[#00CFFF] font-mono">{normalizedCampaignTargetEmail}</strong>? Zero other users will receive this transmission.
+                </>
+              ) : (
+                <>
+                  Are you sure you want to broadcast this message to audience cohort{' '}
+                  <strong className="text-white font-mono">{campaignAudience}</strong>? This will create queue entries for all eligible operators.
+                </>
+              )}
             </p>
 
             <div className="p-3 rounded-xl bg-[#05070B] border border-white/[0.06] text-xs space-y-1">

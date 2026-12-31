@@ -40,6 +40,8 @@ import {
   getEmailTemplates,
   updateEmailTemplate,
   sendBroadcastCampaign,
+  normalizeAndValidateTargetEmail,
+  BroadcastAudienceCohort,
   getAutomationRules,
   createAutomationRule,
   updateAutomationRule,
@@ -963,15 +965,56 @@ adminRouter.put('/email/templates/:id', async (req: AuthRequest, res: Response) 
 adminRouter.post('/email/campaign', async (req: AuthRequest, res: Response) => {
   try {
     const admin = req.user!;
-    const { subject, bodyHtml, audience } = req.body || {};
+    const { subject, bodyHtml, audience, cohort, targetCohort, targetEmail } = req.body || {};
+    const resolvedCohort = (cohort ?? targetCohort ?? audience) as string | undefined;
+    const validCohorts: BroadcastAudienceCohort[] = ['ALL', 'ACTIVE_USERS', 'NODE_HOLDERS', 'INDIVIDUAL'];
 
-    if (!subject || !bodyHtml || !audience || !['ALL', 'ACTIVE_USERS', 'NODE_HOLDERS'].includes(audience)) {
-      return res.status(400).json({ error: 'INVALID_INPUT', message: 'Subject, bodyHtml, and a valid audience are required.' });
+    if (
+      typeof subject !== 'string' ||
+      !subject.trim() ||
+      typeof bodyHtml !== 'string' ||
+      !bodyHtml.trim() ||
+      !resolvedCohort ||
+      !validCohorts.includes(resolvedCohort as BroadcastAudienceCohort)
+    ) {
+      return res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'Subject, bodyHtml, and a valid audience cohort are required.',
+      });
     }
 
-    const result = await sendBroadcastCampaign(admin.id, admin.public_id, { subject, bodyHtml, audience });
-    return res.status(200).json({ success: true, queuedCount: result.queuedCount });
+    let normalizedTargetEmail: string | undefined;
+    if (resolvedCohort === 'INDIVIDUAL') {
+      const validated = normalizeAndValidateTargetEmail(targetEmail);
+      if (!validated) {
+        return res.status(400).json({
+          error: 'INVALID_TARGET_EMAIL',
+          message: 'A valid recipient email address is required for Individual Recipient broadcasts.',
+        });
+      }
+      normalizedTargetEmail = validated;
+    }
+
+    const result = await sendBroadcastCampaign(admin.id, admin.public_id, {
+      subject: subject.trim(),
+      bodyHtml,
+      audience: resolvedCohort as BroadcastAudienceCohort,
+      targetEmail: normalizedTargetEmail,
+    });
+
+    return res.status(200).json({
+      success: true,
+      queuedCount: result.queuedCount,
+      cohort: result.cohort,
+      ...(result.targetEmail ? { targetEmail: result.targetEmail } : {}),
+    });
   } catch (err: any) {
+    if (err?.code === 'INVALID_TARGET_EMAIL' || err?.statusCode === 400) {
+      return res.status(400).json({
+        error: err.code || 'INVALID_INPUT',
+        message: err.message || 'Invalid campaign input.',
+      });
+    }
     console.error('[Admin API] Error broadcasting email campaign:', err);
     return res.status(500).json({ error: 'SERVER_ERROR', message: 'Failed to dispatch email campaign.' });
   }
