@@ -9,6 +9,7 @@ import nodeRouter from './src/server/routes/nodeRoutes';
 import orderRouter from './src/server/routes/orderRoutes';
 import commissionRouter from './src/server/routes/commissionRoutes';
 import networkRouter from './src/server/routes/networkRoutes';
+import { dynamicAffiliateTreeRouter } from './src/server/routes/dynamicAffiliateTreeRoutes';
 import matchingRouter from './src/server/routes/matchingRoutes';
 import { promotionRouter } from './src/server/routes/promotionRoutes';
 import { walletRouter, adminLedgerRouter } from './src/server/routes/walletRoutes';
@@ -46,6 +47,10 @@ import {
   unilevelRankRouter,
   adminUnilevelRankRouter,
 } from './src/server/routes/unilevelRankRoutes';
+import {
+  unilevelCompensationRouter,
+  adminUnilevelCompensationRouter,
+} from './src/server/routes/rankCompensationRoutes';
 import { healthRouter } from './src/server/routes/healthRoutes';
 import { legacyRouter } from './src/server/routes/legacyRoutes';
 import { getDb, closeDb } from './src/server/db/db';
@@ -150,6 +155,7 @@ async function startServer() {
   app.use('/api/node-orders', orderRouter);
   app.use('/api/referral-commissions', commissionRouter);
   app.use('/api/network', networkRouter);
+  app.use('/api/network', dynamicAffiliateTreeRouter);
   app.use('/api/matching', matchingRouter);
   app.use('/api/promotions', promotionRouter);
   app.use('/api/wallet', walletRouter);
@@ -174,6 +180,8 @@ async function startServer() {
   app.use('/api/unilevel/royalties', unilevelRoyaltyRouter);
   app.use('/api/admin/unilevel/ranks', adminUnilevelRankRouter);
   app.use('/api/unilevel/ranks', unilevelRankRouter);
+  app.use('/api/admin/unilevel', adminUnilevelCompensationRouter);
+  app.use('/api/unilevel/compensation', unilevelCompensationRouter);
   app.use('/api/admin/ledger', adminLedgerRouter);
   app.use('/api/economic', publicEconomicRouter);
   app.use('/api/webhooks/email', emailWebhookRouter);

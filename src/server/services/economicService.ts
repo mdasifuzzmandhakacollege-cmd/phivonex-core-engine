@@ -469,12 +469,12 @@ export async function getNodeRewardRatePerEpoch(dbClient?: DatabaseClient): Prom
         (val.rateUsd !== undefined ? val.rateUsd :
         (val.rewardPerNode !== undefined ? val.rewardPerNode : NaN))
       );
-      return isNaN(num) || num <= 0 ? 15 : num;
+      return Number.isFinite(num) && num > 0 ? num : null;
     }
     const rate = Number(cfg.configValue);
-    return isNaN(rate) || rate <= 0 ? 15 : rate;
+    return Number.isFinite(rate) && rate > 0 ? rate : null;
   }
-  return 15;
+  return null;
 }
 
 export async function getInternalCoinPrice(): Promise<{

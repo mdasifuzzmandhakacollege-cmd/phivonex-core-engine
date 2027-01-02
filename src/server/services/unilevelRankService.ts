@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { getDb, DatabaseClient } from '../db/db';
+import { getDb, DatabaseClient, withDistributedAdvisoryLock } from '../db/db';
 import { generateLedgerTransactionPublicId } from '../utils/idGenerator';
 import {
   parseAmountToScaledBigInt,
@@ -10,6 +10,10 @@ import {
   DECIMAL_SCALE,
 } from './tradingPoolService';
 import { getUserActiveInvestmentBreakdownUsd } from './roiGenerationService';
+import {
+  getBatchQualifyingStakeBreakdowns,
+  getQualifyingStakePolicy,
+} from './qualifyingStakeService';
 import { getNodeBasePriceUsd } from './economicService';
 import { isFeatureSwitchEnabled } from './unilevelConfigService';
 
@@ -31,6 +35,10 @@ export interface UnilevelRankConfigRow {
   requiredPersonalVolumeScaled: bigint;
   requiredTeamVolumeUsd: string;
   requiredTeamVolumeScaled: bigint;
+  requiredLeftLegUsd: string;
+  requiredLeftLegScaled: bigint;
+  requiredRightLegUsd: string;
+  requiredRightLegScaled: bigint;
   maxSingleLegCapPct: string;
   maxSingleLegCapPctScaled: bigint;
   perLegCapUsd: string;
@@ -41,9 +49,25 @@ export interface UnilevelRankConfigRow {
   requiredSubRankLegs: number;
   milestoneBonusUsd: string;
   milestoneBonusScaled: bigint;
+  monthlySalaryUsd: string;
+  monthlySalaryScaled: bigint;
   globalPoolSharePct: string;
   rewardDescription: string | null;
   isActive: boolean;
+}
+
+export interface BinaryLegTelemetry {
+  leftLegQualifyingUsd: string;
+  leftLegQualifyingScaled: bigint;
+  rightLegQualifyingUsd: string;
+  rightLegQualifyingScaled: bigint;
+  leftTradingPoolUsd: string;
+  rightTradingPoolUsd: string;
+  leftMemberCount: number;
+  rightMemberCount: number;
+  source: 'BINARY_PLACEMENTS' | 'REFERRAL_FALLBACK';
+  binaryMatchingEnabled: false;
+  binaryMatchingUsd: '0.00000000';
 }
 
 export interface DirectLegBreakdownItem {
@@ -55,6 +79,7 @@ export interface DirectLegBreakdownItem {
   downlineSubtreeActiveUsd: string;
   rawLegVolumeUsd: string;
   rawLegVolumeScaled: bigint;
+  tradingPoolVolumeUsd: string;
   cappedLegVolumeUsd: string;
   cappedLegVolumeScaled: bigint;
   perLegCapUsd: string;
@@ -76,6 +101,8 @@ export interface RankLadderProgressItem {
   rankName: string;
   requiredPersonalVolumeUsd: string;
   requiredTeamVolumeUsd: string;
+  requiredLeftLegUsd: string;
+  requiredRightLegUsd: string;
   maxSingleLegCapPct: string;
   perLegCapUsd: string;
   requiredDirectActiveLegs: number;
@@ -83,6 +110,7 @@ export interface RankLadderProgressItem {
   requiredSubRankLevel: number | null;
   requiredSubRankLegs: number;
   milestoneBonusUsd: string;
+  monthlySalaryUsd: string;
   globalPoolSharePct: string;
   rewardDescription: string | null;
   isAchieved: boolean;
@@ -90,12 +118,15 @@ export interface RankLadderProgressItem {
   isNextTargetRank: boolean;
   meetsPersonalVolume: boolean;
   meetsTeamVolume: boolean;
+  meetsBinaryLegs: boolean;
   meetsDirectActiveLegs: boolean;
   meetsSubRankLegs: boolean;
   qualifiesNow: boolean;
   qualifiedTeamVolumeUsd: string;
   missingPersonalVolumeUsd: string;
   missingTeamVolumeUsd: string;
+  missingLeftLegUsd: string;
+  missingRightLegUsd: string;
   qualifyingSubRankDistinctLegsCount: number;
   missingSubRankLegs: number;
   progressPct: string;
@@ -158,6 +189,8 @@ export interface SingleUserRankEvaluationResult {
   directLegsCount: number;
   activeDirectLegsCount: number;
   directLegs: Omit<DirectLegBreakdownItem, 'rawLegVolumeScaled' | 'cappedLegVolumeScaled'>[];
+  binaryLegs: Omit<BinaryLegTelemetry, 'leftLegQualifyingScaled' | 'rightLegQualifyingScaled'>;
+  binaryMatchingUsd: '0.00000000';
   cascadedAncestorPromotions: CascadedAncestorPromotionSummary[];
   evaluatedAt: string;
 }
@@ -169,6 +202,7 @@ export interface UnilevelRankOverviewResponse {
     rankCode: UnilevelRankCode;
     rankName: string;
     milestoneBonusUsd: string;
+    monthlySalaryUsd: string;
     globalPoolSharePct: string;
     rewardDescription: string | null;
     promotedAt: string | null;
@@ -182,6 +216,9 @@ export interface UnilevelRankOverviewResponse {
     genesisNodeActiveUsd: string;
     activeNodesCount: number;
   };
+  binaryLegs: Omit<BinaryLegTelemetry, 'leftLegQualifyingScaled' | 'rightLegQualifyingScaled'>;
+  binaryMatchingEnabled: false;
+  binaryMatchingUsd: '0.00000000';
   teamVolumeSummary: {
     rawTeamVolumeUsd: string;
     qualifiedTeamVolumeUsd: string;
@@ -203,7 +240,7 @@ export interface UnilevelRankOverviewResponse {
 
 const RANK_NAME_BY_LEVEL: Record<number, { code: UnilevelRankCode; name: string }> = {
   0: { code: 'INITIATE_MEMBER', name: 'Initiate Member' },
-  1: { code: 'QUANTUM_ARCHITECT', name: 'Quantum Architect' },
+  1: { code: 'QUANTUM_ARCHITECT', name: 'Quantum Builder' },
   2: { code: 'APEX_STRATEGIST', name: 'Apex Strategist' },
   3: { code: 'VANGUARD_COMMANDER', name: 'Vanguard Commander' },
   4: { code: 'SOVEREIGN_MARSHAL', name: 'Sovereign Marshal' },
@@ -227,11 +264,14 @@ export async function getLeadershipRanksConfig(
     rank_name: string;
     required_personal_volume_usd: string;
     required_team_volume_usd: string;
+    required_left_leg_usd: string;
+    required_right_leg_usd: string;
     max_single_leg_cap_pct: string;
     required_direct_active_legs: number;
     required_sub_rank_code: UnilevelRankCode | null;
     required_sub_rank_legs: number;
     milestone_bonus_usd: string;
+    monthly_salary_usd: string;
     global_pool_share_pct: string;
     reward_description: string | null;
     is_active: boolean;
@@ -244,16 +284,19 @@ export async function getLeadershipRanksConfig(
       rank_name,
       ROUND(required_personal_volume_usd, 8)::text AS required_personal_volume_usd,
       ROUND(required_team_volume_usd, 8)::text AS required_team_volume_usd,
+      ROUND(COALESCE(required_left_leg_usd, 0), 8)::text AS required_left_leg_usd,
+      ROUND(COALESCE(required_right_leg_usd, 0), 8)::text AS required_right_leg_usd,
       ROUND(max_single_leg_cap_pct, 8)::text AS max_single_leg_cap_pct,
       required_direct_active_legs,
       required_sub_rank_code,
       required_sub_rank_legs,
       ROUND(milestone_bonus_usd, 8)::text AS milestone_bonus_usd,
+      ROUND(COALESCE(monthly_salary_usd, 0), 8)::text AS monthly_salary_usd,
       ROUND(global_pool_share_pct, 8)::text AS global_pool_share_pct,
       reward_description,
       is_active
     FROM unilevel_leadership_ranks
-    WHERE rank_level BETWEEN 0 AND 6
+    WHERE rank_level >= 0
     ORDER BY rank_level ASC
     `
   );
@@ -266,8 +309,11 @@ export async function getLeadershipRanksConfig(
   return res.rows.map((row) => {
     const reqPersonalScaled = parseAmountToScaledBigInt(row.required_personal_volume_usd);
     const reqTeamScaled = parseAmountToScaledBigInt(row.required_team_volume_usd);
+    const reqLeftScaled = parseAmountToScaledBigInt(row.required_left_leg_usd || '0');
+    const reqRightScaled = parseAmountToScaledBigInt(row.required_right_leg_usd || '0');
     const capPctScaled = parseAmountToScaledBigInt(row.max_single_leg_cap_pct);
     const bonusScaled = parseAmountToScaledBigInt(row.milestone_bonus_usd);
+    const salaryScaled = parseAmountToScaledBigInt(row.monthly_salary_usd || '0');
 
     const { yieldAmountStr: perLegCapUsd, yieldAmountScaled: perLegCapScaled } =
       reqTeamScaled > 0n
@@ -290,6 +336,10 @@ export async function getLeadershipRanksConfig(
       requiredPersonalVolumeScaled: reqPersonalScaled,
       requiredTeamVolumeUsd: formatScaledBigInt(reqTeamScaled),
       requiredTeamVolumeScaled: reqTeamScaled,
+      requiredLeftLegUsd: formatScaledBigInt(reqLeftScaled),
+      requiredLeftLegScaled: reqLeftScaled,
+      requiredRightLegUsd: formatScaledBigInt(reqRightScaled),
+      requiredRightLegScaled: reqRightScaled,
       maxSingleLegCapPct: formatScaledBigInt(capPctScaled),
       maxSingleLegCapPctScaled: capPctScaled,
       perLegCapUsd,
@@ -300,6 +350,8 @@ export async function getLeadershipRanksConfig(
       requiredSubRankLegs: Number(row.required_sub_rank_legs || 0),
       milestoneBonusUsd: formatScaledBigInt(bonusScaled),
       milestoneBonusScaled: bonusScaled,
+      monthlySalaryUsd: formatScaledBigInt(salaryScaled),
+      monthlySalaryScaled: salaryScaled,
       globalPoolSharePct: formatScaledBigInt(parseAmountToScaledBigInt(row.global_pool_share_pct)),
       rewardDescription: row.reward_description || null,
       isActive: Boolean(row.is_active),
@@ -437,11 +489,14 @@ export async function decomposeUserDirectLegs(
     rootPersonalActiveScaled: bigint;
     downlineSubtreeActiveScaled: bigint;
     rawLegVolumeScaled: bigint;
+    tradingPoolVolumeScaled: bigint;
     highestRankInLeg: number;
     memberCountInLeg: number;
     activeMemberCountInLeg: number;
     rankCountsInLeg: Record<number, number>;
   }> = [];
+
+  const qsPolicy = await getQualifyingStakePolicy(client);
 
   for (const directRoot of directsRes.rows) {
     if (globalVisited.has(directRoot.user_id)) {
@@ -475,35 +530,12 @@ export async function decomposeUserDirectLegs(
       frontier = nextFrontier;
     }
 
-    // Query active investment principal and achieved rank for all members in this leg
-    const membersMetricsRes = await client.query<{
-      user_id: string;
-      trading_usd: string;
-      vault_usd: string;
-      node_usd: string;
-      achieved_rank_level: number;
-    }>(
+    // Query canonical qualifying stake (Chrono Vaults™ + Genesis Core™ only) + separate Trading Pool telemetry sequentially
+    const stakeMap = await getBatchQualifyingStakeBreakdowns(client, legMemberIds, qsPolicy);
+    const ranksRes = await client.query<{ user_id: string; achieved_rank_level: number }>(
       `
       SELECT
         u.id AS user_id,
-        COALESCE(
-          (SELECT ROUND(COALESCE(SUM(utp.principal_amount), 0), 8)::text
-           FROM user_trading_positions utp
-           WHERE utp.user_id = u.id AND utp.status = 'ACTIVE'),
-          '0.00000000'
-        ) AS trading_usd,
-        COALESCE(
-          (SELECT ROUND(COALESCE(SUM(uvp.principal_amount), 0), 8)::text
-           FROM user_vault_positions uvp
-           WHERE uvp.user_id = u.id AND uvp.status = 'ACTIVE'),
-          '0.00000000'
-        ) AS vault_usd,
-        COALESCE(
-          (SELECT ROUND(COALESCE(SUM(COALESCE(n.purchase_price_usd, $2::numeric(20,8))), 0), 8)::text
-           FROM nodes n
-           WHERE n.owner_user_id = u.id AND n.status IN ('ACTIVE', 'EMITTING')),
-          '0.00000000'
-        ) AS node_usd,
         GREATEST(
           COALESCE(uur.current_rank_level, 0),
           COALESCE(
@@ -517,44 +549,43 @@ export async function decomposeUserDirectLegs(
       LEFT JOIN user_unilevel_ranks uur ON uur.user_id = u.id
       WHERE u.id = ANY($1::uuid[])
       `,
-      [legMemberIds, defaultNodePriceStr]
+      [legMemberIds]
     );
 
     let rootPersonalActiveScaled = 0n;
     let rawLegVolumeScaled = 0n;
+    let tradingPoolVolumeScaled = 0n;
     let highestRankInLeg = 0;
     let activeMemberCountInLeg = 0;
-    const rankCountsInLeg: Record<number, number> = {
-      1: 0,
-      2: 0,
-      3: 0,
-      4: 0,
-      5: 0,
-      6: 0,
-    };
+    const rankCountsInLeg: Record<number, number> = {};
 
-    for (const m of membersMetricsRes.rows) {
-      const mTrading = parseAmountToScaledBigInt(m.trading_usd || '0');
-      const mVault = parseAmountToScaledBigInt(m.vault_usd || '0');
-      const mNode = parseAmountToScaledBigInt(m.node_usd || '0');
-      const mTotalScaled = mTrading + mVault + mNode;
+    const rankByMemberId = new Map<string, number>();
+    for (const r of ranksRes.rows) {
+      rankByMemberId.set(r.user_id, Math.max(0, Number(r.achieved_rank_level || 0)));
+    }
 
-      rawLegVolumeScaled += mTotalScaled;
-      if (m.user_id === directRoot.user_id) {
-        rootPersonalActiveScaled = mTotalScaled;
+    for (const memberId of legMemberIds) {
+      const mStake = stakeMap.get(memberId);
+      const mQualifyingScaled = mStake?.qualifyingStakeScaled ?? 0n;
+      const mTradingScaled = mStake?.tradingPoolActiveScaled ?? 0n;
+
+      // STRICT v2 RULE: Leg qualifying volume excludes Quantum Alpha™ trading pool
+      rawLegVolumeScaled += mQualifyingScaled;
+      tradingPoolVolumeScaled += mTradingScaled;
+
+      if (memberId === directRoot.user_id) {
+        rootPersonalActiveScaled = mQualifyingScaled;
       }
-      if (mTotalScaled > 0n) {
+      if (mQualifyingScaled > 0n) {
         activeMemberCountInLeg++;
       }
 
-      const memberRank = Math.min(6, Math.max(0, Number(m.achieved_rank_level || 0)));
+      const memberRank = rankByMemberId.get(memberId) || 0;
       if (memberRank > highestRankInLeg) {
         highestRankInLeg = memberRank;
       }
-      for (let r = 1; r <= 6; r++) {
-        if (memberRank >= r) {
-          rankCountsInLeg[r] = (rankCountsInLeg[r] || 0) + 1;
-        }
+      for (let r = 1; r <= memberRank; r++) {
+        rankCountsInLeg[r] = (rankCountsInLeg[r] || 0) + 1;
       }
     }
 
@@ -570,6 +601,7 @@ export async function decomposeUserDirectLegs(
       rootPersonalActiveScaled,
       downlineSubtreeActiveScaled,
       rawLegVolumeScaled,
+      tradingPoolVolumeScaled,
       highestRankInLeg,
       memberCountInLeg: legMemberIds.length,
       activeMemberCountInLeg,
@@ -632,6 +664,7 @@ export async function decomposeUserDirectLegs(
       downlineSubtreeActiveUsd: formatScaledBigInt(leg.downlineSubtreeActiveScaled),
       rawLegVolumeUsd: formatScaledBigInt(leg.rawLegVolumeScaled),
       rawLegVolumeScaled: leg.rawLegVolumeScaled,
+      tradingPoolVolumeUsd: formatScaledBigInt(leg.tradingPoolVolumeScaled),
       cappedLegVolumeUsd: formatScaledBigInt(cappedScaled),
       cappedLegVolumeScaled: cappedScaled,
       perLegCapUsd: capEval.perLegCapUsd,
@@ -666,19 +699,159 @@ export async function decomposeUserDirectLegs(
 }
 
 /**
- * Internal helper that evaluates and promotes a single user inside an atomic PostgreSQL transaction
- * (`FOR UPDATE` row lock on `user_unilevel_ranks` and `users`).
- * - Initializes Rank 0 (`INITIATE_MEMBER`) if no row exists.
- * - Evaluates sequentially from `currentRankLevel + 1` up to `6` (**No Rank Skipping**).
- * - Inserts milestone payouts with `ON CONFLICT (user_id, rank_level) DO NOTHING`.
- * - Credits cash reward (`milestone_bonus_usd`) to the user's Main USDT Wallet (`SETTLED` `CREDIT` in `financial_ledger_entries` with `source_type = 'LEADERSHIP_RANK_REWARD'`).
+ * PostgreSQL advisory lock key serializing hybrid binary 2-leg rank promotion cascades.
  */
+const RANK_CASCADE_ADVISORY_LOCK_KEY = 71001004;
+
+/**
+ * Deterministic Left/Right Binary Leg Qualifying Volume aggregation (NO MATCHING COMMISSION).
+ * Traverses `binary_placements` cycle-safely and sums ONLY canonical qualifying stake
+ * (`Chrono Vaults™ + Genesis Core™` via `qualifyingStakeService.ts`; `Trading Pool` excluded).
+ * Falls back cleanly to referral legs only when a user has zero binary placement children.
+ */
+export async function computeUserBinaryLegVolumes(
+  client: DatabaseClient,
+  userId: string,
+  fallbackDirectLegs?: DirectLegBreakdownItem[]
+): Promise<BinaryLegTelemetry> {
+  const qsPolicy = await getQualifyingStakePolicy(client);
+
+  const directChildrenRes = await client.query<{ user_id: string; side: string }>(
+    `
+    SELECT user_id, UPPER(side) AS side
+    FROM binary_placements
+    WHERE parent_user_id = $1
+      AND UPPER(side) IN ('LEFT', 'RIGHT')
+    `,
+    [userId]
+  );
+
+  if (directChildrenRes.rows.length === 0) {
+    const legs = fallbackDirectLegs || [];
+    let leftScaled = 0n;
+    let rightScaled = 0n;
+    let leftTrading = 0n;
+    let rightTrading = 0n;
+    let leftMembers = 0;
+    let rightMembers = 0;
+
+    legs.forEach((leg, idx) => {
+      const tradingScaled = parseAmountToScaledBigInt(leg.tradingPoolVolumeUsd || '0');
+      if (idx === 0) {
+        leftScaled += leg.rawLegVolumeScaled;
+        leftTrading += tradingScaled;
+        leftMembers += leg.memberCountInLeg;
+      } else {
+        rightScaled += leg.rawLegVolumeScaled;
+        rightTrading += tradingScaled;
+        rightMembers += leg.memberCountInLeg;
+      }
+    });
+
+    return {
+      leftLegQualifyingUsd: formatScaledBigInt(leftScaled),
+      leftLegQualifyingScaled: leftScaled,
+      rightLegQualifyingUsd: formatScaledBigInt(rightScaled),
+      rightLegQualifyingScaled: rightScaled,
+      leftTradingPoolUsd: formatScaledBigInt(leftTrading),
+      rightTradingPoolUsd: formatScaledBigInt(rightTrading),
+      leftMemberCount: leftMembers,
+      rightMemberCount: rightMembers,
+      source: 'REFERRAL_FALLBACK',
+      binaryMatchingEnabled: false,
+      binaryMatchingUsd: '0.00000000',
+    };
+  }
+
+  const collectSideMembers = async (roots: string[]): Promise<string[]> => {
+    const visited = new Set<string>([userId]);
+    const members: string[] = [];
+    let frontier: string[] = [];
+    for (const r of roots) {
+      if (!visited.has(r)) {
+        visited.add(r);
+        members.push(r);
+        frontier.push(r);
+      }
+    }
+    while (frontier.length > 0) {
+      const nextRes = await client.query<{ user_id: string }>(
+        `SELECT user_id FROM binary_placements WHERE parent_user_id = ANY($1::uuid[])`,
+        [frontier]
+      );
+      const nextFrontier: string[] = [];
+      for (const row of nextRes.rows) {
+        if (!visited.has(row.user_id)) {
+          visited.add(row.user_id);
+          members.push(row.user_id);
+          nextFrontier.push(row.user_id);
+        }
+      }
+      frontier = nextFrontier;
+    }
+    return members;
+  };
+
+  const leftRoots = directChildrenRes.rows.filter((r) => r.side === 'LEFT').map((r) => r.user_id);
+  const rightRoots = directChildrenRes.rows.filter((r) => r.side === 'RIGHT').map((r) => r.user_id);
+
+  const leftMembers = await collectSideMembers(leftRoots);
+  const rightMembers = await collectSideMembers(rightRoots);
+  const allMembers = Array.from(new Set([...leftMembers, ...rightMembers]));
+  const stakeMap = await getBatchQualifyingStakeBreakdowns(client, allMembers, qsPolicy);
+
+  let leftScaled = 0n;
+  let leftTrading = 0n;
+  for (const id of leftMembers) {
+    const s = stakeMap.get(id);
+    leftScaled += s?.qualifyingStakeScaled ?? 0n;
+    leftTrading += s?.tradingPoolActiveScaled ?? 0n;
+  }
+
+  let rightScaled = 0n;
+  let rightTrading = 0n;
+  for (const id of rightMembers) {
+    const s = stakeMap.get(id);
+    rightScaled += s?.qualifyingStakeScaled ?? 0n;
+    rightTrading += s?.tradingPoolActiveScaled ?? 0n;
+  }
+
+  return {
+    leftLegQualifyingUsd: formatScaledBigInt(leftScaled),
+    leftLegQualifyingScaled: leftScaled,
+    rightLegQualifyingUsd: formatScaledBigInt(rightScaled),
+    rightLegQualifyingScaled: rightScaled,
+    leftTradingPoolUsd: formatScaledBigInt(leftTrading),
+    rightTradingPoolUsd: formatScaledBigInt(rightTrading),
+    leftMemberCount: leftMembers.length,
+    rightMemberCount: rightMembers.length,
+    source: 'BINARY_PLACEMENTS',
+    binaryMatchingEnabled: false,
+    binaryMatchingUsd: '0.00000000',
+  };
+}
+
+/**
+ * Credits cash reward (`milestone_bonus_usd`) to the user's Main USDT Wallet (`SETTLED` `CREDIT` in `financial_ledger_entries` with `source_type = 'LEADERSHIP_RANK_REWARD'`).
+ */
+export async function evaluateAndPromoteSingleUserInTx(
+  trx: DatabaseClient,
+  userId: string
+): Promise<SingleUserRankEvaluationResult> {
+  return runEvaluateAndPromoteSingleUser(trx, userId);
+}
+
 async function evaluateAndPromoteSingleUserInternal(
   userId: string
 ): Promise<SingleUserRankEvaluationResult> {
   const db = await getDb();
+  return db.transaction(async (trx) => runEvaluateAndPromoteSingleUser(trx, userId));
+}
 
-  return db.transaction(async (trx) => {
+async function runEvaluateAndPromoteSingleUser(
+  trx: DatabaseClient,
+  userId: string
+): Promise<SingleUserRankEvaluationResult> {
     // 1. Verify user exists and lock user rank state
     const userCheck = await trx.query<{ id: string }>(
       `SELECT id FROM users WHERE id = $1`,
@@ -732,15 +905,17 @@ async function evaluateAndPromoteSingleUserInternal(
     const previousRankCode =
       (rankRowRes.rows[0]?.current_rank_code as UnilevelRankCode) || 'INITIATE_MEMBER';
 
-    // 2. Load 7-stage rank definitions (0..6) and user's personal active investment + direct leg decomposition sequentially on trx client
+    // 2. Load dynamic rank definitions (0+), personal qualifying stake, direct leg decomposition, and binary 2-leg qualifying volumes sequentially on trx client
     const rankConfigs = await getLeadershipRanksConfig(trx);
     const personalBreakdown = await getUserActiveInvestmentBreakdownUsd(trx, userId);
+    const firstActiveVolRank = rankConfigs.find((r) => r.isActive && r.requiredTeamVolumeScaled > 0n);
     const initialLegDecomp = await decomposeUserDirectLegs(
       trx,
       userId,
-      '25000.00000000',
-      '40.00000000'
+      firstActiveVolRank?.requiredTeamVolumeUsd || '0.00000000',
+      firstActiveVolRank?.maxSingleLegCapPct || '40.00000000'
     );
+    const binaryLegs = await computeUserBinaryLegVolumes(trx, userId, initialLegDecomp.directLegs);
 
     const rankByLevel = new Map<number, UnilevelRankConfigRow>();
     for (const r of rankConfigs) {
@@ -752,31 +927,52 @@ async function evaluateAndPromoteSingleUserInternal(
     const newlyPromotedRanks: PromotedRankMilestoneSummary[] = [];
     let totalBonusCreditedScaled = 0n;
 
-    // 2b. Check Master Ecosystem Feature Switch: 7-Stage Leadership Rank Engine
+    // 2b. Check Master Ecosystem Feature Switch: Leadership Rank Engine
     const rankEngineEnabled = await isFeatureSwitchEnabled('leadership_rank_engine_enabled', trx);
 
-    // 3. Sequential Rank Evaluation from currentRankLevel + 1 up to 6 (STRICT NO RANK SKIPPING)
+    // 3. Sequential Rank Evaluation from currentRankLevel + 1 up to dynamic maxRankLevel (STRICT NO RANK SKIPPING)
     // If leadership_rank_engine_enabled is OFF, skip awarding new promotions/milestones while preserving telemetry.
-    for (let targetLevel = currentRankLevel + 1; rankEngineEnabled && targetLevel <= 6; targetLevel++) {
+    const maxRankLevel = rankConfigs.reduce(
+      (max, r) => (r.isActive && r.rankLevel > max ? r.rankLevel : max),
+      0
+    );
+    for (let targetLevel = currentRankLevel + 1; rankEngineEnabled && targetLevel <= maxRankLevel; targetLevel++) {
       const targetRank = rankByLevel.get(targetLevel);
       if (!targetRank || !targetRank.isActive) {
         break; // Stop immediately if rank is inactive or missing
       }
 
-      // Check A: Personal Active Investment requirement
+      // Check A: Personal Qualifying Stake requirement (Chrono Vaults™ + Genesis Core™ only)
       const meetsPersonalVolume =
         personalBreakdown.totalActiveScaled >= targetRank.requiredPersonalVolumeScaled;
 
-      // Check B: 40% Anti-Single-Leg Capped Team Volume requirement (Volume Ranks 1..3)
+      // Check B: Hybrid Binary 2-Leg requirement (NO matching commission) when left/right targets are configured
+      const usesBinaryLegs =
+        targetRank.requiredLeftLegScaled > 0n || targetRank.requiredRightLegScaled > 0n;
+      const meetsBinaryLegs = usesBinaryLegs
+        ? binaryLegs.leftLegQualifyingScaled >= targetRank.requiredLeftLegScaled &&
+          binaryLegs.rightLegQualifyingScaled >= targetRank.requiredRightLegScaled
+        : true;
+
+      // Check C: Legacy Anti-Single-Leg Capped Team Volume requirement (only when binary 2-leg targets are 0)
       const capEvalForTarget = computeCappedTeamVolumeForRank(
         initialLegDecomp.directLegs,
         targetRank.requiredTeamVolumeUsd,
         targetRank.maxSingleLegCapPct
       );
-      const meetsTeamVolume =
-        targetRank.requiredTeamVolumeScaled > 0n ? capEvalForTarget.meetsTeamVolume : true;
+      const meetsTeamVolume = usesBinaryLegs
+        ? meetsBinaryLegs
+        : targetRank.requiredTeamVolumeScaled > 0n
+        ? capEvalForTarget.meetsTeamVolume
+        : true;
 
-      // Check C: Leadership Sub-Rank in 3 Distinct Direct Legs (Leadership Ranks 4..6)
+      // Check D: Direct Active Legs requirement (strictly enforced whenever > 0)
+      const meetsDirectActiveLegs =
+        targetRank.requiredDirectActiveLegs > 0
+          ? initialLegDecomp.activeDirectLegsCount >= targetRank.requiredDirectActiveLegs
+          : true;
+
+      // Check E: Leadership Sub-Rank in Distinct Direct Legs (if configured)
       let qualifyingSubRankLegsCount = 0;
       let meetsSubRankLegs = true;
       if (targetRank.requiredSubRankLevel !== null && targetRank.requiredSubRankLegs > 0) {
@@ -788,7 +984,12 @@ async function evaluateAndPromoteSingleUserInternal(
         meetsSubRankLegs = qualifyingSubRankLegsCount >= targetRank.requiredSubRankLegs;
       }
 
-      const qualifiesForTarget = meetsPersonalVolume && meetsTeamVolume && meetsSubRankLegs;
+      const qualifiesForTarget =
+        meetsPersonalVolume &&
+        meetsBinaryLegs &&
+        meetsTeamVolume &&
+        meetsDirectActiveLegs &&
+        meetsSubRankLegs;
 
       // STRICT NO RANK SKIPPING: If Rank k fails, stop immediately and do NOT evaluate k + 1
       if (!qualifiesForTarget) {
@@ -797,10 +998,15 @@ async function evaluateAndPromoteSingleUserInternal(
 
       // Rank k qualifies! Insert into unilevel_rank_milestone_payouts with ON CONFLICT (user_id, rank_level) DO NOTHING
       const milestonePayoutId = uuidv4();
-      const qualifiedVolToRecordStr =
-        targetRank.requiredTeamVolumeScaled > 0n
-          ? capEvalForTarget.totalQualifyingVolumeUsd
-          : initialLegDecomp.rawTeamVolumeUsd;
+      const balancedPairScaled =
+        binaryLegs.leftLegQualifyingScaled < binaryLegs.rightLegQualifyingScaled
+          ? binaryLegs.leftLegQualifyingScaled
+          : binaryLegs.rightLegQualifyingScaled;
+      const qualifiedVolToRecordStr = usesBinaryLegs
+        ? formatScaledBigInt(balancedPairScaled * 2n)
+        : targetRank.requiredTeamVolumeScaled > 0n
+        ? capEvalForTarget.totalQualifyingVolumeUsd
+        : initialLegDecomp.rawTeamVolumeUsd;
 
       const milestoneIns = await trx.query<{ id: string }>(
         `
@@ -980,14 +1186,18 @@ async function evaluateAndPromoteSingleUserInternal(
       currentRankCode = targetRank.rankCode;
     }
 
-    // 4. Determine reference volume rank for displaying & storing qualified_team_volume_usd:
-    // - If currentRankLevel === 0: use Rank 1 ($25,000 target, $10,000 per-leg cap)
-    // - If currentRankLevel in 1..3: use currentRankLevel ($25k, $100k, or $350k target)
-    // - If currentRankLevel >= 4: use Rank 3 ($350,000 target, $140,000 per-leg cap)
-    const referenceVolumeRankLevel =
-      currentRankLevel === 0 ? 1 : currentRankLevel <= 3 ? currentRankLevel : 3;
-    const referenceVolumeRank = rankByLevel.get(referenceVolumeRankLevel);
-    const refTeamVolStr = referenceVolumeRank?.requiredTeamVolumeUsd || '25000.00000000';
+    // 4. Determine reference volume rank dynamically from active volume-based ranks:
+    const activeVolumeRanks = rankConfigs.filter((r) => r.isActive && r.requiredTeamVolumeScaled > 0n);
+    const highestVolumeRank = activeVolumeRanks[activeVolumeRanks.length - 1];
+    const firstVolumeRank = activeVolumeRanks[0];
+    const currentRankCfg = currentRankLevel > 0 ? rankByLevel.get(currentRankLevel) : undefined;
+    const referenceVolumeRank =
+      currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n
+        ? currentRankCfg
+        : currentRankLevel === 0
+        ? firstVolumeRank
+        : highestVolumeRank;
+    const refTeamVolStr = referenceVolumeRank?.requiredTeamVolumeUsd || '0.00000000';
     const refCapPctStr = referenceVolumeRank?.maxSingleLegCapPct || '40.00000000';
 
     const finalLegDecomp = await decomposeUserDirectLegs(
@@ -1046,16 +1256,27 @@ async function evaluateAndPromoteSingleUserInternal(
       strongestLegVolumeUsd: finalLegDecomp.strongestLegVolumeUsd,
       otherLegsVolumeUsd: finalLegDecomp.otherLegsVolumeUsd,
       perLegCapUsd: finalLegDecomp.perLegCapUsd,
-      referenceVolumeRankLevel,
+      referenceVolumeRankLevel: referenceVolumeRank?.rankLevel ?? 0,
       directLegsCount: finalLegDecomp.directLegsCount,
       activeDirectLegsCount: finalLegDecomp.activeDirectLegsCount,
       directLegs: finalLegDecomp.directLegs.map(
         ({ rawLegVolumeScaled: _r, cappedLegVolumeScaled: _c, ...rest }) => rest
       ),
+      binaryLegs: {
+        leftLegQualifyingUsd: binaryLegs.leftLegQualifyingUsd,
+        rightLegQualifyingUsd: binaryLegs.rightLegQualifyingUsd,
+        leftTradingPoolUsd: binaryLegs.leftTradingPoolUsd,
+        rightTradingPoolUsd: binaryLegs.rightTradingPoolUsd,
+        leftMemberCount: binaryLegs.leftMemberCount,
+        rightMemberCount: binaryLegs.rightMemberCount,
+        source: binaryLegs.source,
+        binaryMatchingEnabled: false,
+        binaryMatchingUsd: '0.00000000',
+      },
+      binaryMatchingUsd: '0.00000000',
       cascadedAncestorPromotions: [],
       evaluatedAt: new Date().toISOString(),
     };
-  });
 }
 
 /**
@@ -1115,45 +1336,58 @@ export async function evaluateAndPromoteUserAndAncestors(userId: string): Promis
   userEvaluation: SingleUserRankEvaluationResult;
   ancestorEvaluations: SingleUserRankEvaluationResult[];
 }> {
-  const db = await getDb();
-  const userEvaluation = await evaluateAndPromoteSingleUserInternal(userId);
-  const ancestorEvaluations: SingleUserRankEvaluationResult[] = [];
+  const { acquired, result } = await withDistributedAdvisoryLock(
+    RANK_CASCADE_ADVISORY_LOCK_KEY,
+    async () => {
+      const db = await getDb();
+      const userEvaluation = await evaluateAndPromoteSingleUserInternal(userId);
+      const ancestorEvaluations: SingleUserRankEvaluationResult[] = [];
 
-  const visited = new Set<string>([userId]);
-  let currentChildId = userId;
+      const visited = new Set<string>([userId]);
+      let currentChildId = userId;
 
-  while (true) {
-    const refRes = await db.query<{ sponsor_user_id: string | null }>(
-      `SELECT sponsor_user_id FROM user_referrals WHERE user_id = $1 LIMIT 1`,
-      [currentChildId]
-    );
-    const sponsorId = refRes.rows[0]?.sponsor_user_id || null;
-    if (!sponsorId || visited.has(sponsorId)) {
-      break;
-    }
-    visited.add(sponsorId);
-    currentChildId = sponsorId;
+      while (true) {
+        const refRes = await db.query<{ sponsor_user_id: string | null }>(
+          `SELECT sponsor_user_id FROM user_referrals WHERE user_id = $1 LIMIT 1`,
+          [currentChildId]
+        );
+        const sponsorId = refRes.rows[0]?.sponsor_user_id || null;
+        if (!sponsorId || visited.has(sponsorId)) {
+          break;
+        }
+        visited.add(sponsorId);
+        currentChildId = sponsorId;
 
-    const ancestorEval = await evaluateAndPromoteSingleUserInternal(sponsorId);
-    ancestorEvaluations.push(ancestorEval);
+        const ancestorEval = await evaluateAndPromoteSingleUserInternal(sponsorId);
+        ancestorEvaluations.push(ancestorEval);
 
-    if (ancestorEval.promoted) {
-      userEvaluation.cascadedAncestorPromotions.push({
-        ancestorUserId: sponsorId,
-        previousRankLevel: ancestorEval.previousRankLevel,
-        previousRankCode: ancestorEval.previousRankCode,
-        newRankLevel: ancestorEval.currentRankLevel,
-        newRankCode: ancestorEval.currentRankCode,
-        newlyPromotedRanks: ancestorEval.newlyPromotedRanks,
-        totalBonusCreditedUsd: ancestorEval.totalBonusCreditedUsd,
-      });
-    }
+        if (ancestorEval.promoted) {
+          userEvaluation.cascadedAncestorPromotions.push({
+            ancestorUserId: sponsorId,
+            previousRankLevel: ancestorEval.previousRankLevel,
+            previousRankCode: ancestorEval.previousRankCode,
+            newRankLevel: ancestorEval.currentRankLevel,
+            newRankCode: ancestorEval.currentRankCode,
+            newlyPromotedRanks: ancestorEval.newlyPromotedRanks,
+            totalBonusCreditedUsd: ancestorEval.totalBonusCreditedUsd,
+          });
+        }
+      }
+
+      return {
+        userEvaluation,
+        ancestorEvaluations,
+      };
+    },
+    { waitTimeoutMs: 12000 }
+  );
+
+  if (!acquired || !result) {
+    const userEvaluation = await evaluateAndPromoteSingleUserInternal(userId);
+    return { userEvaluation, ancestorEvaluations: [] };
   }
 
-  return {
-    userEvaluation,
-    ancestorEvaluations,
-  };
+  return result;
 }
 
 /**
@@ -1310,40 +1544,39 @@ export async function getUserUnilevelRankOverview(
   }
 
   const currentRankCfg = rankByLevel.get(currentRankLevel) || rankConfigs[0];
-  const nextRankLevel = currentRankLevel < 6 ? currentRankLevel + 1 : null;
+  const maxActiveRankLevel = rankConfigs.reduce(
+    (max, r) => (r.isActive && r.rankLevel > max ? r.rankLevel : max),
+    0
+  );
+  const nextRankLevel =
+    currentRankLevel < maxActiveRankLevel ? currentRankLevel + 1 : null;
   const nextRankCfg = nextRankLevel !== null ? rankByLevel.get(nextRankLevel) || null : null;
 
-  // For the per-direct-leg radial gauge breakdown:
-  // If the next target rank has a team volume target (e.g. Rank 1 $25k, Rank 2 $100k, Rank 3 $350k),
-  // use that next rank's volume target; otherwise if current rank is 1..3, use current rank's target, or Rank 3 ($350k) for Ranks 4..6.
   const activeVolumeRankForGauge =
     nextRankCfg && nextRankCfg.requiredTeamVolumeScaled > 0n
       ? nextRankCfg
       : currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n
       ? currentRankCfg
-      : rankByLevel.get(3) || rankByLevel.get(1)!;
+      : rankConfigs.find((r) => r.isActive && r.requiredTeamVolumeScaled > 0n) || rankConfigs[0];
 
   const currentOrFirstVolumeRank =
-    currentRankLevel === 0
-      ? rankByLevel.get(1)!
-      : currentRankLevel <= 3
-      ? rankByLevel.get(currentRankLevel)!
-      : rankByLevel.get(3)!;
+    currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n
+      ? currentRankCfg
+      : rankConfigs.find((r) => r.isActive && r.requiredTeamVolumeScaled > 0n) || rankConfigs[0];
 
-  const [gaugeLegDecomp, currentVolLegDecomp] = await Promise.all([
-    decomposeUserDirectLegs(
-      db,
-      userId,
-      activeVolumeRankForGauge.requiredTeamVolumeUsd,
-      activeVolumeRankForGauge.maxSingleLegCapPct
-    ),
-    decomposeUserDirectLegs(
-      db,
-      userId,
-      currentOrFirstVolumeRank.requiredTeamVolumeUsd,
-      currentOrFirstVolumeRank.maxSingleLegCapPct
-    ),
-  ]);
+  const gaugeLegDecomp = await decomposeUserDirectLegs(
+    db,
+    userId,
+    activeVolumeRankForGauge.requiredTeamVolumeUsd,
+    activeVolumeRankForGauge.maxSingleLegCapPct
+  );
+  const currentVolLegDecomp = await decomposeUserDirectLegs(
+    db,
+    userId,
+    currentOrFirstVolumeRank.requiredTeamVolumeUsd,
+    currentOrFirstVolumeRank.maxSingleLegCapPct
+  );
+  const binaryLegs = await computeUserBinaryLegVolumes(db, userId, gaugeLegDecomp.directLegs);
 
   const milestoneByLevel = new Map<
     number,
@@ -1408,7 +1641,9 @@ export async function getUserUnilevelRankOverview(
       cfg.requiredTeamVolumeScaled > 0n ? capEval.meetsTeamVolume : true;
 
     const meetsDirectActiveLegs =
-      gaugeLegDecomp.activeDirectLegsCount >= cfg.requiredDirectActiveLegs;
+      cfg.requiredDirectActiveLegs > 0
+        ? gaugeLegDecomp.activeDirectLegsCount >= cfg.requiredDirectActiveLegs
+        : true;
 
     let qualifyingSubRankDistinctLegsCount = 0;
     let meetsSubRankLegs = true;
@@ -1427,13 +1662,47 @@ export async function getUserUnilevelRankOverview(
           : 0;
     }
 
+    const usesBinaryLegs =
+      cfg.requiredLeftLegScaled > 0n || cfg.requiredRightLegScaled > 0n;
+    const meetsBinaryLegs = usesBinaryLegs
+      ? binaryLegs.leftLegQualifyingScaled >= cfg.requiredLeftLegScaled &&
+        binaryLegs.rightLegQualifyingScaled >= cfg.requiredRightLegScaled
+      : true;
+    const missingLeftScaled =
+      cfg.requiredLeftLegScaled > binaryLegs.leftLegQualifyingScaled
+        ? cfg.requiredLeftLegScaled - binaryLegs.leftLegQualifyingScaled
+        : 0n;
+    const missingRightScaled =
+      cfg.requiredRightLegScaled > binaryLegs.rightLegQualifyingScaled
+        ? cfg.requiredRightLegScaled - binaryLegs.rightLegQualifyingScaled
+        : 0n;
+
     const qualifiesNow =
-      cfg.isActive && meetsPersonalVolume && meetsTeamVolume && meetsSubRankLegs;
+      cfg.isActive &&
+      meetsPersonalVolume &&
+      meetsBinaryLegs &&
+      (usesBinaryLegs ? true : meetsTeamVolume) &&
+      meetsDirectActiveLegs &&
+      meetsSubRankLegs;
 
     // Progress percentage calculation
     let progressPct = isAchieved ? '100.0000' : '0.0000';
     if (!isAchieved) {
-      if (cfg.requiredTeamVolumeScaled > 0n) {
+      if (usesBinaryLegs) {
+        const leftRatio =
+          cfg.requiredLeftLegScaled > 0n
+            ? Math.min(1, Number(binaryLegs.leftLegQualifyingScaled) / Number(cfg.requiredLeftLegScaled))
+            : 1;
+        const rightRatio =
+          cfg.requiredRightLegScaled > 0n
+            ? Math.min(1, Number(binaryLegs.rightLegQualifyingScaled) / Number(cfg.requiredRightLegScaled))
+            : 1;
+        const persRatio =
+          cfg.requiredPersonalVolumeScaled > 0n
+            ? Math.min(1, Number(personalBreakdown.totalActiveScaled) / Number(cfg.requiredPersonalVolumeScaled))
+            : 1;
+        progressPct = ((leftRatio * 0.4 + rightRatio * 0.4 + persRatio * 0.2) * 100).toFixed(4);
+      } else if (cfg.requiredTeamVolumeScaled > 0n) {
         const volRatio = Math.min(
           1,
           Number(capEval.totalQualifyingVolumeScaled) / Number(cfg.requiredTeamVolumeScaled)
@@ -1473,6 +1742,8 @@ export async function getUserUnilevelRankOverview(
       rankName: cfg.rankName,
       requiredPersonalVolumeUsd: cfg.requiredPersonalVolumeUsd,
       requiredTeamVolumeUsd: cfg.requiredTeamVolumeUsd,
+      requiredLeftLegUsd: cfg.requiredLeftLegUsd,
+      requiredRightLegUsd: cfg.requiredRightLegUsd,
       maxSingleLegCapPct: cfg.maxSingleLegCapPct,
       perLegCapUsd: cfg.perLegCapUsd,
       requiredDirectActiveLegs: cfg.requiredDirectActiveLegs,
@@ -1480,19 +1751,29 @@ export async function getUserUnilevelRankOverview(
       requiredSubRankLevel: cfg.requiredSubRankLevel,
       requiredSubRankLegs: cfg.requiredSubRankLegs,
       milestoneBonusUsd: cfg.milestoneBonusUsd,
+      monthlySalaryUsd: cfg.monthlySalaryUsd,
       globalPoolSharePct: cfg.globalPoolSharePct,
       rewardDescription: cfg.rewardDescription,
       isAchieved,
       isCurrentRank,
       isNextTargetRank,
       meetsPersonalVolume,
-      meetsTeamVolume,
+      meetsTeamVolume: usesBinaryLegs ? meetsBinaryLegs : meetsTeamVolume,
+      meetsBinaryLegs,
       meetsDirectActiveLegs,
       meetsSubRankLegs,
       qualifiesNow,
-      qualifiedTeamVolumeUsd: capEval.totalQualifyingVolumeUsd,
+      qualifiedTeamVolumeUsd: usesBinaryLegs
+        ? formatScaledBigInt(
+            (binaryLegs.leftLegQualifyingScaled < binaryLegs.rightLegQualifyingScaled
+              ? binaryLegs.leftLegQualifyingScaled
+              : binaryLegs.rightLegQualifyingScaled) * 2n
+          )
+        : capEval.totalQualifyingVolumeUsd,
       missingPersonalVolumeUsd: formatScaledBigInt(missingPersonalScaled),
       missingTeamVolumeUsd: capEval.missingTeamVolumeUsd,
+      missingLeftLegUsd: formatScaledBigInt(missingLeftScaled),
+      missingRightLegUsd: formatScaledBigInt(missingRightScaled),
       qualifyingSubRankDistinctLegsCount,
       missingSubRankLegs,
       progressPct,
@@ -1514,6 +1795,7 @@ export async function getUserUnilevelRankOverview(
       rankCode: currentRankCfg.rankCode,
       rankName: currentRankCfg.rankName,
       milestoneBonusUsd: currentRankCfg.milestoneBonusUsd,
+      monthlySalaryUsd: currentRankCfg.monthlySalaryUsd,
       globalPoolSharePct: currentRankCfg.globalPoolSharePct,
       rewardDescription: currentRankCfg.rewardDescription,
       promotedAt: userRankRes.rows[0]?.promoted_at
@@ -1531,6 +1813,19 @@ export async function getUserUnilevelRankOverview(
       genesisNodeActiveUsd: personalBreakdown.genesisNodeActiveUsd,
       activeNodesCount: personalBreakdown.activeNodesCount,
     },
+    binaryLegs: {
+      leftLegQualifyingUsd: binaryLegs.leftLegQualifyingUsd,
+      rightLegQualifyingUsd: binaryLegs.rightLegQualifyingUsd,
+      leftTradingPoolUsd: binaryLegs.leftTradingPoolUsd,
+      rightTradingPoolUsd: binaryLegs.rightTradingPoolUsd,
+      leftMemberCount: binaryLegs.leftMemberCount,
+      rightMemberCount: binaryLegs.rightMemberCount,
+      source: binaryLegs.source,
+      binaryMatchingEnabled: false,
+      binaryMatchingUsd: '0.00000000',
+    },
+    binaryMatchingEnabled: false,
+    binaryMatchingUsd: '0.00000000',
     teamVolumeSummary: {
       rawTeamVolumeUsd: gaugeLegDecomp.rawTeamVolumeUsd,
       qualifiedTeamVolumeUsd: currentVolLegDecomp.qualifiedTeamVolumeUsd,

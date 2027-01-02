@@ -104,6 +104,8 @@ export interface UnilevelGenerationConfig {
   requiredDirectActiveReferrals: number;
   requiredPersonalActiveUsd: string;
   isActive: boolean;
+  configVersion: number;
+  effectiveFrom: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -115,14 +117,19 @@ export interface UnilevelLeadershipRankConfig {
   rankName: string;
   requiredPersonalVolumeUsd: string;
   requiredTeamVolumeUsd: string;
+  requiredLeftLegUsd: string;
+  requiredRightLegUsd: string;
   maxSingleLegCapPct: string;
   requiredDirectActiveLegs: number;
   requiredSubRankCode: string | null;
   requiredSubRankLegs: number;
   milestoneBonusUsd: string;
+  monthlySalaryUsd: string;
   globalPoolSharePct: string;
   rewardDescription: string | null;
   isActive: boolean;
+  configVersion: number;
+  effectiveFrom: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -231,6 +238,47 @@ export async function recordSecurityAuditLog(
   };
 }
 
+export type MarketingPlanSnapshotConfigType =
+  | 'GENERATION_CONFIG'
+  | 'LEADERSHIP_RANK'
+  | 'ECONOMIC_PARAM';
+
+export async function recordMarketingPlanConfigSnapshot(
+  client: DatabaseClient,
+  params: {
+    configType: MarketingPlanSnapshotConfigType;
+    configVersion: number;
+    effectiveFrom: string | Date;
+    payload: Record<string, any>;
+    changedByUserId?: string | null;
+  }
+): Promise<void> {
+  const effectiveIso =
+    params.effectiveFrom instanceof Date
+      ? params.effectiveFrom.toISOString()
+      : new Date(params.effectiveFrom).toISOString();
+
+  await client.query(
+    `
+    INSERT INTO marketing_plan_config_snapshots (
+      config_type,
+      config_version,
+      effective_from,
+      payload,
+      changed_by_user_id,
+      created_at
+    ) VALUES ($1, $2, $3::timestamptz, $4::jsonb, $5, NOW())
+    `,
+    [
+      params.configType,
+      Math.max(1, Math.trunc(Number(params.configVersion) || 1)),
+      effectiveIso,
+      JSON.stringify(params.payload || {}),
+      params.changedByUserId || null,
+    ]
+  );
+}
+
 // ============================================================================
 // Row Mappers
 // ============================================================================
@@ -272,6 +320,8 @@ function mapUnilevelGenerationRow(r: any): UnilevelGenerationConfig {
     requiredDirectActiveReferrals: Number(r.required_direct_active_referrals),
     requiredPersonalActiveUsd: formatNumeric8(r.required_personal_active_usd),
     isActive: Boolean(r.is_active),
+    configVersion: Number(r.config_version ?? 1),
+    effectiveFrom: r.effective_from ? new Date(r.effective_from).toISOString() : new Date(r.updated_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString(),
   };
@@ -285,14 +335,19 @@ function mapLeadershipRankRow(r: any): UnilevelLeadershipRankConfig {
     rankName: r.rank_name,
     requiredPersonalVolumeUsd: formatNumeric8(r.required_personal_volume_usd),
     requiredTeamVolumeUsd: formatNumeric8(r.required_team_volume_usd),
+    requiredLeftLegUsd: formatNumeric8(r.required_left_leg_usd ?? 0),
+    requiredRightLegUsd: formatNumeric8(r.required_right_leg_usd ?? 0),
     maxSingleLegCapPct: formatNumeric8(r.max_single_leg_cap_pct),
     requiredDirectActiveLegs: Number(r.required_direct_active_legs),
     requiredSubRankCode: r.required_sub_rank_code || null,
     requiredSubRankLegs: Number(r.required_sub_rank_legs || 0),
     milestoneBonusUsd: formatNumeric8(r.milestone_bonus_usd),
+    monthlySalaryUsd: formatNumeric8(r.monthly_salary_usd ?? 0),
     globalPoolSharePct: formatNumeric8(r.global_pool_share_pct),
     rewardDescription: r.reward_description || null,
     isActive: Boolean(r.is_active),
+    configVersion: Number(r.config_version ?? 1),
+    effectiveFrom: r.effective_from ? new Date(r.effective_from).toISOString() : new Date(r.updated_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString(),
   };
@@ -630,7 +685,7 @@ export async function getEcosystemMasterConfig(
   const genesisCoreEconomics: GenesisCoreEconomicsSnapshot = {
     genesisNodeCap: parseNumericEconomicVal(econMap.get('GENESIS_NODE_CAP'), 10000),
     nodeBasePriceUsd: parseNumericEconomicVal(econMap.get('NODE_BASE_PRICE_USD'), 1000),
-    nodeDailyEmissionPhivo: parseNumericEconomicVal(econMap.get('NODE_REWARD_RATE_PER_EPOCH'), 15),
+    nodeDailyEmissionPhivo: parseNumericEconomicVal(econMap.get('NODE_REWARD_RATE_PER_EPOCH'), 0),
     phivoReferencePriceUsd: parseNumericEconomicVal(econMap.get('INTERNAL_COIN_PRICE_USDT'), 0.1),
     swapEnabled: featureSwitchesMap.phivo_instant_swap_enabled,
   };
@@ -961,6 +1016,7 @@ export async function updateUnilevelGenerationConfig(
     minPersonalActiveUsd?: number | string;
     minDirectActiveReferrals?: number;
     isActive?: boolean;
+    effectiveFrom?: string;
     adminUserId?: string | null;
     traceId?: string;
   },
@@ -975,7 +1031,7 @@ export async function updateUnilevelGenerationConfig(
 
   return db.transaction(async (trx) => {
     const existingRes = await trx.query(
-      `SELECT * FROM unilevel_generation_configs WHERE generation_level = $1`,
+      `SELECT * FROM unilevel_generation_configs WHERE generation_level = $1 FOR UPDATE`,
       [level]
     );
     if (existingRes.rowCount === 0) {
@@ -994,6 +1050,10 @@ export async function updateUnilevelGenerationConfig(
         ? Number(params.minDirectActiveReferrals)
         : before.requiredDirectActiveReferrals;
     const nextIsActive = params.isActive !== undefined ? Boolean(params.isActive) : before.isActive;
+    const nextEffectiveFrom = params.effectiveFrom ? new Date(params.effectiveFrom).toISOString() : null;
+    if (nextEffectiveFrom && Number.isNaN(new Date(nextEffectiveFrom).getTime())) {
+      throw new Error('INVALID_EFFECTIVE_FROM: effectiveFrom must be a valid ISO timestamp.');
+    }
 
     if (Number(nextCommissionPct) < 0 || Number(nextCommissionPct) > 100) {
       throw new Error('INVALID_COMMISSION_PCT: commissionPct must be between 0 and 100.');
@@ -1030,14 +1090,28 @@ export async function updateUnilevelGenerationConfig(
         required_personal_active_usd = $2::numeric(20,8),
         required_direct_active_referrals = $3,
         is_active = $4,
+        config_version = COALESCE(config_version, 1) + 1,
+        effective_from = COALESCE($6::timestamptz, NOW()),
         updated_at = CURRENT_TIMESTAMP
       WHERE generation_level = $5
       RETURNING *
       `,
-      [nextCommissionPct, nextMinPersonalUsd, nextMinDirects, nextIsActive, level]
+      [nextCommissionPct, nextMinPersonalUsd, nextMinDirects, nextIsActive, level, nextEffectiveFrom]
     );
 
     const after = mapUnilevelGenerationRow(updateRes.rows[0]);
+
+    await recordMarketingPlanConfigSnapshot(trx, {
+      configType: 'GENERATION_CONFIG',
+      configVersion: after.configVersion,
+      effectiveFrom: after.effectiveFrom,
+      changedByUserId: params.adminUserId || null,
+      payload: {
+        generationLevel: level,
+        before,
+        after,
+      },
+    });
 
     await recordSecurityAuditLog(trx, {
       traceId: params.traceId,
@@ -1046,6 +1120,8 @@ export async function updateUnilevelGenerationConfig(
       severity: nextIsActive ? 'INFO' : 'WARN',
       payload: {
         generationLevel: level,
+        configVersion: after.configVersion,
+        effectiveFrom: after.effectiveFrom,
         before,
         after,
       },
@@ -1056,7 +1132,7 @@ export async function updateUnilevelGenerationConfig(
 }
 
 // ============================================================================
-// 6. Dynamic Admin Setter: Unilevel Leadership Rank Config (Ranks 0..6)
+// 6. Dynamic Admin Setter: Unilevel Leadership Rank Config (Dynamic Ranks 0+)
 // ============================================================================
 
 export async function updateUnilevelLeadershipRank(
@@ -1064,14 +1140,18 @@ export async function updateUnilevelLeadershipRank(
     rankLevel: number;
     requiredPersonalVolumeUsd?: number | string;
     requiredTeamVolumeUsd?: number | string;
+    requiredLeftLegUsd?: number | string;
+    requiredRightLegUsd?: number | string;
     maxSingleLegCapPct?: number | string;
     requiredDirectActiveLegs?: number;
     requiredSubRankCode?: string | null;
     requiredSubRankLegs?: number;
     milestoneBonusUsd?: number | string;
+    monthlySalaryUsd?: number | string;
     globalPoolSharePct?: number | string;
     rewardDescription?: string | null;
     isActive?: boolean;
+    effectiveFrom?: string;
     adminUserId?: string | null;
     traceId?: string;
   },
@@ -1080,13 +1160,13 @@ export async function updateUnilevelLeadershipRank(
   const db = dbClient || (await getDb());
   const rankLevel = Number(params.rankLevel);
 
-  if (!Number.isInteger(rankLevel) || rankLevel < 0 || rankLevel > 6) {
-    throw new Error('INVALID_RANK_LEVEL: rankLevel must be an integer between 0 and 6.');
+  if (!Number.isInteger(rankLevel) || rankLevel < 0) {
+    throw new Error('INVALID_RANK_LEVEL: rankLevel must be a non-negative integer.');
   }
 
   return db.transaction(async (trx) => {
     const existingRes = await trx.query(
-      `SELECT * FROM unilevel_leadership_ranks WHERE rank_level = $1`,
+      `SELECT * FROM unilevel_leadership_ranks WHERE rank_level = $1 FOR UPDATE`,
       [rankLevel]
     );
     if (existingRes.rowCount === 0) {
@@ -1102,6 +1182,14 @@ export async function updateUnilevelLeadershipRank(
       params.requiredTeamVolumeUsd !== undefined
         ? formatNumeric8(params.requiredTeamVolumeUsd)
         : before.requiredTeamVolumeUsd;
+    const nextLeftLegUsd =
+      params.requiredLeftLegUsd !== undefined
+        ? formatNumeric8(params.requiredLeftLegUsd)
+        : before.requiredLeftLegUsd;
+    const nextRightLegUsd =
+      params.requiredRightLegUsd !== undefined
+        ? formatNumeric8(params.requiredRightLegUsd)
+        : before.requiredRightLegUsd;
     const nextLegCap =
       params.maxSingleLegCapPct !== undefined
         ? formatNumeric8(params.maxSingleLegCapPct)
@@ -1116,14 +1204,27 @@ export async function updateUnilevelLeadershipRank(
       params.requiredSubRankLegs !== undefined ? Number(params.requiredSubRankLegs) : before.requiredSubRankLegs;
     const nextMilestoneBonus =
       params.milestoneBonusUsd !== undefined ? formatNumeric8(params.milestoneBonusUsd) : before.milestoneBonusUsd;
+    const nextMonthlySalary =
+      params.monthlySalaryUsd !== undefined ? formatNumeric8(params.monthlySalaryUsd) : before.monthlySalaryUsd;
     const nextPoolShare =
       params.globalPoolSharePct !== undefined ? formatNumeric8(params.globalPoolSharePct) : before.globalPoolSharePct;
     const nextRewardDesc =
       params.rewardDescription !== undefined ? params.rewardDescription : before.rewardDescription;
     const nextIsActive = params.isActive !== undefined ? Boolean(params.isActive) : before.isActive;
+    const nextEffectiveFrom = params.effectiveFrom ? new Date(params.effectiveFrom).toISOString() : null;
+    if (nextEffectiveFrom && Number.isNaN(new Date(nextEffectiveFrom).getTime())) {
+      throw new Error('INVALID_EFFECTIVE_FROM: effectiveFrom must be a valid ISO timestamp.');
+    }
 
-    if (Number(nextPersonalVol) < 0 || Number(nextTeamVol) < 0 || Number(nextMilestoneBonus) < 0) {
-      throw new Error('INVALID_RANK_THRESHOLDS: Volume and milestone bonus values cannot be negative.');
+    if (
+      Number(nextPersonalVol) < 0 ||
+      Number(nextTeamVol) < 0 ||
+      Number(nextLeftLegUsd) < 0 ||
+      Number(nextRightLegUsd) < 0 ||
+      Number(nextMilestoneBonus) < 0 ||
+      Number(nextMonthlySalary) < 0
+    ) {
+      throw new Error('INVALID_RANK_THRESHOLDS: Volume, milestone bonus, and salary values cannot be negative.');
     }
     if (Number(nextLegCap) <= 0 || Number(nextLegCap) > 100) {
       throw new Error('INVALID_LEG_CAP: maxSingleLegCapPct must be > 0 and <= 100.');
@@ -1135,14 +1236,19 @@ export async function updateUnilevelLeadershipRank(
       SET
         required_personal_volume_usd = $1::numeric(20,8),
         required_team_volume_usd = $2::numeric(20,8),
+        required_left_leg_usd = $13::numeric(20,8),
+        required_right_leg_usd = $14::numeric(20,8),
         max_single_leg_cap_pct = $3::numeric(20,8),
         required_direct_active_legs = $4,
         required_sub_rank_code = $5,
         required_sub_rank_legs = $6,
         milestone_bonus_usd = $7::numeric(20,8),
-        global_pool_share_pct = $8::numeric(20,8),
+        monthly_salary_usd = $15::numeric(20,8),
+        global_pool_share_pct = $8::numeric(10,6),
         reward_description = $9,
         is_active = $10,
+        config_version = COALESCE(config_version, 1) + 1,
+        effective_from = COALESCE($12::timestamptz, NOW()),
         updated_at = CURRENT_TIMESTAMP
       WHERE rank_level = $11
       RETURNING *
@@ -1159,10 +1265,27 @@ export async function updateUnilevelLeadershipRank(
         nextRewardDesc,
         nextIsActive,
         rankLevel,
+        nextEffectiveFrom,
+        nextLeftLegUsd,
+        nextRightLegUsd,
+        nextMonthlySalary,
       ]
     );
 
     const after = mapLeadershipRankRow(updateRes.rows[0]);
+
+    await recordMarketingPlanConfigSnapshot(trx, {
+      configType: 'LEADERSHIP_RANK',
+      configVersion: after.configVersion,
+      effectiveFrom: after.effectiveFrom,
+      changedByUserId: params.adminUserId || null,
+      payload: {
+        rankLevel,
+        rankCode: after.rankCode,
+        before,
+        after,
+      },
+    });
 
     await recordSecurityAuditLog(trx, {
       traceId: params.traceId,
@@ -1172,6 +1295,8 @@ export async function updateUnilevelLeadershipRank(
       payload: {
         rankLevel,
         rankCode: after.rankCode,
+        configVersion: after.configVersion,
+        effectiveFrom: after.effectiveFrom,
         before,
         after,
       },
@@ -1371,6 +1496,30 @@ export async function updateMasterConfigNumeric(
       [key, formatted8, params.adminUserId || null]
     );
 
+    const verRes = await trx.query<{ next_ver: number }>(
+      `
+      SELECT COALESCE(MAX(config_version), 0)::int + 1 AS next_ver
+      FROM marketing_plan_config_snapshots
+      WHERE config_type = 'ECONOMIC_PARAM'
+        AND payload->>'configKey' = $1
+      `,
+      [key]
+    );
+    const nextConfigVersion = Number(verRes.rows[0]?.next_ver || 1);
+    const effectiveIso = new Date(upsertRes.rows[0].updated_at).toISOString();
+
+    await recordMarketingPlanConfigSnapshot(trx, {
+      configType: 'ECONOMIC_PARAM',
+      configVersion: nextConfigVersion,
+      effectiveFrom: effectiveIso,
+      changedByUserId: params.adminUserId || null,
+      payload: {
+        configKey: key,
+        previousValue,
+        newValue: formatted4,
+      },
+    });
+
     await recordSecurityAuditLog(trx, {
       traceId: params.traceId,
       actorUserId: params.adminUserId || null,
@@ -1378,6 +1527,7 @@ export async function updateMasterConfigNumeric(
       severity: 'WARN',
       payload: {
         configKey: key,
+        configVersion: nextConfigVersion,
         previousValue,
         newValue: formatted4,
       },
@@ -1386,7 +1536,7 @@ export async function updateMasterConfigNumeric(
     return {
       configKey: upsertRes.rows[0].config_key,
       configValue: upsertRes.rows[0].config_value,
-      updatedAt: new Date(upsertRes.rows[0].updated_at).toISOString(),
+      updatedAt: effectiveIso,
     };
   });
 }

@@ -11,6 +11,10 @@ import { formatUtcDate } from './tradingYieldEpochService';
 import { getNodeBasePriceUsd } from './economicService';
 import { UnilevelSourceProductType, UnilevelYieldEventStatus } from './unilevelYieldEventService';
 import { isFeatureSwitchEnabled } from './unilevelConfigService';
+import {
+  getUserQualifyingStakeBreakdown,
+  countDirectActiveQualifyingSponsors,
+} from './qualifyingStakeService';
 
 // Process-level mutex + distributed PG advisory lock preventing overlapping batch sweeps across Cloud Run instances
 const UNILEVEL_BATCH_ADVISORY_LOCK_KEY = 71001002;
@@ -71,6 +75,8 @@ export interface UserGenerationMatrixEvaluation {
   generations: UnilevelGenerationMatrixRow[];
 }
 
+const MAX_YIELD_EVENT_RETRIES = 5;
+
 export interface UnilevelYieldEventRow {
   id: string;
   source_product_type: UnilevelSourceProductType;
@@ -81,6 +87,7 @@ export interface UnilevelYieldEventRow {
   raw_token_amount: string | null;
   token_reference_price_usd: string | null;
   processing_status: UnilevelYieldEventStatus;
+  retry_count?: number;
 }
 
 export interface SingleEventProcessingResult {
@@ -166,10 +173,10 @@ export interface UnilevelRoyaltyOverviewResponse {
 const MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED = 4_000_000_000n; // 40.00000000
 
 /**
- * Computes a user's active investment principal breakdown across all 3 PHIVONEX product lines:
- * 1. `user_trading_positions` where `status = 'ACTIVE'` (`SUM(principal_amount)`)
- * 2. `user_vault_positions` where `status = 'ACTIVE'` (`SUM(principal_amount)`)
- * 3. `nodes` where `owner_user_id = $1 AND status IN ('ACTIVE', 'EMITTING')` (`SUM(COALESCE(purchase_price_usd, nodeBasePriceUsd))`)
+ * Computes a user's canonical Qualifying Stake breakdown (Marketing Plan v2.0):
+ *   - QUALIFYING: `Chrono Vaults™` (`user_vault_positions`, ACTIVE) + paid `Genesis Core™` (`nodes`, ACTIVE/EMITTING)
+ *   - OPTIONAL (DB flags in `unilevel_master_configs`, default false): promo nodes & matured nodes
+ *   - NON-QUALIFYING TELEMETRY: `Quantum Alpha™` Trading Pool (`user_trading_positions`, ACTIVE)
  */
 export async function getUserActiveInvestmentBreakdownUsd(
   client: DatabaseClient,
@@ -177,108 +184,67 @@ export async function getUserActiveInvestmentBreakdownUsd(
 ): Promise<{
   totalActiveUsd: string;
   totalActiveScaled: bigint;
+  qualifyingStakeUsd: string;
+  qualifyingStakeScaled: bigint;
   tradingPoolActiveUsd: string;
+  nonQualifyingTradingPoolUsd: string;
   chronoVaultActiveUsd: string;
   genesisNodeActiveUsd: string;
+  promoNodeActiveUsd: string;
+  promoNodesCount: number;
+  maturedNodeUsd: string;
+  maturedNodesCount: number;
   activeNodesCount: number;
+  qualifyingNodesCount: number;
+  policy: {
+    includePromoNodesInQualification: boolean;
+    includeMaturedNodesInQualification: boolean;
+    minActiveSponsorQualifyingUsd: string;
+  };
 }> {
-  const nodeBasePrice = await getNodeBasePriceUsd(client).catch(() => 1000);
-  const defaultNodePriceStr = formatScaledBigInt(parseAmountToScaledBigInt(nodeBasePrice));
-
-  const res = await client.query<{
-    trading_active_usd: string;
-    vault_active_usd: string;
-    node_active_usd: string;
-    active_nodes_count: string | number;
-  }>(
-    `
-    SELECT
-      COALESCE(
-        (SELECT ROUND(COALESCE(SUM(principal_amount), 0), 8)::text
-         FROM user_trading_positions
-         WHERE user_id = $1 AND status = 'ACTIVE'),
-        '0.00000000'
-      ) AS trading_active_usd,
-      COALESCE(
-        (SELECT ROUND(COALESCE(SUM(principal_amount), 0), 8)::text
-         FROM user_vault_positions
-         WHERE user_id = $1 AND status = 'ACTIVE'),
-        '0.00000000'
-      ) AS vault_active_usd,
-      COALESCE(
-        (SELECT ROUND(COALESCE(SUM(COALESCE(purchase_price_usd, $2::numeric(20,8))), 0), 8)::text
-         FROM nodes
-         WHERE owner_user_id = $1 AND status IN ('ACTIVE', 'EMITTING')),
-        '0.00000000'
-      ) AS node_active_usd,
-      COALESCE(
-        (SELECT COUNT(*)::int
-         FROM nodes
-         WHERE owner_user_id = $1 AND status IN ('ACTIVE', 'EMITTING')),
-        0
-      ) AS active_nodes_count
-    `,
-    [userId, defaultNodePriceStr]
-  );
-
-  const row = res.rows[0];
-  const tradingScaled = parseAmountToScaledBigInt(row?.trading_active_usd || '0');
-  const vaultScaled = parseAmountToScaledBigInt(row?.vault_active_usd || '0');
-  const nodeScaled = parseAmountToScaledBigInt(row?.node_active_usd || '0');
-  const totalActiveScaled = tradingScaled + vaultScaled + nodeScaled;
+  const qs = await getUserQualifyingStakeBreakdown(client, userId);
 
   return {
-    totalActiveUsd: formatScaledBigInt(totalActiveScaled),
-    totalActiveScaled,
-    tradingPoolActiveUsd: formatScaledBigInt(tradingScaled),
-    chronoVaultActiveUsd: formatScaledBigInt(vaultScaled),
-    genesisNodeActiveUsd: formatScaledBigInt(nodeScaled),
-    activeNodesCount: Number(row?.active_nodes_count || 0),
+    totalActiveUsd: qs.qualifyingStakeUsd,
+    totalActiveScaled: qs.qualifyingStakeScaled,
+    qualifyingStakeUsd: qs.qualifyingStakeUsd,
+    qualifyingStakeScaled: qs.qualifyingStakeScaled,
+    tradingPoolActiveUsd: qs.tradingPoolActiveUsd,
+    nonQualifyingTradingPoolUsd: qs.nonQualifyingTradingPoolUsd,
+    chronoVaultActiveUsd: qs.chronoVaultActiveUsd,
+    genesisNodeActiveUsd: qs.genesisNodeActiveUsd,
+    promoNodeActiveUsd: qs.promoNodeActiveUsd,
+    promoNodesCount: qs.promoNodesCount,
+    maturedNodeUsd: qs.maturedNodeUsd,
+    maturedNodesCount: qs.maturedNodesCount,
+    activeNodesCount: qs.activeNodesCount,
+    qualifyingNodesCount: qs.qualifyingNodesCount,
+    policy: qs.policy,
   };
 }
 
 /**
- * Returns the exact `NUMERIC(20,8)` string of a user's total active investment principal in USD
- * summed across Quantum Alpha Trading Pool, Chrono Vaults, and Genesis Core Nodes.
+ * Returns the exact `NUMERIC(20,8)` string of a user's canonical Qualifying Stake in USD
+ * (Chrono Vaults™ + Genesis Core™ only; Quantum Alpha™ trading pool is strictly excluded).
  */
 export async function getUserActiveInvestmentUsd(
   client: DatabaseClient,
   userId: string
 ): Promise<string> {
   const breakdown = await getUserActiveInvestmentBreakdownUsd(client, userId);
-  return breakdown.totalActiveUsd;
+  return breakdown.qualifyingStakeUsd;
 }
 
 /**
- * Counts distinct direct referrals (`user_referrals.sponsor_user_id = $1`)
- * who currently have `getUserActiveInvestmentUsd(client, referral.user_id) > 0`.
+ * Single set-based query counting distinct direct referrals (`user_referrals.sponsor_user_id = $1`)
+ * who meet the configurable qualifying stake threshold (`min_active_sponsor_qualifying_usd`, default $200.00).
+ * Eliminates the legacy N+1 per-referral loop.
  */
 export async function getUserDirectActiveSponsorsCount(
   client: DatabaseClient,
   userId: string
 ): Promise<number> {
-  const directsRes = await client.query<{ user_id: string }>(
-    `
-    SELECT DISTINCT ur.user_id
-    FROM user_referrals ur
-    WHERE ur.sponsor_user_id = $1
-    `,
-    [userId]
-  );
-
-  if (directsRes.rowCount === 0) {
-    return 0;
-  }
-
-  let activeDirectsCount = 0;
-  for (const row of directsRes.rows) {
-    const activeUsdStr = await getUserActiveInvestmentUsd(client, row.user_id);
-    if (parseAmountToScaledBigInt(activeUsdStr) > 0n) {
-      activeDirectsCount++;
-    }
-  }
-
-  return activeDirectsCount;
+  return countDirectActiveQualifyingSponsors(client, userId);
 }
 
 /**
@@ -856,10 +822,11 @@ export async function processPendingUnilevelYieldEvents(
       SELECT id
       FROM unilevel_yield_events
       WHERE processing_status = 'PENDING'
+        AND COALESCE(retry_count, 0) < $2
       ORDER BY created_at ASC, id ASC
       LIMIT $1
       `,
-      [safeLimit]
+      [safeLimit, MAX_YIELD_EVENT_RETRIES]
     );
 
     let eventsProcessed = 0;
@@ -870,34 +837,76 @@ export async function processPendingUnilevelYieldEvents(
     const touchedEpochDates = new Set<string>();
 
     for (const candidate of candidateIdsRes.rows) {
-      const outcome = await db.transaction(async (trx) => {
-        const lockedRes = await trx.query<UnilevelYieldEventRow>(
-          `
-          SELECT
-            id,
-            source_product_type,
-            source_yield_id,
-            source_user_id,
-            epoch_date::text AS epoch_date,
-            ROUND(source_roi_usd, 8)::text AS source_roi_usd,
-            CASE WHEN raw_token_amount IS NULL THEN NULL ELSE ROUND(raw_token_amount, 8)::text END AS raw_token_amount,
-            CASE WHEN token_reference_price_usd IS NULL THEN NULL ELSE ROUND(token_reference_price_usd, 8)::text END AS token_reference_price_usd,
-            processing_status
-          FROM unilevel_yield_events
-          WHERE id = $1
-            AND processing_status = 'PENDING'
-          FOR UPDATE SKIP LOCKED
-          `,
-          [candidate.id]
-        );
+      let outcome: SingleEventProcessingResult | null = null;
+      try {
+        outcome = await db.transaction(async (trx) => {
+          const lockedRes = await trx.query<UnilevelYieldEventRow>(
+            `
+            SELECT
+              id,
+              source_product_type,
+              source_yield_id,
+              source_user_id,
+              epoch_date::text AS epoch_date,
+              ROUND(source_roi_usd, 8)::text AS source_roi_usd,
+              CASE WHEN raw_token_amount IS NULL THEN NULL ELSE ROUND(raw_token_amount, 8)::text END AS raw_token_amount,
+              CASE WHEN token_reference_price_usd IS NULL THEN NULL ELSE ROUND(token_reference_price_usd, 8)::text END AS token_reference_price_usd,
+              processing_status,
+              COALESCE(retry_count, 0)::int AS retry_count
+            FROM unilevel_yield_events
+            WHERE id = $1
+              AND processing_status = 'PENDING'
+              AND COALESCE(retry_count, 0) < $2
+            FOR UPDATE SKIP LOCKED
+            `,
+            [candidate.id, MAX_YIELD_EVENT_RETRIES]
+          );
 
-        if (lockedRes.rowCount === 0) {
-          return null;
+          if (lockedRes.rowCount === 0) {
+            return null;
+          }
+
+          const eventRow = lockedRes.rows[0];
+          return processSingleUnilevelYieldEvent(trx, eventRow);
+        });
+      } catch (eventErr: any) {
+        const errMsg = String(eventErr?.message || eventErr || 'Unknown processing error').slice(0, 2000);
+        try {
+          const failRes = await db.query<{ retry_count: number; processing_status: string }>(
+            `
+            UPDATE unilevel_yield_events
+            SET
+              retry_count = COALESCE(retry_count, 0) + 1,
+              last_error_message = $2,
+              processing_status = CASE
+                WHEN COALESCE(retry_count, 0) + 1 >= $3 THEN 'FAILED'
+                ELSE processing_status
+              END,
+              failed_at = CASE
+                WHEN COALESCE(retry_count, 0) + 1 >= $3 THEN NOW()
+                ELSE failed_at
+              END
+            WHERE id = $1
+              AND processing_status = 'PENDING'
+            RETURNING retry_count, processing_status
+            `,
+            [candidate.id, errMsg, MAX_YIELD_EVENT_RETRIES]
+          );
+          const failRow = failRes.rows[0];
+          if (failRow?.processing_status === 'FAILED') {
+            console.error(
+              `[RoiGenerationService] Event ${candidate.id} marked FAILED after ${failRow.retry_count} attempts: ${errMsg}`
+            );
+          } else {
+            console.warn(
+              `[RoiGenerationService] Event ${candidate.id} failed (attempt ${failRow?.retry_count ?? '?'} / ${MAX_YIELD_EVENT_RETRIES}): ${errMsg}`
+            );
+          }
+        } catch (recordErr: any) {
+          console.error(`[RoiGenerationService] Failed to record retry state for event ${candidate.id}:`, recordErr);
         }
-
-        const eventRow = lockedRes.rows[0];
-        return processSingleUnilevelYieldEvent(trx, eventRow);
-      });
+        continue;
+      }
 
       if (outcome) {
         eventsProcessed++;

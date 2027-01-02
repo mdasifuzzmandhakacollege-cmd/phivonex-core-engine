@@ -7,7 +7,7 @@ import {
 } from './tradingPoolService';
 
 export type UnilevelSourceProductType = 'GENESIS_NODE' | 'TRADING_POOL' | 'CHRONO_VAULT';
-export type UnilevelYieldEventStatus = 'PENDING' | 'PROCESSED' | 'SKIPPED';
+export type UnilevelYieldEventStatus = 'PENDING' | 'PROCESSED' | 'SKIPPED' | 'FAILED';
 
 export interface UnilevelYieldEventRecord {
   id: string;

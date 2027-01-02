@@ -414,13 +414,13 @@ export async function ensureUnilevelMultiProductSchema(client: DatabaseClient): 
       awarded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       CONSTRAINT uq_unilevel_rank_milestone_user_rank UNIQUE (user_id, rank_level),
-      CONSTRAINT chk_urmp_rank_level CHECK (rank_level BETWEEN 0 AND 6),
+      CONSTRAINT chk_urmp_rank_level CHECK (rank_level >= 0),
       CONSTRAINT chk_urmp_qualified_vol CHECK (qualified_team_volume_usd >= 0),
       CONSTRAINT chk_urmp_bonus_amt CHECK (bonus_amount_usd >= 0)
     );
 
     ALTER TABLE unilevel_rank_milestone_payouts DROP CONSTRAINT IF EXISTS chk_urmp_rank_level;
-    ALTER TABLE unilevel_rank_milestone_payouts ADD CONSTRAINT chk_urmp_rank_level CHECK (rank_level BETWEEN 0 AND 6);
+    ALTER TABLE unilevel_rank_milestone_payouts ADD CONSTRAINT chk_urmp_rank_level CHECK (rank_level >= 0);
 
     CREATE INDEX IF NOT EXISTS idx_urmp_user_id
       ON unilevel_rank_milestone_payouts (user_id, rank_level);
@@ -689,36 +689,34 @@ async function seedTask03CanonicalMasterConfigs(client: DatabaseClient): Promise
     ON CONFLICT (plan_code) DO NOTHING;
   `);
 
-  // 7c. Seed 16-Generation Unilevel ROI-on-ROI Schedule (Total Sum = 40.00000000%, preserve live admin updates)
+  // 7c. Seed 16-Generation Unilevel ROI-on-ROI Schedule — v2.0 (Total Sum = 40.00000000%, preserve live admin updates)
   await client.exec(`
     INSERT INTO unilevel_generation_configs (
       generation_level, commission_pct, required_direct_active_referrals, required_personal_active_usd, is_active, updated_at
     ) VALUES
       (1,  10.00000000,  1,  200.00000000, TRUE, CURRENT_TIMESTAMP),
       (2,   6.00000000,  2,  200.00000000, TRUE, CURRENT_TIMESTAMP),
-      (3,   4.00000000,  3,  500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (4,   3.00000000,  4,  500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (5,   2.50000000,  5, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (6,   2.00000000,  6, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (7,   2.00000000,  7, 1500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (8,   1.50000000,  8, 1500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (9,   1.50000000,  9, 2000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (10,  1.50000000, 10, 2500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (11,  1.00000000, 11, 3000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (12,  1.00000000, 12, 3500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (13,  1.00000000, 13, 4000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (14,  1.00000000, 14, 4500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (15,  1.00000000, 15, 5000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (16,  1.00000000, 16, 5000.00000000, TRUE, CURRENT_TIMESTAMP)
+      (3,   4.00000000,  3,  300.00000000, TRUE, CURRENT_TIMESTAMP),
+      (4,   3.00000000,  4,  400.00000000, TRUE, CURRENT_TIMESTAMP),
+      (5,   2.50000000,  5,  500.00000000, TRUE, CURRENT_TIMESTAMP),
+      (6,   2.00000000,  6,  600.00000000, TRUE, CURRENT_TIMESTAMP),
+      (7,   2.00000000,  7,  600.00000000, TRUE, CURRENT_TIMESTAMP),
+      (8,   1.50000000,  8,  800.00000000, TRUE, CURRENT_TIMESTAMP),
+      (9,   1.50000000,  9,  800.00000000, TRUE, CURRENT_TIMESTAMP),
+      (10,  1.50000000, 10,  800.00000000, TRUE, CURRENT_TIMESTAMP),
+      (11,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (12,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (13,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (14,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (15,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (16,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP)
     ON CONFLICT (generation_level) DO NOTHING;
   `);
 
-  // 7d. Ensure Rank constraint 0..6 and Seed 7 Canonical Unilevel Leadership Ranks (preserve live admin updates)
+  // 7d. Ensure non-negative Rank constraint and Seed 7 Canonical Unilevel Leadership Ranks (preserve live admin updates & dynamic ranks >= 7)
   await client.exec(`
-    DELETE FROM unilevel_leadership_ranks WHERE rank_level NOT BETWEEN 0 AND 6;
-
     ALTER TABLE unilevel_leadership_ranks DROP CONSTRAINT IF EXISTS chk_ulr_rank_level;
-    ALTER TABLE unilevel_leadership_ranks ADD CONSTRAINT chk_ulr_rank_level CHECK (rank_level BETWEEN 0 AND 6);
+    ALTER TABLE unilevel_leadership_ranks ADD CONSTRAINT chk_ulr_rank_level CHECK (rank_level >= 0);
 
     INSERT INTO unilevel_leadership_ranks (
       id, rank_level, rank_code, rank_name,

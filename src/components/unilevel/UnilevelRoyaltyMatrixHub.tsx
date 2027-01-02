@@ -31,7 +31,7 @@ export const UnilevelRoyaltyMatrixHub: React.FC<UnilevelRoyaltyMatrixHubProps> =
     fetchOverview();
   }, []);
 
-  const referralUrl = overview?.referralUrl || `https://phivonex.com/register?ref=${user?.referralCode || 'PHX'}`;
+  const referralUrl = overview?.referralUrl || `https://phivonex.online/register?ref=${user?.referralCode || 'PHX'}`;
 
   const handleCopyLink = () => {
     navigator.clipboard.writeText(referralUrl);

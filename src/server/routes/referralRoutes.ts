@@ -117,17 +117,17 @@ router.get('/me', requireAuth, async (req: AuthRequest, res: Response): Promise<
     }
 
     // Determine domain/host for referral link
-    // Default to the official custom domain phivonex.com
+    // Default to the official custom domain phivonex.online
     const host = (req.get('x-forwarded-host') || req.get('host') || '').toLowerCase();
-    let baseUrl = 'https://phivonex.com';
+    let baseUrl = 'https://phivonex.online';
 
     if (process.env.APP_URL && !process.env.APP_URL.includes('MY_APP_URL') && !process.env.APP_URL.includes('.run.app')) {
       baseUrl = process.env.APP_URL;
     } else if (host.includes('ais-pre-') || host.includes('ais-dev-')) {
       const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
       baseUrl = `${protocol}://${host}`.replace('ais-dev-', 'ais-pre-');
-    } else if (host.includes('phivonex.com')) {
-      baseUrl = 'https://phivonex.com';
+    } else if (host.includes('phivonex.online') || host.includes('phivonex.com')) {
+      baseUrl = 'https://phivonex.online';
     }
 
     const cleanBaseUrl = baseUrl.replace(/\/$/, '');

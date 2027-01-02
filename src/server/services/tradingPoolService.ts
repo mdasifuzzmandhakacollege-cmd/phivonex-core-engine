@@ -261,7 +261,7 @@ export async function getUserMainUsdtBalanceExact(
     FROM financial_ledger_entries
     WHERE user_id = $1
       AND (status = 'SETTLED' OR status IS NULL)
-      AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '')
+      AND UPPER(currency) IN ('USDT', 'USD')
     `,
     [userId]
   );

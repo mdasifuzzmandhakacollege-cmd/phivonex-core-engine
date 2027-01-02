@@ -331,6 +331,643 @@ var init_databaseConfig = __esm({
   }
 });
 
+// src/server/db/migrations/marketingV2DynamicConfigMigration.ts
+var marketingV2DynamicConfigMigration_exports = {};
+__export(marketingV2DynamicConfigMigration_exports, {
+  MARKETING_V2_BINARY_RANKS: () => MARKETING_V2_BINARY_RANKS,
+  MARKETING_V2_GENERATION_MATRIX: () => MARKETING_V2_GENERATION_MATRIX,
+  applyMarketingV2BinaryRanksOnce: () => applyMarketingV2BinaryRanksOnce,
+  applyMarketingV2GenerationMatrixOnce: () => applyMarketingV2GenerationMatrixOnce,
+  ensureMarketingV2BinaryRankSchema: () => ensureMarketingV2BinaryRankSchema,
+  ensureMarketingV2CohortAuditSchema: () => ensureMarketingV2CohortAuditSchema,
+  ensureMarketingV2DynamicConfigSchema: () => ensureMarketingV2DynamicConfigSchema,
+  ensureMarketingV2SalaryAndPoolSchema: () => ensureMarketingV2SalaryAndPoolSchema
+});
+async function ensureMarketingV2DynamicConfigSchema(client) {
+  await client.exec(`
+    ALTER TABLE unilevel_generation_configs
+      ADD COLUMN IF NOT EXISTS config_version INT NOT NULL DEFAULT 1;
+
+    ALTER TABLE unilevel_generation_configs
+      ADD COLUMN IF NOT EXISTS effective_from TIMESTAMPTZ NOT NULL DEFAULT NOW();
+  `);
+  await client.exec(`
+    ALTER TABLE unilevel_leadership_ranks
+      ADD COLUMN IF NOT EXISTS config_version INT NOT NULL DEFAULT 1;
+
+    ALTER TABLE unilevel_leadership_ranks
+      ADD COLUMN IF NOT EXISTS effective_from TIMESTAMPTZ NOT NULL DEFAULT NOW();
+  `);
+  await client.exec(`
+    CREATE TABLE IF NOT EXISTS marketing_plan_config_snapshots (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      config_type VARCHAR(48) NOT NULL CHECK (config_type IN ('GENERATION_CONFIG', 'LEADERSHIP_RANK', 'ECONOMIC_PARAM')),
+      config_version INT NOT NULL CHECK (config_version >= 1),
+      effective_from TIMESTAMPTZ NOT NULL,
+      payload JSONB NOT NULL,
+      changed_by_user_id UUID NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_mpcs_type_version
+      ON marketing_plan_config_snapshots (config_type, config_version DESC, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_mpcs_effective_from
+      ON marketing_plan_config_snapshots (effective_from DESC);
+  `);
+  await client.exec(`
+    ALTER TABLE unilevel_yield_events
+      ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
+
+    ALTER TABLE unilevel_yield_events
+      ADD COLUMN IF NOT EXISTS last_error_message TEXT NULL;
+
+    ALTER TABLE unilevel_yield_events
+      ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ NULL;
+
+    ALTER TABLE unilevel_yield_events
+      DROP CONSTRAINT IF EXISTS unilevel_yield_events_processing_status_check;
+
+    ALTER TABLE unilevel_yield_events
+      ADD CONSTRAINT unilevel_yield_events_processing_status_check
+      CHECK (processing_status IN ('PENDING', 'PROCESSED', 'SKIPPED', 'FAILED'));
+  `);
+  await client.exec(`
+    ALTER TABLE unilevel_leadership_ranks
+      DROP CONSTRAINT IF EXISTS chk_ulr_rank_level;
+
+    ALTER TABLE unilevel_leadership_ranks
+      ADD CONSTRAINT chk_ulr_rank_level CHECK (rank_level >= 0);
+
+    ALTER TABLE unilevel_rank_milestone_payouts
+      DROP CONSTRAINT IF EXISTS chk_urmp_rank_level;
+
+    ALTER TABLE unilevel_rank_milestone_payouts
+      ADD CONSTRAINT chk_urmp_rank_level CHECK (rank_level >= 0);
+  `);
+  await applyMarketingV2GenerationMatrixOnce(client);
+  await ensureMarketingV2BinaryRankSchema(client);
+  await applyMarketingV2BinaryRanksOnce(client);
+  await ensureMarketingV2SalaryAndPoolSchema(client);
+  await ensureMarketingV2CohortAuditSchema(client);
+}
+async function ensureMarketingV2CohortAuditSchema(client) {
+  await client.exec(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS is_synthetic_test BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS cohort_tag VARCHAR(32) NOT NULL DEFAULT 'PRODUCTION';
+
+    CREATE INDEX IF NOT EXISTS idx_users_cohort_tag
+      ON users (cohort_tag, is_synthetic_test);
+  `);
+  const upd = await client.query(`
+    UPDATE users
+    SET
+      is_synthetic_test = TRUE,
+      cohort_tag = 'SYNTHETIC_TEST'
+    WHERE is_synthetic_test = FALSE
+      AND (
+        LOWER(email) LIKE '%@phivonex.test%'
+        OR LOWER(email) LIKE '%@test.%'
+        OR LOWER(email) LIKE '%@example.com%'
+        OR LOWER(email) LIKE '%@rollback.local%'
+      )
+  `);
+  return { newlyTaggedCount: upd.rowCount ?? 0 };
+}
+async function ensureMarketingV2SalaryAndPoolSchema(client) {
+  await client.exec(`
+    CREATE TABLE IF NOT EXISTS monthly_salary_payouts (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL REFERENCES users(id),
+      period_key VARCHAR(16) NOT NULL,
+      rank_level INT NOT NULL CHECK (rank_level >= 1),
+      rank_code VARCHAR(64) NOT NULL,
+      salary_amount_usd NUMERIC(20,8) NOT NULL CHECK (salary_amount_usd >= 0),
+      status VARCHAR(24) NOT NULL DEFAULT 'SETTLED' CHECK (status IN ('VESTING_LOCKED', 'SETTLED', 'REVERSED')),
+      maintenance_met BOOLEAN NOT NULL DEFAULT TRUE,
+      ledger_entry_id UUID NULL REFERENCES financial_ledger_entries(id),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_monthly_salary_user_period UNIQUE (user_id, period_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_msp_user_created
+      ON monthly_salary_payouts (user_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_msp_period_key
+      ON monthly_salary_payouts (period_key);
+
+    CREATE TABLE IF NOT EXISTS global_pool_distributions (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      period_key VARCHAR(16) NOT NULL,
+      pool_pct_total NUMERIC(10,6) NOT NULL CHECK (pool_pct_total >= 0 AND pool_pct_total <= 100),
+      source_profit_usd NUMERIC(20,8) NOT NULL CHECK (source_profit_usd >= 0),
+      pool_amount_usd NUMERIC(20,8) NOT NULL CHECK (pool_amount_usd >= 0),
+      distributed_amount_usd NUMERIC(20,8) NOT NULL DEFAULT 0 CHECK (distributed_amount_usd >= 0),
+      unallocated_amount_usd NUMERIC(20,8) NOT NULL DEFAULT 0 CHECK (unallocated_amount_usd >= 0),
+      qualifying_holders_count INT NOT NULL DEFAULT 0 CHECK (qualifying_holders_count >= 0),
+      status VARCHAR(24) NOT NULL DEFAULT 'SETTLED' CHECK (status IN ('PENDING', 'SETTLED', 'REVERSED')),
+      created_by_admin_id UUID NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_global_pool_period UNIQUE (period_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_gpd_period_key
+      ON global_pool_distributions (period_key);
+
+    CREATE TABLE IF NOT EXISTS global_pool_payouts (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      distribution_id UUID NOT NULL REFERENCES global_pool_distributions(id),
+      user_id UUID NOT NULL REFERENCES users(id),
+      rank_level INT NOT NULL CHECK (rank_level >= 0),
+      rank_code VARCHAR(64) NOT NULL,
+      rank_pool_share_pct NUMERIC(10,6) NOT NULL CHECK (rank_pool_share_pct >= 0),
+      allocation_weight_pct NUMERIC(10,6) NOT NULL CHECK (allocation_weight_pct >= 0),
+      payout_amount_usd NUMERIC(20,8) NOT NULL CHECK (payout_amount_usd >= 0),
+      status VARCHAR(24) NOT NULL DEFAULT 'SETTLED' CHECK (status IN ('VESTING_LOCKED', 'SETTLED', 'REVERSED')),
+      ledger_entry_id UUID NULL REFERENCES financial_ledger_entries(id),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_global_pool_payout_dist_user UNIQUE (distribution_id, user_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_gpp_user_created
+      ON global_pool_payouts (user_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_gpp_distribution_id
+      ON global_pool_payouts (distribution_id);
+
+    INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_by_admin_id, updated_at)
+    VALUES
+      (
+        'global_profit_pool_cap_pct',
+        10.00000000,
+        'Maximum total % of eligible company profit allocated across rank global profit pool tiers (TASK-V2-05)',
+        NULL,
+        NOW()
+      ),
+      (
+        'monthly_salary_require_maintenance',
+        0.00000000,
+        '0 = no personal maintenance check for monthly rank salary, 1 = require active qualifying stake >= rank minimum',
+        NULL,
+        NOW()
+      ),
+      (
+        'monthly_salary_vesting_lock_enabled',
+        0.00000000,
+        '0 = settle monthly rank salaries immediately to Main USDT Wallet, 1 = record as VESTING_LOCKED',
+        NULL,
+        NOW()
+      )
+    ON CONFLICT (config_key) DO NOTHING;
+  `);
+}
+async function ensureMarketingV2BinaryRankSchema(client) {
+  await client.exec(`
+    ALTER TABLE unilevel_leadership_ranks
+      ADD COLUMN IF NOT EXISTS required_left_leg_usd NUMERIC(20,8) NOT NULL DEFAULT 0;
+
+    ALTER TABLE unilevel_leadership_ranks
+      ADD COLUMN IF NOT EXISTS required_right_leg_usd NUMERIC(20,8) NOT NULL DEFAULT 0;
+
+    ALTER TABLE unilevel_leadership_ranks
+      ADD COLUMN IF NOT EXISTS monthly_salary_usd NUMERIC(20,8) NOT NULL DEFAULT 0;
+
+    ALTER TABLE unilevel_leadership_ranks
+      ADD COLUMN IF NOT EXISTS global_pool_share_pct NUMERIC(10,6) NOT NULL DEFAULT 0;
+  `);
+}
+async function applyMarketingV2BinaryRanksOnce(client) {
+  const markerRes = await client.query(
+    `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = $1 LIMIT 1`,
+    [V2_BINARY_RANKS_MARKER_KEY]
+  ).catch(() => ({ rows: [] }));
+  if (markerRes.rows.length > 0 && Number(markerRes.rows[0].config_value) >= 1) {
+    return { applied: false, snapshotId: null, configVersion: null };
+  }
+  return client.transaction(async (trx) => {
+    const lockMarker = await trx.query(
+      `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = $1 FOR UPDATE`,
+      [V2_BINARY_RANKS_MARKER_KEY]
+    );
+    if (lockMarker.rows.length > 0 && Number(lockMarker.rows[0].config_value) >= 1) {
+      return { applied: false, snapshotId: null, configVersion: null };
+    }
+    const beforeRes = await trx.query(
+      `
+      SELECT
+        rank_level, rank_code, rank_name,
+        ROUND(required_personal_volume_usd, 8)::text AS required_personal_volume_usd,
+        ROUND(required_team_volume_usd, 8)::text AS required_team_volume_usd,
+        ROUND(required_left_leg_usd, 8)::text AS required_left_leg_usd,
+        ROUND(required_right_leg_usd, 8)::text AS required_right_leg_usd,
+        ROUND(milestone_bonus_usd, 8)::text AS milestone_bonus_usd,
+        ROUND(monthly_salary_usd, 8)::text AS monthly_salary_usd,
+        ROUND(global_pool_share_pct, 6)::text AS global_pool_share_pct,
+        config_version
+      FROM unilevel_leadership_ranks
+      ORDER BY rank_level ASC
+      FOR UPDATE
+      `
+    );
+    const effectiveFromRes = await trx.query(`SELECT NOW()::text AS ts`);
+    const effectiveFromIso = new Date(effectiveFromRes.rows[0].ts).toISOString();
+    for (const r of MARKETING_V2_BINARY_RANKS) {
+      const combinedTeamVol = (Number(r.requiredLeftLegUsd) + Number(r.requiredRightLegUsd)).toFixed(8);
+      await trx.query(
+        `
+        INSERT INTO unilevel_leadership_ranks (
+          id, rank_level, rank_code, rank_name,
+          required_personal_volume_usd, required_team_volume_usd,
+          required_left_leg_usd, required_right_leg_usd,
+          max_single_leg_cap_pct, required_direct_active_legs,
+          required_sub_rank_code, required_sub_rank_legs,
+          milestone_bonus_usd, monthly_salary_usd, global_pool_share_pct,
+          reward_description, is_active, config_version, effective_from, updated_at
+        ) VALUES (
+          gen_random_uuid(), $1, $2, $3,
+          $4::numeric(20,8), $5::numeric(20,8),
+          $6::numeric(20,8), $7::numeric(20,8),
+          50.00000000, 0,
+          NULL, 0,
+          $8::numeric(20,8), $9::numeric(20,8), $10::numeric(10,6),
+          $11, TRUE, 2, $12::timestamptz, NOW()
+        )
+        ON CONFLICT (rank_level) DO UPDATE SET
+          rank_name = EXCLUDED.rank_name,
+          required_personal_volume_usd = EXCLUDED.required_personal_volume_usd,
+          required_team_volume_usd = EXCLUDED.required_team_volume_usd,
+          required_left_leg_usd = EXCLUDED.required_left_leg_usd,
+          required_right_leg_usd = EXCLUDED.required_right_leg_usd,
+          max_single_leg_cap_pct = EXCLUDED.max_single_leg_cap_pct,
+          required_direct_active_legs = 0,
+          required_sub_rank_code = NULL,
+          required_sub_rank_legs = 0,
+          milestone_bonus_usd = EXCLUDED.milestone_bonus_usd,
+          monthly_salary_usd = EXCLUDED.monthly_salary_usd,
+          global_pool_share_pct = EXCLUDED.global_pool_share_pct,
+          reward_description = EXCLUDED.reward_description,
+          is_active = TRUE,
+          config_version = COALESCE(unilevel_leadership_ranks.config_version, 1) + 1,
+          effective_from = EXCLUDED.effective_from,
+          updated_at = NOW()
+        `,
+        [
+          r.rankLevel,
+          r.rankCode,
+          r.rankName,
+          r.requiredPersonalUsd,
+          combinedTeamVol,
+          r.requiredLeftLegUsd,
+          r.requiredRightLegUsd,
+          r.milestoneBonusUsd,
+          r.monthlySalaryUsd,
+          r.globalPoolSharePct,
+          r.rewardDescription,
+          effectiveFromIso
+        ]
+      );
+    }
+    const afterRes = await trx.query(
+      `
+      SELECT
+        rank_level, rank_code, rank_name,
+        ROUND(required_personal_volume_usd, 8)::text AS required_personal_volume_usd,
+        ROUND(required_left_leg_usd, 8)::text AS required_left_leg_usd,
+        ROUND(required_right_leg_usd, 8)::text AS required_right_leg_usd,
+        ROUND(milestone_bonus_usd, 8)::text AS milestone_bonus_usd,
+        ROUND(monthly_salary_usd, 8)::text AS monthly_salary_usd,
+        ROUND(global_pool_share_pct, 6)::text AS global_pool_share_pct,
+        config_version
+      FROM unilevel_leadership_ranks
+      ORDER BY rank_level ASC
+      `
+    );
+    const maxConfigVersion = afterRes.rows.reduce(
+      (max, r) => Math.max(max, Number(r.config_version || 1)),
+      2
+    );
+    const snapRes = await trx.query(
+      `
+      INSERT INTO marketing_plan_config_snapshots (
+        config_type, config_version, effective_from, payload, changed_by_user_id, created_at
+      ) VALUES ('LEADERSHIP_RANK', $1, $2::timestamptz, $3::jsonb, NULL, NOW())
+      RETURNING id
+      `,
+      [
+        maxConfigVersion,
+        effectiveFromIso,
+        JSON.stringify({
+          task: "TASK-V2-04",
+          modelVersion: "v2.0-hybrid-binary-2leg-no-matching",
+          binaryMatchingEnabled: false,
+          before: beforeRes.rows,
+          after: afterRes.rows
+        })
+      ]
+    );
+    const snapshotId = snapRes.rows[0]?.id || null;
+    await trx.query(
+      `
+      INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+      VALUES ($1, NULL, 'APPLY_MARKETING_V2_BINARY_2LEG_RANKS', 'WARN', $2::jsonb, NOW())
+      `,
+      [
+        `task_v2_04_${Date.now()}`,
+        JSON.stringify({
+          task: "TASK-V2-04",
+          configVersion: maxConfigVersion,
+          effectiveFrom: effectiveFromIso,
+          snapshotId,
+          ranksUpdated: afterRes.rows.length,
+          binaryMatchingEnabled: false
+        })
+      ]
+    );
+    await trx.query(
+      `
+      INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_by_admin_id, updated_at)
+      VALUES ($1, 1.00000000, 'One-time Marketing Plan v2.0 hybrid binary 2-leg rank defaults applied (TASK-V2-04)', NULL, NOW())
+      ON CONFLICT (config_key) DO NOTHING
+      `,
+      [V2_BINARY_RANKS_MARKER_KEY]
+    );
+    return { applied: true, snapshotId, configVersion: maxConfigVersion };
+  });
+}
+async function applyMarketingV2GenerationMatrixOnce(client) {
+  const markerRes = await client.query(
+    `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = $1 LIMIT 1`,
+    [V2_GEN16_MARKER_KEY]
+  ).catch(() => ({ rows: [] }));
+  if (markerRes.rows.length > 0 && Number(markerRes.rows[0].config_value) >= 1) {
+    const sumRes = await client.query(
+      `SELECT ROUND(COALESCE(SUM(commission_pct), 0), 8)::text AS active_sum FROM unilevel_generation_configs WHERE is_active = TRUE`
+    );
+    return {
+      applied: false,
+      snapshotId: null,
+      configVersion: null,
+      totalCommissionPct: sumRes.rows[0]?.active_sum || "0.00000000"
+    };
+  }
+  return client.transaction(async (trx) => {
+    const lockMarker = await trx.query(
+      `SELECT config_value::text FROM unilevel_master_configs WHERE config_key = $1 FOR UPDATE`,
+      [V2_GEN16_MARKER_KEY]
+    );
+    if (lockMarker.rows.length > 0 && Number(lockMarker.rows[0].config_value) >= 1) {
+      const sumRes2 = await trx.query(
+        `SELECT ROUND(COALESCE(SUM(commission_pct), 0), 8)::text AS active_sum FROM unilevel_generation_configs WHERE is_active = TRUE`
+      );
+      return {
+        applied: false,
+        snapshotId: null,
+        configVersion: null,
+        totalCommissionPct: sumRes2.rows[0]?.active_sum || "0.00000000"
+      };
+    }
+    const beforeRes = await trx.query(
+      `
+      SELECT
+        generation_level,
+        ROUND(commission_pct, 8)::text AS commission_pct,
+        ROUND(required_personal_active_usd, 8)::text AS required_personal_active_usd,
+        required_direct_active_referrals,
+        is_active,
+        config_version,
+        effective_from
+      FROM unilevel_generation_configs
+      ORDER BY generation_level ASC
+      FOR UPDATE
+      `
+    );
+    const effectiveFromRes = await trx.query(`SELECT NOW()::text AS ts`);
+    const effectiveFromIso = new Date(effectiveFromRes.rows[0].ts).toISOString();
+    for (const row of MARKETING_V2_GENERATION_MATRIX) {
+      await trx.query(
+        `
+        INSERT INTO unilevel_generation_configs (
+          generation_level,
+          commission_pct,
+          required_personal_active_usd,
+          required_direct_active_referrals,
+          is_active,
+          config_version,
+          effective_from,
+          updated_at
+        ) VALUES ($1, $2::numeric(20,8), $3::numeric(20,8), $4, TRUE, 2, $5::timestamptz, NOW())
+        ON CONFLICT (generation_level) DO UPDATE SET
+          commission_pct = EXCLUDED.commission_pct,
+          required_personal_active_usd = EXCLUDED.required_personal_active_usd,
+          required_direct_active_referrals = EXCLUDED.required_direct_active_referrals,
+          is_active = TRUE,
+          config_version = COALESCE(unilevel_generation_configs.config_version, 1) + 1,
+          effective_from = EXCLUDED.effective_from,
+          updated_at = NOW()
+        `,
+        [row.level, row.commissionPct, row.minPersonalUsd, row.minDirects, effectiveFromIso]
+      );
+    }
+    const afterRes = await trx.query(
+      `
+      SELECT
+        generation_level,
+        ROUND(commission_pct, 8)::text AS commission_pct,
+        ROUND(required_personal_active_usd, 8)::text AS required_personal_active_usd,
+        required_direct_active_referrals,
+        is_active,
+        config_version,
+        effective_from
+      FROM unilevel_generation_configs
+      ORDER BY generation_level ASC
+      `
+    );
+    const sumRes = await trx.query(
+      `SELECT ROUND(COALESCE(SUM(commission_pct), 0), 8)::text AS active_sum FROM unilevel_generation_configs WHERE is_active = TRUE`
+    );
+    const activeSum = sumRes.rows[0]?.active_sum || "0.00000000";
+    if (activeSum !== "40.00000000") {
+      throw new Error(
+        `UNILEVEL_CAP_VIOLATION: Expected active 16-generation sum to equal 40.00000000%, got ${activeSum}%.`
+      );
+    }
+    const maxConfigVersion = afterRes.rows.reduce(
+      (max, r) => Math.max(max, Number(r.config_version || 1)),
+      2
+    );
+    const snapRes = await trx.query(
+      `
+      INSERT INTO marketing_plan_config_snapshots (
+        config_type,
+        config_version,
+        effective_from,
+        payload,
+        changed_by_user_id,
+        created_at
+      ) VALUES ('GENERATION_CONFIG', $1, $2::timestamptz, $3::jsonb, NULL, NOW())
+      RETURNING id
+      `,
+      [
+        maxConfigVersion,
+        effectiveFromIso,
+        JSON.stringify({
+          task: "TASK-V2-03",
+          matrixVersion: "v2.0",
+          totalCommissionPct: activeSum,
+          before: beforeRes.rows,
+          after: afterRes.rows
+        })
+      ]
+    );
+    const snapshotId = snapRes.rows[0]?.id || null;
+    await trx.query(
+      `
+      INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+      VALUES ($1, NULL, 'APPLY_MARKETING_V2_GEN16_MATRIX', 'WARN', $2::jsonb, NOW())
+      `,
+      [
+        `task_v2_03_${Date.now()}`,
+        JSON.stringify({
+          task: "TASK-V2-03",
+          configVersion: maxConfigVersion,
+          effectiveFrom: effectiveFromIso,
+          snapshotId,
+          totalCommissionPct: activeSum,
+          generationsUpdated: afterRes.rows.length
+        })
+      ]
+    );
+    await trx.query(
+      `
+      INSERT INTO unilevel_master_configs (config_key, config_value, description, updated_by_admin_id, updated_at)
+      VALUES ($1, 1.00000000, 'One-time Marketing Plan v2.0 16-generation unlock matrix applied (TASK-V2-03)', NULL, NOW())
+      ON CONFLICT (config_key) DO NOTHING
+      `,
+      [V2_GEN16_MARKER_KEY]
+    );
+    return {
+      applied: true,
+      snapshotId,
+      configVersion: maxConfigVersion,
+      totalCommissionPct: activeSum
+    };
+  });
+}
+var MARKETING_V2_BINARY_RANKS, V2_BINARY_RANKS_MARKER_KEY, MARKETING_V2_GENERATION_MATRIX, V2_GEN16_MARKER_KEY;
+var init_marketingV2DynamicConfigMigration = __esm({
+  "src/server/db/migrations/marketingV2DynamicConfigMigration.ts"() {
+    MARKETING_V2_BINARY_RANKS = [
+      {
+        rankLevel: 0,
+        rankCode: "INITIATE_MEMBER",
+        rankName: "Initiate Member",
+        requiredPersonalUsd: "0.00000000",
+        requiredLeftLegUsd: "0.00000000",
+        requiredRightLegUsd: "0.00000000",
+        milestoneBonusUsd: "0.00000000",
+        monthlySalaryUsd: "0.00000000",
+        globalPoolSharePct: "0.000000",
+        rewardDescription: "Base Operator Status"
+      },
+      {
+        rankLevel: 1,
+        rankCode: "QUANTUM_ARCHITECT",
+        rankName: "Quantum Builder",
+        requiredPersonalUsd: "500.00000000",
+        requiredLeftLegUsd: "5000.00000000",
+        requiredRightLegUsd: "5000.00000000",
+        milestoneBonusUsd: "250.00000000",
+        monthlySalaryUsd: "100.00000000",
+        globalPoolSharePct: "0.000000",
+        rewardDescription: "$250 Milestone \u2022 $100/mo Salary"
+      },
+      {
+        rankLevel: 2,
+        rankCode: "APEX_STRATEGIST",
+        rankName: "Apex Strategist",
+        requiredPersonalUsd: "1000.00000000",
+        requiredLeftLegUsd: "15000.00000000",
+        requiredRightLegUsd: "15000.00000000",
+        milestoneBonusUsd: "750.00000000",
+        monthlySalaryUsd: "300.00000000",
+        globalPoolSharePct: "1.000000",
+        rewardDescription: "$750 Milestone \u2022 $300/mo Salary \u2022 1.0% Pool"
+      },
+      {
+        rankLevel: 3,
+        rankCode: "VANGUARD_COMMANDER",
+        rankName: "Vanguard Commander",
+        requiredPersonalUsd: "2000.00000000",
+        requiredLeftLegUsd: "50000.00000000",
+        requiredRightLegUsd: "50000.00000000",
+        milestoneBonusUsd: "2500.00000000",
+        monthlySalaryUsd: "800.00000000",
+        globalPoolSharePct: "1.500000",
+        rewardDescription: "$2,500 Milestone \u2022 $800/mo Salary \u2022 1.5% Pool"
+      },
+      {
+        rankLevel: 4,
+        rankCode: "SOVEREIGN_MARSHAL",
+        rankName: "Sovereign Marshal",
+        requiredPersonalUsd: "3500.00000000",
+        requiredLeftLegUsd: "150000.00000000",
+        requiredRightLegUsd: "150000.00000000",
+        milestoneBonusUsd: "7500.00000000",
+        monthlySalaryUsd: "2000.00000000",
+        globalPoolSharePct: "2.000000",
+        rewardDescription: "$7,500 Milestone \u2022 $2,000/mo Salary \u2022 2.0% Pool"
+      },
+      {
+        rankLevel: 5,
+        rankCode: "GLOBAL_AMBASSADOR",
+        rankName: "Global Ambassador",
+        requiredPersonalUsd: "5000.00000000",
+        requiredLeftLegUsd: "500000.00000000",
+        requiredRightLegUsd: "500000.00000000",
+        milestoneBonusUsd: "25000.00000000",
+        monthlySalaryUsd: "5000.00000000",
+        globalPoolSharePct: "2.500000",
+        rewardDescription: "$25,000 Milestone \u2022 $5,000/mo Salary \u2022 2.5% Pool"
+      },
+      {
+        rankLevel: 6,
+        rankCode: "TITAN_APEX_SOVEREIGN",
+        rankName: "Titan Apex Sovereign",
+        requiredPersonalUsd: "10000.00000000",
+        requiredLeftLegUsd: "1500000.00000000",
+        requiredRightLegUsd: "1500000.00000000",
+        milestoneBonusUsd: "100000.00000000",
+        monthlySalaryUsd: "12000.00000000",
+        globalPoolSharePct: "3.000000",
+        rewardDescription: "$100,000 Milestone \u2022 $12,000/mo Salary \u2022 3.0% Pool"
+      }
+    ];
+    V2_BINARY_RANKS_MARKER_KEY = "marketing_v2_binary_2leg_ranks_applied";
+    MARKETING_V2_GENERATION_MATRIX = [
+      { level: 1, commissionPct: "10.00000000", minPersonalUsd: "200.00000000", minDirects: 1 },
+      { level: 2, commissionPct: "6.00000000", minPersonalUsd: "200.00000000", minDirects: 2 },
+      { level: 3, commissionPct: "4.00000000", minPersonalUsd: "300.00000000", minDirects: 3 },
+      { level: 4, commissionPct: "3.00000000", minPersonalUsd: "400.00000000", minDirects: 4 },
+      { level: 5, commissionPct: "2.50000000", minPersonalUsd: "500.00000000", minDirects: 5 },
+      { level: 6, commissionPct: "2.00000000", minPersonalUsd: "600.00000000", minDirects: 6 },
+      { level: 7, commissionPct: "2.00000000", minPersonalUsd: "600.00000000", minDirects: 7 },
+      { level: 8, commissionPct: "1.50000000", minPersonalUsd: "800.00000000", minDirects: 8 },
+      { level: 9, commissionPct: "1.50000000", minPersonalUsd: "800.00000000", minDirects: 9 },
+      { level: 10, commissionPct: "1.50000000", minPersonalUsd: "800.00000000", minDirects: 10 },
+      { level: 11, commissionPct: "1.00000000", minPersonalUsd: "1000.00000000", minDirects: 10 },
+      { level: 12, commissionPct: "1.00000000", minPersonalUsd: "1000.00000000", minDirects: 10 },
+      { level: 13, commissionPct: "1.00000000", minPersonalUsd: "1000.00000000", minDirects: 10 },
+      { level: 14, commissionPct: "1.00000000", minPersonalUsd: "1000.00000000", minDirects: 10 },
+      { level: 15, commissionPct: "1.00000000", minPersonalUsd: "1000.00000000", minDirects: 10 },
+      { level: 16, commissionPct: "1.00000000", minPersonalUsd: "1000.00000000", minDirects: 10 }
+    ];
+    V2_GEN16_MARKER_KEY = "marketing_v2_gen16_matrix_applied";
+  }
+});
+
 // firebase-applet-config.json
 var firebase_applet_config_default;
 var init_firebase_applet_config = __esm({
@@ -837,6 +1474,28 @@ async function recordSecurityAuditLog(client, params) {
     createdAt: new Date(row.created_at).toISOString()
   };
 }
+async function recordMarketingPlanConfigSnapshot(client, params) {
+  const effectiveIso = params.effectiveFrom instanceof Date ? params.effectiveFrom.toISOString() : new Date(params.effectiveFrom).toISOString();
+  await client.query(
+    `
+    INSERT INTO marketing_plan_config_snapshots (
+      config_type,
+      config_version,
+      effective_from,
+      payload,
+      changed_by_user_id,
+      created_at
+    ) VALUES ($1, $2, $3::timestamptz, $4::jsonb, $5, NOW())
+    `,
+    [
+      params.configType,
+      Math.max(1, Math.trunc(Number(params.configVersion) || 1)),
+      effectiveIso,
+      JSON.stringify(params.payload || {}),
+      params.changedByUserId || null
+    ]
+  );
+}
 function mapTradingTierRow(r) {
   return {
     id: r.id,
@@ -872,6 +1531,8 @@ function mapUnilevelGenerationRow(r) {
     requiredDirectActiveReferrals: Number(r.required_direct_active_referrals),
     requiredPersonalActiveUsd: formatNumeric8(r.required_personal_active_usd),
     isActive: Boolean(r.is_active),
+    configVersion: Number(r.config_version ?? 1),
+    effectiveFrom: r.effective_from ? new Date(r.effective_from).toISOString() : new Date(r.updated_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString()
   };
@@ -884,14 +1545,19 @@ function mapLeadershipRankRow(r) {
     rankName: r.rank_name,
     requiredPersonalVolumeUsd: formatNumeric8(r.required_personal_volume_usd),
     requiredTeamVolumeUsd: formatNumeric8(r.required_team_volume_usd),
+    requiredLeftLegUsd: formatNumeric8(r.required_left_leg_usd ?? 0),
+    requiredRightLegUsd: formatNumeric8(r.required_right_leg_usd ?? 0),
     maxSingleLegCapPct: formatNumeric8(r.max_single_leg_cap_pct),
     requiredDirectActiveLegs: Number(r.required_direct_active_legs),
     requiredSubRankCode: r.required_sub_rank_code || null,
     requiredSubRankLegs: Number(r.required_sub_rank_legs || 0),
     milestoneBonusUsd: formatNumeric8(r.milestone_bonus_usd),
+    monthlySalaryUsd: formatNumeric8(r.monthly_salary_usd ?? 0),
     globalPoolSharePct: formatNumeric8(r.global_pool_share_pct),
     rewardDescription: r.reward_description || null,
     isActive: Boolean(r.is_active),
+    configVersion: Number(r.config_version ?? 1),
+    effectiveFrom: r.effective_from ? new Date(r.effective_from).toISOString() : new Date(r.updated_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString()
   };
@@ -1151,7 +1817,7 @@ async function getEcosystemMasterConfig(dbClient) {
   const genesisCoreEconomics = {
     genesisNodeCap: parseNumericEconomicVal(econMap.get("GENESIS_NODE_CAP"), 1e4),
     nodeBasePriceUsd: parseNumericEconomicVal(econMap.get("NODE_BASE_PRICE_USD"), 1e3),
-    nodeDailyEmissionPhivo: parseNumericEconomicVal(econMap.get("NODE_REWARD_RATE_PER_EPOCH"), 15),
+    nodeDailyEmissionPhivo: parseNumericEconomicVal(econMap.get("NODE_REWARD_RATE_PER_EPOCH"), 0),
     phivoReferencePriceUsd: parseNumericEconomicVal(econMap.get("INTERNAL_COIN_PRICE_USDT"), 0.1),
     swapEnabled: featureSwitchesMap.phivo_instant_swap_enabled
   };
@@ -1393,7 +2059,7 @@ async function updateUnilevelGenerationConfig(params, dbClient) {
   }
   return db.transaction(async (trx) => {
     const existingRes = await trx.query(
-      `SELECT * FROM unilevel_generation_configs WHERE generation_level = $1`,
+      `SELECT * FROM unilevel_generation_configs WHERE generation_level = $1 FOR UPDATE`,
       [level]
     );
     if (existingRes.rowCount === 0) {
@@ -1404,6 +2070,10 @@ async function updateUnilevelGenerationConfig(params, dbClient) {
     const nextMinPersonalUsd = params.minPersonalActiveUsd !== void 0 ? formatNumeric8(params.minPersonalActiveUsd) : before.requiredPersonalActiveUsd;
     const nextMinDirects = params.minDirectActiveReferrals !== void 0 ? Number(params.minDirectActiveReferrals) : before.requiredDirectActiveReferrals;
     const nextIsActive = params.isActive !== void 0 ? Boolean(params.isActive) : before.isActive;
+    const nextEffectiveFrom = params.effectiveFrom ? new Date(params.effectiveFrom).toISOString() : null;
+    if (nextEffectiveFrom && Number.isNaN(new Date(nextEffectiveFrom).getTime())) {
+      throw new Error("INVALID_EFFECTIVE_FROM: effectiveFrom must be a valid ISO timestamp.");
+    }
     if (Number(nextCommissionPct) < 0 || Number(nextCommissionPct) > 100) {
       throw new Error("INVALID_COMMISSION_PCT: commissionPct must be between 0 and 100.");
     }
@@ -1436,13 +2106,26 @@ async function updateUnilevelGenerationConfig(params, dbClient) {
         required_personal_active_usd = $2::numeric(20,8),
         required_direct_active_referrals = $3,
         is_active = $4,
+        config_version = COALESCE(config_version, 1) + 1,
+        effective_from = COALESCE($6::timestamptz, NOW()),
         updated_at = CURRENT_TIMESTAMP
       WHERE generation_level = $5
       RETURNING *
       `,
-      [nextCommissionPct, nextMinPersonalUsd, nextMinDirects, nextIsActive, level]
+      [nextCommissionPct, nextMinPersonalUsd, nextMinDirects, nextIsActive, level, nextEffectiveFrom]
     );
     const after = mapUnilevelGenerationRow(updateRes.rows[0]);
+    await recordMarketingPlanConfigSnapshot(trx, {
+      configType: "GENERATION_CONFIG",
+      configVersion: after.configVersion,
+      effectiveFrom: after.effectiveFrom,
+      changedByUserId: params.adminUserId || null,
+      payload: {
+        generationLevel: level,
+        before,
+        after
+      }
+    });
     await recordSecurityAuditLog(trx, {
       traceId: params.traceId,
       actorUserId: params.adminUserId || null,
@@ -1450,6 +2133,8 @@ async function updateUnilevelGenerationConfig(params, dbClient) {
       severity: nextIsActive ? "INFO" : "WARN",
       payload: {
         generationLevel: level,
+        configVersion: after.configVersion,
+        effectiveFrom: after.effectiveFrom,
         before,
         after
       }
@@ -1460,12 +2145,12 @@ async function updateUnilevelGenerationConfig(params, dbClient) {
 async function updateUnilevelLeadershipRank(params, dbClient) {
   const db = dbClient || await getDb();
   const rankLevel = Number(params.rankLevel);
-  if (!Number.isInteger(rankLevel) || rankLevel < 0 || rankLevel > 6) {
-    throw new Error("INVALID_RANK_LEVEL: rankLevel must be an integer between 0 and 6.");
+  if (!Number.isInteger(rankLevel) || rankLevel < 0) {
+    throw new Error("INVALID_RANK_LEVEL: rankLevel must be a non-negative integer.");
   }
   return db.transaction(async (trx) => {
     const existingRes = await trx.query(
-      `SELECT * FROM unilevel_leadership_ranks WHERE rank_level = $1`,
+      `SELECT * FROM unilevel_leadership_ranks WHERE rank_level = $1 FOR UPDATE`,
       [rankLevel]
     );
     if (existingRes.rowCount === 0) {
@@ -1474,16 +2159,23 @@ async function updateUnilevelLeadershipRank(params, dbClient) {
     const before = mapLeadershipRankRow(existingRes.rows[0]);
     const nextPersonalVol = params.requiredPersonalVolumeUsd !== void 0 ? formatNumeric8(params.requiredPersonalVolumeUsd) : before.requiredPersonalVolumeUsd;
     const nextTeamVol = params.requiredTeamVolumeUsd !== void 0 ? formatNumeric8(params.requiredTeamVolumeUsd) : before.requiredTeamVolumeUsd;
+    const nextLeftLegUsd = params.requiredLeftLegUsd !== void 0 ? formatNumeric8(params.requiredLeftLegUsd) : before.requiredLeftLegUsd;
+    const nextRightLegUsd = params.requiredRightLegUsd !== void 0 ? formatNumeric8(params.requiredRightLegUsd) : before.requiredRightLegUsd;
     const nextLegCap = params.maxSingleLegCapPct !== void 0 ? formatNumeric8(params.maxSingleLegCapPct) : before.maxSingleLegCapPct;
     const nextDirectLegs = params.requiredDirectActiveLegs !== void 0 ? Number(params.requiredDirectActiveLegs) : before.requiredDirectActiveLegs;
     const nextSubRankCode = params.requiredSubRankCode !== void 0 ? params.requiredSubRankCode : before.requiredSubRankCode;
     const nextSubRankLegs = params.requiredSubRankLegs !== void 0 ? Number(params.requiredSubRankLegs) : before.requiredSubRankLegs;
     const nextMilestoneBonus = params.milestoneBonusUsd !== void 0 ? formatNumeric8(params.milestoneBonusUsd) : before.milestoneBonusUsd;
+    const nextMonthlySalary = params.monthlySalaryUsd !== void 0 ? formatNumeric8(params.monthlySalaryUsd) : before.monthlySalaryUsd;
     const nextPoolShare = params.globalPoolSharePct !== void 0 ? formatNumeric8(params.globalPoolSharePct) : before.globalPoolSharePct;
     const nextRewardDesc = params.rewardDescription !== void 0 ? params.rewardDescription : before.rewardDescription;
     const nextIsActive = params.isActive !== void 0 ? Boolean(params.isActive) : before.isActive;
-    if (Number(nextPersonalVol) < 0 || Number(nextTeamVol) < 0 || Number(nextMilestoneBonus) < 0) {
-      throw new Error("INVALID_RANK_THRESHOLDS: Volume and milestone bonus values cannot be negative.");
+    const nextEffectiveFrom = params.effectiveFrom ? new Date(params.effectiveFrom).toISOString() : null;
+    if (nextEffectiveFrom && Number.isNaN(new Date(nextEffectiveFrom).getTime())) {
+      throw new Error("INVALID_EFFECTIVE_FROM: effectiveFrom must be a valid ISO timestamp.");
+    }
+    if (Number(nextPersonalVol) < 0 || Number(nextTeamVol) < 0 || Number(nextLeftLegUsd) < 0 || Number(nextRightLegUsd) < 0 || Number(nextMilestoneBonus) < 0 || Number(nextMonthlySalary) < 0) {
+      throw new Error("INVALID_RANK_THRESHOLDS: Volume, milestone bonus, and salary values cannot be negative.");
     }
     if (Number(nextLegCap) <= 0 || Number(nextLegCap) > 100) {
       throw new Error("INVALID_LEG_CAP: maxSingleLegCapPct must be > 0 and <= 100.");
@@ -1494,14 +2186,19 @@ async function updateUnilevelLeadershipRank(params, dbClient) {
       SET
         required_personal_volume_usd = $1::numeric(20,8),
         required_team_volume_usd = $2::numeric(20,8),
+        required_left_leg_usd = $13::numeric(20,8),
+        required_right_leg_usd = $14::numeric(20,8),
         max_single_leg_cap_pct = $3::numeric(20,8),
         required_direct_active_legs = $4,
         required_sub_rank_code = $5,
         required_sub_rank_legs = $6,
         milestone_bonus_usd = $7::numeric(20,8),
-        global_pool_share_pct = $8::numeric(20,8),
+        monthly_salary_usd = $15::numeric(20,8),
+        global_pool_share_pct = $8::numeric(10,6),
         reward_description = $9,
         is_active = $10,
+        config_version = COALESCE(config_version, 1) + 1,
+        effective_from = COALESCE($12::timestamptz, NOW()),
         updated_at = CURRENT_TIMESTAMP
       WHERE rank_level = $11
       RETURNING *
@@ -1517,10 +2214,26 @@ async function updateUnilevelLeadershipRank(params, dbClient) {
         nextPoolShare,
         nextRewardDesc,
         nextIsActive,
-        rankLevel
+        rankLevel,
+        nextEffectiveFrom,
+        nextLeftLegUsd,
+        nextRightLegUsd,
+        nextMonthlySalary
       ]
     );
     const after = mapLeadershipRankRow(updateRes.rows[0]);
+    await recordMarketingPlanConfigSnapshot(trx, {
+      configType: "LEADERSHIP_RANK",
+      configVersion: after.configVersion,
+      effectiveFrom: after.effectiveFrom,
+      changedByUserId: params.adminUserId || null,
+      payload: {
+        rankLevel,
+        rankCode: after.rankCode,
+        before,
+        after
+      }
+    });
     await recordSecurityAuditLog(trx, {
       traceId: params.traceId,
       actorUserId: params.adminUserId || null,
@@ -1529,6 +2242,8 @@ async function updateUnilevelLeadershipRank(params, dbClient) {
       payload: {
         rankLevel,
         rankCode: after.rankCode,
+        configVersion: after.configVersion,
+        effectiveFrom: after.effectiveFrom,
         before,
         after
       }
@@ -1659,6 +2374,28 @@ async function updateMasterConfigNumeric(params, dbClient) {
       `,
       [key, formatted8, params.adminUserId || null]
     );
+    const verRes = await trx.query(
+      `
+      SELECT COALESCE(MAX(config_version), 0)::int + 1 AS next_ver
+      FROM marketing_plan_config_snapshots
+      WHERE config_type = 'ECONOMIC_PARAM'
+        AND payload->>'configKey' = $1
+      `,
+      [key]
+    );
+    const nextConfigVersion = Number(verRes.rows[0]?.next_ver || 1);
+    const effectiveIso = new Date(upsertRes.rows[0].updated_at).toISOString();
+    await recordMarketingPlanConfigSnapshot(trx, {
+      configType: "ECONOMIC_PARAM",
+      configVersion: nextConfigVersion,
+      effectiveFrom: effectiveIso,
+      changedByUserId: params.adminUserId || null,
+      payload: {
+        configKey: key,
+        previousValue,
+        newValue: formatted4
+      }
+    });
     await recordSecurityAuditLog(trx, {
       traceId: params.traceId,
       actorUserId: params.adminUserId || null,
@@ -1666,6 +2403,7 @@ async function updateMasterConfigNumeric(params, dbClient) {
       severity: "WARN",
       payload: {
         configKey: key,
+        configVersion: nextConfigVersion,
         previousValue,
         newValue: formatted4
       }
@@ -1673,7 +2411,7 @@ async function updateMasterConfigNumeric(params, dbClient) {
     return {
       configKey: upsertRes.rows[0].config_key,
       configValue: upsertRes.rows[0].config_value,
-      updatedAt: new Date(upsertRes.rows[0].updated_at).toISOString()
+      updatedAt: effectiveIso
     };
   });
 }
@@ -3063,12 +3801,12 @@ async function getNodeRewardRatePerEpoch(dbClient) {
       const num = Number(
         val.ratePhivo !== void 0 ? val.ratePhivo : val.rateUsd !== void 0 ? val.rateUsd : val.rewardPerNode !== void 0 ? val.rewardPerNode : NaN
       );
-      return isNaN(num) || num <= 0 ? 15 : num;
+      return Number.isFinite(num) && num > 0 ? num : null;
     }
     const rate = Number(cfg.configValue);
-    return isNaN(rate) || rate <= 0 ? 15 : rate;
+    return Number.isFinite(rate) && rate > 0 ? rate : null;
   }
-  return 15;
+  return null;
 }
 async function getInternalCoinPrice() {
   const cfg = await getEconomicConfigByKey("INTERNAL_COIN_PRICE_USDT");
@@ -3206,6 +3944,275 @@ var init_economicService = __esm({
   }
 });
 
+// src/server/services/qualifyingStakeService.ts
+async function getQualifyingStakePolicy(client) {
+  const nodeBasePrice = await getNodeBasePriceUsd(client).catch(() => 1e3);
+  const cfgRes = await client.query(
+    `
+      SELECT config_key, ROUND(config_value, 8)::text AS config_value
+      FROM unilevel_master_configs
+      WHERE config_key IN (
+        'include_promo_nodes_in_qualification',
+        'include_matured_nodes_in_qualification',
+        'min_active_sponsor_qualifying_usd'
+      )
+      `
+  ).catch(() => ({ rows: [] }));
+  const map = /* @__PURE__ */ new Map();
+  for (const row of cfgRes.rows) {
+    map.set(row.config_key, row.config_value);
+  }
+  const includePromo = Number(map.get("include_promo_nodes_in_qualification") ?? 0) > 0;
+  const includeMatured = Number(map.get("include_matured_nodes_in_qualification") ?? 0) > 0;
+  const rawMinSponsor = map.get("min_active_sponsor_qualifying_usd");
+  let minSponsorScaled = parseAmountToScaledBigInt(DEFAULT_MIN_ACTIVE_SPONSOR_QUALIFYING_USD);
+  if (rawMinSponsor !== void 0) {
+    const parsedScaled = parseAmountToScaledBigInt(rawMinSponsor);
+    if (parsedScaled >= 0n) {
+      minSponsorScaled = parsedScaled;
+    }
+  }
+  const defaultNodeBasePriceUsd = formatScaledBigInt(
+    parseAmountToScaledBigInt(nodeBasePrice > 0 ? nodeBasePrice : 1e3)
+  );
+  return {
+    includePromoNodesInQualification: includePromo,
+    includeMaturedNodesInQualification: includeMatured,
+    minActiveSponsorQualifyingUsd: formatScaledBigInt(minSponsorScaled),
+    minActiveSponsorQualifyingScaled: minSponsorScaled,
+    defaultNodeBasePriceUsd
+  };
+}
+async function hasPromoRedemptionsTable(client) {
+  try {
+    const res = await client.query(
+      `
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'promotional_offer_redemptions'
+      ) AS exists_flag
+      `
+    );
+    return Boolean(res.rows[0]?.exists_flag);
+  } catch {
+    return false;
+  }
+}
+function buildPromoNodeConditionSql(hasPromoTable) {
+  if (!hasPromoTable) {
+    return `(COALESCE(n.purchase_price_usd, $2::numeric(20,8)) <= 0)`;
+  }
+  return `(
+    COALESCE(n.purchase_price_usd, $2::numeric(20,8)) <= 0
+    OR EXISTS (
+      SELECT 1
+      FROM promotional_offer_redemptions por
+      WHERE por.allocated_node_id = n.id
+        OR (
+          por.allocated_nodes IS NOT NULL
+          AND jsonb_typeof(por.allocated_nodes) = 'array'
+          AND por.allocated_nodes @> jsonb_build_array(jsonb_build_object('nodeId', n.id::text))
+        )
+    )
+  )`;
+}
+function buildBreakdownFromRow(userId, row, policy) {
+  const tradingScaled = parseAmountToScaledBigInt(row?.trading_active_usd || "0");
+  const vaultScaled = parseAmountToScaledBigInt(row?.vault_active_usd || "0");
+  const paidNodeScaled = parseAmountToScaledBigInt(row?.paid_node_active_usd || "0");
+  const promoNodeScaled = parseAmountToScaledBigInt(row?.promo_node_active_usd || "0");
+  const maturedNodeScaled = parseAmountToScaledBigInt(row?.matured_node_usd || "0");
+  const paidActiveCount = Number(row?.paid_active_nodes_count || 0);
+  const promoActiveCount = Number(row?.promo_active_nodes_count || 0);
+  const maturedCount = Number(row?.matured_nodes_count || 0);
+  const totalActiveCount = Number(row?.total_active_nodes_count || 0);
+  let qualifyingStakeScaled = vaultScaled + paidNodeScaled;
+  let qualifyingNodesCount = paidActiveCount;
+  if (policy.includePromoNodesInQualification) {
+    qualifyingStakeScaled += promoNodeScaled;
+    qualifyingNodesCount += promoActiveCount;
+  }
+  if (policy.includeMaturedNodesInQualification) {
+    qualifyingStakeScaled += maturedNodeScaled;
+    qualifyingNodesCount += maturedCount;
+  }
+  return {
+    userId,
+    chronoVaultActiveUsd: formatScaledBigInt(vaultScaled),
+    chronoVaultActiveScaled: vaultScaled,
+    genesisNodeActiveUsd: formatScaledBigInt(paidNodeScaled),
+    genesisNodeActiveScaled: paidNodeScaled,
+    promoNodeActiveUsd: formatScaledBigInt(promoNodeScaled),
+    promoNodeActiveScaled: promoNodeScaled,
+    promoNodesCount: promoActiveCount,
+    maturedNodeUsd: formatScaledBigInt(maturedNodeScaled),
+    maturedNodeScaled,
+    maturedNodesCount: maturedCount,
+    tradingPoolActiveUsd: formatScaledBigInt(tradingScaled),
+    nonQualifyingTradingPoolUsd: formatScaledBigInt(tradingScaled),
+    tradingPoolActiveScaled: tradingScaled,
+    activeNodesCount: totalActiveCount,
+    qualifyingNodesCount,
+    qualifyingStakeUsd: formatScaledBigInt(qualifyingStakeScaled),
+    qualifyingStakeScaled,
+    policy: {
+      includePromoNodesInQualification: policy.includePromoNodesInQualification,
+      includeMaturedNodesInQualification: policy.includeMaturedNodesInQualification,
+      minActiveSponsorQualifyingUsd: policy.minActiveSponsorQualifyingUsd
+    }
+  };
+}
+async function getUserQualifyingStakeBreakdown(client, userId, preloadedPolicy) {
+  const map = await getBatchQualifyingStakeBreakdowns(client, [userId], preloadedPolicy);
+  return map.get(userId) || buildBreakdownFromRow(userId, void 0, preloadedPolicy || await getQualifyingStakePolicy(client));
+}
+async function getBatchQualifyingStakeBreakdowns(client, userIds, preloadedPolicy) {
+  const result = /* @__PURE__ */ new Map();
+  const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return result;
+  }
+  const policy = preloadedPolicy || await getQualifyingStakePolicy(client);
+  const hasPromoTable = await hasPromoRedemptionsTable(client);
+  const promoPredicate = buildPromoNodeConditionSql(hasPromoTable);
+  const res = await client.query(
+    `
+    WITH target_users AS (
+      SELECT DISTINCT UNNEST($1::uuid[]) AS user_id
+    ),
+    trading_agg AS (
+      SELECT user_id, COALESCE(SUM(principal_amount), 0) AS trading_active_usd
+      FROM user_trading_positions
+      WHERE status = 'ACTIVE' AND user_id = ANY($1::uuid[])
+      GROUP BY user_id
+    ),
+    vault_agg AS (
+      SELECT user_id, COALESCE(SUM(principal_amount), 0) AS vault_active_usd
+      FROM user_vault_positions
+      WHERE status = 'ACTIVE' AND user_id = ANY($1::uuid[])
+      GROUP BY user_id
+    ),
+    node_classified AS (
+      SELECT
+        n.owner_user_id AS user_id,
+        n.status,
+        COALESCE(n.purchase_price_usd, $2::numeric(20,8)) AS effective_price_usd,
+        ${promoPredicate} AS is_promo
+      FROM nodes n
+      WHERE n.owner_user_id = ANY($1::uuid[])
+        AND n.status IN ('ACTIVE', 'EMITTING', 'MATURED')
+    ),
+    node_agg AS (
+      SELECT
+        user_id,
+        COALESCE(SUM(CASE WHEN status IN ('ACTIVE', 'EMITTING') AND NOT is_promo THEN effective_price_usd ELSE 0 END), 0) AS paid_node_active_usd,
+        COUNT(*) FILTER (WHERE status IN ('ACTIVE', 'EMITTING') AND NOT is_promo)::int AS paid_active_nodes_count,
+        COALESCE(SUM(CASE WHEN status IN ('ACTIVE', 'EMITTING') AND is_promo THEN effective_price_usd ELSE 0 END), 0) AS promo_node_active_usd,
+        COUNT(*) FILTER (WHERE status IN ('ACTIVE', 'EMITTING') AND is_promo)::int AS promo_active_nodes_count,
+        COALESCE(SUM(CASE WHEN status = 'MATURED' THEN effective_price_usd ELSE 0 END), 0) AS matured_node_usd,
+        COUNT(*) FILTER (WHERE status = 'MATURED')::int AS matured_nodes_count,
+        COUNT(*) FILTER (WHERE status IN ('ACTIVE', 'EMITTING'))::int AS total_active_nodes_count
+      FROM node_classified
+      GROUP BY user_id
+    )
+    SELECT
+      tu.user_id,
+      ROUND(COALESCE(ta.trading_active_usd, 0), 8)::text AS trading_active_usd,
+      ROUND(COALESCE(va.vault_active_usd, 0), 8)::text AS vault_active_usd,
+      ROUND(COALESCE(na.paid_node_active_usd, 0), 8)::text AS paid_node_active_usd,
+      COALESCE(na.paid_active_nodes_count, 0)::int AS paid_active_nodes_count,
+      ROUND(COALESCE(na.promo_node_active_usd, 0), 8)::text AS promo_node_active_usd,
+      COALESCE(na.promo_active_nodes_count, 0)::int AS promo_active_nodes_count,
+      ROUND(COALESCE(na.matured_node_usd, 0), 8)::text AS matured_node_usd,
+      COALESCE(na.matured_nodes_count, 0)::int AS matured_nodes_count,
+      COALESCE(na.total_active_nodes_count, 0)::int AS total_active_nodes_count
+    FROM target_users tu
+    LEFT JOIN trading_agg ta ON ta.user_id = tu.user_id
+    LEFT JOIN vault_agg va ON va.user_id = tu.user_id
+    LEFT JOIN node_agg na ON na.user_id = tu.user_id
+    `,
+    [uniqueIds, policy.defaultNodeBasePriceUsd]
+  );
+  const byId = new Map(res.rows.map((r) => [r.user_id, r]));
+  for (const uid of uniqueIds) {
+    result.set(uid, buildBreakdownFromRow(uid, byId.get(uid), policy));
+  }
+  return result;
+}
+async function countDirectActiveQualifyingSponsors(client, sponsorUserId, preloadedPolicy) {
+  const policy = preloadedPolicy || await getQualifyingStakePolicy(client);
+  const hasPromoTable = await hasPromoRedemptionsTable(client);
+  const promoPredicate = buildPromoNodeConditionSql(hasPromoTable);
+  const res = await client.query(
+    `
+    WITH directs AS (
+      SELECT DISTINCT ur.user_id
+      FROM user_referrals ur
+      WHERE ur.sponsor_user_id = $1
+    ),
+    vault_agg AS (
+      SELECT uvp.user_id, COALESCE(SUM(uvp.principal_amount), 0) AS vault_active_usd
+      FROM user_vault_positions uvp
+      JOIN directs d ON d.user_id = uvp.user_id
+      WHERE uvp.status = 'ACTIVE'
+      GROUP BY uvp.user_id
+    ),
+    node_classified AS (
+      SELECT
+        n.owner_user_id AS user_id,
+        n.status,
+        COALESCE(n.purchase_price_usd, $2::numeric(20,8)) AS effective_price_usd,
+        ${promoPredicate} AS is_promo
+      FROM nodes n
+      JOIN directs d ON d.user_id = n.owner_user_id
+      WHERE n.status IN ('ACTIVE', 'EMITTING', 'MATURED')
+    ),
+    node_agg AS (
+      SELECT
+        user_id,
+        COALESCE(SUM(CASE WHEN status IN ('ACTIVE', 'EMITTING') AND NOT is_promo THEN effective_price_usd ELSE 0 END), 0) AS paid_node_active_usd,
+        COALESCE(SUM(CASE WHEN status IN ('ACTIVE', 'EMITTING') AND is_promo THEN effective_price_usd ELSE 0 END), 0) AS promo_node_active_usd,
+        COALESCE(SUM(CASE WHEN status = 'MATURED' THEN effective_price_usd ELSE 0 END), 0) AS matured_node_usd
+      FROM node_classified
+      GROUP BY user_id
+    ),
+    qualifying AS (
+      SELECT
+        d.user_id,
+        (
+          COALESCE(va.vault_active_usd, 0)
+          + COALESCE(na.paid_node_active_usd, 0)
+          + CASE WHEN $3::boolean THEN COALESCE(na.promo_node_active_usd, 0) ELSE 0 END
+          + CASE WHEN $4::boolean THEN COALESCE(na.matured_node_usd, 0) ELSE 0 END
+        ) AS qualifying_usd
+      FROM directs d
+      LEFT JOIN vault_agg va ON va.user_id = d.user_id
+      LEFT JOIN node_agg na ON na.user_id = d.user_id
+    )
+    SELECT COUNT(*)::int AS qualified_count
+    FROM qualifying
+    WHERE qualifying_usd >= $5::numeric(20,8)
+      AND qualifying_usd > 0
+    `,
+    [
+      sponsorUserId,
+      policy.defaultNodeBasePriceUsd,
+      policy.includePromoNodesInQualification,
+      policy.includeMaturedNodesInQualification,
+      policy.minActiveSponsorQualifyingUsd
+    ]
+  );
+  return Number(res.rows[0]?.qualified_count || 0);
+}
+var DEFAULT_MIN_ACTIVE_SPONSOR_QUALIFYING_USD;
+var init_qualifyingStakeService = __esm({
+  "src/server/services/qualifyingStakeService.ts"() {
+    init_economicService();
+    init_tradingPoolService();
+    DEFAULT_MIN_ACTIVE_SPONSOR_QUALIFYING_USD = "200.00000000";
+  }
+});
+
 // src/server/services/roiGenerationService.ts
 var roiGenerationService_exports = {};
 __export(roiGenerationService_exports, {
@@ -3242,76 +4249,31 @@ async function withUnilevelBatchLock(fn) {
   }
 }
 async function getUserActiveInvestmentBreakdownUsd(client, userId) {
-  const nodeBasePrice = await getNodeBasePriceUsd(client).catch(() => 1e3);
-  const defaultNodePriceStr = formatScaledBigInt(parseAmountToScaledBigInt(nodeBasePrice));
-  const res = await client.query(
-    `
-    SELECT
-      COALESCE(
-        (SELECT ROUND(COALESCE(SUM(principal_amount), 0), 8)::text
-         FROM user_trading_positions
-         WHERE user_id = $1 AND status = 'ACTIVE'),
-        '0.00000000'
-      ) AS trading_active_usd,
-      COALESCE(
-        (SELECT ROUND(COALESCE(SUM(principal_amount), 0), 8)::text
-         FROM user_vault_positions
-         WHERE user_id = $1 AND status = 'ACTIVE'),
-        '0.00000000'
-      ) AS vault_active_usd,
-      COALESCE(
-        (SELECT ROUND(COALESCE(SUM(COALESCE(purchase_price_usd, $2::numeric(20,8))), 0), 8)::text
-         FROM nodes
-         WHERE owner_user_id = $1 AND status IN ('ACTIVE', 'EMITTING')),
-        '0.00000000'
-      ) AS node_active_usd,
-      COALESCE(
-        (SELECT COUNT(*)::int
-         FROM nodes
-         WHERE owner_user_id = $1 AND status IN ('ACTIVE', 'EMITTING')),
-        0
-      ) AS active_nodes_count
-    `,
-    [userId, defaultNodePriceStr]
-  );
-  const row = res.rows[0];
-  const tradingScaled = parseAmountToScaledBigInt(row?.trading_active_usd || "0");
-  const vaultScaled = parseAmountToScaledBigInt(row?.vault_active_usd || "0");
-  const nodeScaled = parseAmountToScaledBigInt(row?.node_active_usd || "0");
-  const totalActiveScaled = tradingScaled + vaultScaled + nodeScaled;
+  const qs = await getUserQualifyingStakeBreakdown(client, userId);
   return {
-    totalActiveUsd: formatScaledBigInt(totalActiveScaled),
-    totalActiveScaled,
-    tradingPoolActiveUsd: formatScaledBigInt(tradingScaled),
-    chronoVaultActiveUsd: formatScaledBigInt(vaultScaled),
-    genesisNodeActiveUsd: formatScaledBigInt(nodeScaled),
-    activeNodesCount: Number(row?.active_nodes_count || 0)
+    totalActiveUsd: qs.qualifyingStakeUsd,
+    totalActiveScaled: qs.qualifyingStakeScaled,
+    qualifyingStakeUsd: qs.qualifyingStakeUsd,
+    qualifyingStakeScaled: qs.qualifyingStakeScaled,
+    tradingPoolActiveUsd: qs.tradingPoolActiveUsd,
+    nonQualifyingTradingPoolUsd: qs.nonQualifyingTradingPoolUsd,
+    chronoVaultActiveUsd: qs.chronoVaultActiveUsd,
+    genesisNodeActiveUsd: qs.genesisNodeActiveUsd,
+    promoNodeActiveUsd: qs.promoNodeActiveUsd,
+    promoNodesCount: qs.promoNodesCount,
+    maturedNodeUsd: qs.maturedNodeUsd,
+    maturedNodesCount: qs.maturedNodesCount,
+    activeNodesCount: qs.activeNodesCount,
+    qualifyingNodesCount: qs.qualifyingNodesCount,
+    policy: qs.policy
   };
 }
 async function getUserActiveInvestmentUsd(client, userId) {
   const breakdown = await getUserActiveInvestmentBreakdownUsd(client, userId);
-  return breakdown.totalActiveUsd;
+  return breakdown.qualifyingStakeUsd;
 }
 async function getUserDirectActiveSponsorsCount(client, userId) {
-  const directsRes = await client.query(
-    `
-    SELECT DISTINCT ur.user_id
-    FROM user_referrals ur
-    WHERE ur.sponsor_user_id = $1
-    `,
-    [userId]
-  );
-  if (directsRes.rowCount === 0) {
-    return 0;
-  }
-  let activeDirectsCount = 0;
-  for (const row of directsRes.rows) {
-    const activeUsdStr = await getUserActiveInvestmentUsd(client, row.user_id);
-    if (parseAmountToScaledBigInt(activeUsdStr) > 0n) {
-      activeDirectsCount++;
-    }
-  }
-  return activeDirectsCount;
+  return countDirectActiveQualifyingSponsors(client, userId);
 }
 async function evaluateUserGenerationMatrix(client, userId) {
   const [breakdown, directActiveSponsorsCount, configsRes] = await Promise.all([
@@ -3759,10 +4721,11 @@ async function processPendingUnilevelYieldEvents(limit = 200) {
       SELECT id
       FROM unilevel_yield_events
       WHERE processing_status = 'PENDING'
+        AND COALESCE(retry_count, 0) < $2
       ORDER BY created_at ASC, id ASC
       LIMIT $1
       `,
-      [safeLimit]
+      [safeLimit, MAX_YIELD_EVENT_RETRIES]
     );
     let eventsProcessed = 0;
     let totalSettledPayoutsCount = 0;
@@ -3771,32 +4734,74 @@ async function processPendingUnilevelYieldEvents(limit = 200) {
     let totalRoyaltyScaled = 0n;
     const touchedEpochDates = /* @__PURE__ */ new Set();
     for (const candidate of candidateIdsRes.rows) {
-      const outcome = await db.transaction(async (trx) => {
-        const lockedRes = await trx.query(
-          `
-          SELECT
-            id,
-            source_product_type,
-            source_yield_id,
-            source_user_id,
-            epoch_date::text AS epoch_date,
-            ROUND(source_roi_usd, 8)::text AS source_roi_usd,
-            CASE WHEN raw_token_amount IS NULL THEN NULL ELSE ROUND(raw_token_amount, 8)::text END AS raw_token_amount,
-            CASE WHEN token_reference_price_usd IS NULL THEN NULL ELSE ROUND(token_reference_price_usd, 8)::text END AS token_reference_price_usd,
-            processing_status
-          FROM unilevel_yield_events
-          WHERE id = $1
-            AND processing_status = 'PENDING'
-          FOR UPDATE SKIP LOCKED
-          `,
-          [candidate.id]
-        );
-        if (lockedRes.rowCount === 0) {
-          return null;
+      let outcome = null;
+      try {
+        outcome = await db.transaction(async (trx) => {
+          const lockedRes = await trx.query(
+            `
+            SELECT
+              id,
+              source_product_type,
+              source_yield_id,
+              source_user_id,
+              epoch_date::text AS epoch_date,
+              ROUND(source_roi_usd, 8)::text AS source_roi_usd,
+              CASE WHEN raw_token_amount IS NULL THEN NULL ELSE ROUND(raw_token_amount, 8)::text END AS raw_token_amount,
+              CASE WHEN token_reference_price_usd IS NULL THEN NULL ELSE ROUND(token_reference_price_usd, 8)::text END AS token_reference_price_usd,
+              processing_status,
+              COALESCE(retry_count, 0)::int AS retry_count
+            FROM unilevel_yield_events
+            WHERE id = $1
+              AND processing_status = 'PENDING'
+              AND COALESCE(retry_count, 0) < $2
+            FOR UPDATE SKIP LOCKED
+            `,
+            [candidate.id, MAX_YIELD_EVENT_RETRIES]
+          );
+          if (lockedRes.rowCount === 0) {
+            return null;
+          }
+          const eventRow = lockedRes.rows[0];
+          return processSingleUnilevelYieldEvent(trx, eventRow);
+        });
+      } catch (eventErr) {
+        const errMsg = String(eventErr?.message || eventErr || "Unknown processing error").slice(0, 2e3);
+        try {
+          const failRes = await db.query(
+            `
+            UPDATE unilevel_yield_events
+            SET
+              retry_count = COALESCE(retry_count, 0) + 1,
+              last_error_message = $2,
+              processing_status = CASE
+                WHEN COALESCE(retry_count, 0) + 1 >= $3 THEN 'FAILED'
+                ELSE processing_status
+              END,
+              failed_at = CASE
+                WHEN COALESCE(retry_count, 0) + 1 >= $3 THEN NOW()
+                ELSE failed_at
+              END
+            WHERE id = $1
+              AND processing_status = 'PENDING'
+            RETURNING retry_count, processing_status
+            `,
+            [candidate.id, errMsg, MAX_YIELD_EVENT_RETRIES]
+          );
+          const failRow = failRes.rows[0];
+          if (failRow?.processing_status === "FAILED") {
+            console.error(
+              `[RoiGenerationService] Event ${candidate.id} marked FAILED after ${failRow.retry_count} attempts: ${errMsg}`
+            );
+          } else {
+            console.warn(
+              `[RoiGenerationService] Event ${candidate.id} failed (attempt ${failRow?.retry_count ?? "?"} / ${MAX_YIELD_EVENT_RETRIES}): ${errMsg}`
+            );
+          }
+        } catch (recordErr) {
+          console.error(`[RoiGenerationService] Failed to record retry state for event ${candidate.id}:`, recordErr);
         }
-        const eventRow = lockedRes.rows[0];
-        return processSingleUnilevelYieldEvent(trx, eventRow);
-      });
+        continue;
+      }
       if (outcome) {
         eventsProcessed++;
         totalSettledPayoutsCount += outcome.settledPayoutsCount;
@@ -4039,17 +5044,18 @@ function startUnilevelRoyaltyScheduler() {
     "[UnilevelRoyaltyScheduler] 16-Generation Unilevel ROI-on-ROI outbox processor initialized."
   );
 }
-var UNILEVEL_BATCH_ADVISORY_LOCK_KEY, unilevelBatchLock, MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED, unilevelRoyaltySchedulerStarted, unilevelRoyaltyIntervalHandle;
+var UNILEVEL_BATCH_ADVISORY_LOCK_KEY, unilevelBatchLock, MAX_YIELD_EVENT_RETRIES, MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED, unilevelRoyaltySchedulerStarted, unilevelRoyaltyIntervalHandle;
 var init_roiGenerationService = __esm({
   "src/server/services/roiGenerationService.ts"() {
     init_db();
     init_idGenerator();
     init_tradingPoolService();
     init_tradingYieldEpochService();
-    init_economicService();
     init_unilevelConfigService();
+    init_qualifyingStakeService();
     UNILEVEL_BATCH_ADVISORY_LOCK_KEY = 71001002;
     unilevelBatchLock = Promise.resolve();
+    MAX_YIELD_EVENT_RETRIES = 5;
     MAX_TOTAL_GENERATION_COMMISSION_PCT_SCALED = 4000000000n;
     unilevelRoyaltySchedulerStarted = false;
     unilevelRoyaltyIntervalHandle = null;
@@ -4060,8 +5066,10 @@ var init_roiGenerationService = __esm({
 var unilevelRankService_exports = {};
 __export(unilevelRankService_exports, {
   computeCappedTeamVolumeForRank: () => computeCappedTeamVolumeForRank,
+  computeUserBinaryLegVolumes: () => computeUserBinaryLegVolumes,
   decomposeUserDirectLegs: () => decomposeUserDirectLegs,
   evaluateAllUsersUnilevelRanks: () => evaluateAllUsersUnilevelRanks,
+  evaluateAndPromoteSingleUserInTx: () => evaluateAndPromoteSingleUserInTx,
   evaluateAndPromoteUserAndAncestors: () => evaluateAndPromoteUserAndAncestors,
   evaluateAndPromoteUserRank: () => evaluateAndPromoteUserRank,
   getLeadershipRanksConfig: () => getLeadershipRanksConfig,
@@ -4080,16 +5088,19 @@ async function getLeadershipRanksConfig(client) {
       rank_name,
       ROUND(required_personal_volume_usd, 8)::text AS required_personal_volume_usd,
       ROUND(required_team_volume_usd, 8)::text AS required_team_volume_usd,
+      ROUND(COALESCE(required_left_leg_usd, 0), 8)::text AS required_left_leg_usd,
+      ROUND(COALESCE(required_right_leg_usd, 0), 8)::text AS required_right_leg_usd,
       ROUND(max_single_leg_cap_pct, 8)::text AS max_single_leg_cap_pct,
       required_direct_active_legs,
       required_sub_rank_code,
       required_sub_rank_legs,
       ROUND(milestone_bonus_usd, 8)::text AS milestone_bonus_usd,
+      ROUND(COALESCE(monthly_salary_usd, 0), 8)::text AS monthly_salary_usd,
       ROUND(global_pool_share_pct, 8)::text AS global_pool_share_pct,
       reward_description,
       is_active
     FROM unilevel_leadership_ranks
-    WHERE rank_level BETWEEN 0 AND 6
+    WHERE rank_level >= 0
     ORDER BY rank_level ASC
     `
   );
@@ -4100,8 +5111,11 @@ async function getLeadershipRanksConfig(client) {
   return res.rows.map((row) => {
     const reqPersonalScaled = parseAmountToScaledBigInt(row.required_personal_volume_usd);
     const reqTeamScaled = parseAmountToScaledBigInt(row.required_team_volume_usd);
+    const reqLeftScaled = parseAmountToScaledBigInt(row.required_left_leg_usd || "0");
+    const reqRightScaled = parseAmountToScaledBigInt(row.required_right_leg_usd || "0");
     const capPctScaled = parseAmountToScaledBigInt(row.max_single_leg_cap_pct);
     const bonusScaled = parseAmountToScaledBigInt(row.milestone_bonus_usd);
+    const salaryScaled = parseAmountToScaledBigInt(row.monthly_salary_usd || "0");
     const { yieldAmountStr: perLegCapUsd, yieldAmountScaled: perLegCapScaled } = reqTeamScaled > 0n ? calculateDailyYieldExact(
       formatScaledBigInt(reqTeamScaled),
       formatScaledBigInt(capPctScaled)
@@ -4117,6 +5131,10 @@ async function getLeadershipRanksConfig(client) {
       requiredPersonalVolumeScaled: reqPersonalScaled,
       requiredTeamVolumeUsd: formatScaledBigInt(reqTeamScaled),
       requiredTeamVolumeScaled: reqTeamScaled,
+      requiredLeftLegUsd: formatScaledBigInt(reqLeftScaled),
+      requiredLeftLegScaled: reqLeftScaled,
+      requiredRightLegUsd: formatScaledBigInt(reqRightScaled),
+      requiredRightLegScaled: reqRightScaled,
       maxSingleLegCapPct: formatScaledBigInt(capPctScaled),
       maxSingleLegCapPctScaled: capPctScaled,
       perLegCapUsd,
@@ -4127,6 +5145,8 @@ async function getLeadershipRanksConfig(client) {
       requiredSubRankLegs: Number(row.required_sub_rank_legs || 0),
       milestoneBonusUsd: formatScaledBigInt(bonusScaled),
       milestoneBonusScaled: bonusScaled,
+      monthlySalaryUsd: formatScaledBigInt(salaryScaled),
+      monthlySalaryScaled: salaryScaled,
       globalPoolSharePct: formatScaledBigInt(parseAmountToScaledBigInt(row.global_pool_share_pct)),
       rewardDescription: row.reward_description || null,
       isActive: Boolean(row.is_active)
@@ -4192,6 +5212,7 @@ async function decomposeUserDirectLegs(client, userId, referenceTeamVolumeUsd = 
   );
   const globalVisited = /* @__PURE__ */ new Set([userId]);
   const rawLegsData = [];
+  const qsPolicy = await getQualifyingStakePolicy(client);
   for (const directRoot of directsRes.rows) {
     if (globalVisited.has(directRoot.user_id)) {
       continue;
@@ -4219,28 +5240,11 @@ async function decomposeUserDirectLegs(client, userId, referenceTeamVolumeUsd = 
       }
       frontier = nextFrontier;
     }
-    const membersMetricsRes = await client.query(
+    const stakeMap = await getBatchQualifyingStakeBreakdowns(client, legMemberIds, qsPolicy);
+    const ranksRes = await client.query(
       `
       SELECT
         u.id AS user_id,
-        COALESCE(
-          (SELECT ROUND(COALESCE(SUM(utp.principal_amount), 0), 8)::text
-           FROM user_trading_positions utp
-           WHERE utp.user_id = u.id AND utp.status = 'ACTIVE'),
-          '0.00000000'
-        ) AS trading_usd,
-        COALESCE(
-          (SELECT ROUND(COALESCE(SUM(uvp.principal_amount), 0), 8)::text
-           FROM user_vault_positions uvp
-           WHERE uvp.user_id = u.id AND uvp.status = 'ACTIVE'),
-          '0.00000000'
-        ) AS vault_usd,
-        COALESCE(
-          (SELECT ROUND(COALESCE(SUM(COALESCE(n.purchase_price_usd, $2::numeric(20,8))), 0), 8)::text
-           FROM nodes n
-           WHERE n.owner_user_id = u.id AND n.status IN ('ACTIVE', 'EMITTING')),
-          '0.00000000'
-        ) AS node_usd,
         GREATEST(
           COALESCE(uur.current_rank_level, 0),
           COALESCE(
@@ -4254,40 +5258,36 @@ async function decomposeUserDirectLegs(client, userId, referenceTeamVolumeUsd = 
       LEFT JOIN user_unilevel_ranks uur ON uur.user_id = u.id
       WHERE u.id = ANY($1::uuid[])
       `,
-      [legMemberIds, defaultNodePriceStr]
+      [legMemberIds]
     );
     let rootPersonalActiveScaled = 0n;
     let rawLegVolumeScaled = 0n;
+    let tradingPoolVolumeScaled = 0n;
     let highestRankInLeg = 0;
     let activeMemberCountInLeg = 0;
-    const rankCountsInLeg = {
-      1: 0,
-      2: 0,
-      3: 0,
-      4: 0,
-      5: 0,
-      6: 0
-    };
-    for (const m of membersMetricsRes.rows) {
-      const mTrading = parseAmountToScaledBigInt(m.trading_usd || "0");
-      const mVault = parseAmountToScaledBigInt(m.vault_usd || "0");
-      const mNode = parseAmountToScaledBigInt(m.node_usd || "0");
-      const mTotalScaled = mTrading + mVault + mNode;
-      rawLegVolumeScaled += mTotalScaled;
-      if (m.user_id === directRoot.user_id) {
-        rootPersonalActiveScaled = mTotalScaled;
+    const rankCountsInLeg = {};
+    const rankByMemberId = /* @__PURE__ */ new Map();
+    for (const r of ranksRes.rows) {
+      rankByMemberId.set(r.user_id, Math.max(0, Number(r.achieved_rank_level || 0)));
+    }
+    for (const memberId of legMemberIds) {
+      const mStake = stakeMap.get(memberId);
+      const mQualifyingScaled = mStake?.qualifyingStakeScaled ?? 0n;
+      const mTradingScaled = mStake?.tradingPoolActiveScaled ?? 0n;
+      rawLegVolumeScaled += mQualifyingScaled;
+      tradingPoolVolumeScaled += mTradingScaled;
+      if (memberId === directRoot.user_id) {
+        rootPersonalActiveScaled = mQualifyingScaled;
       }
-      if (mTotalScaled > 0n) {
+      if (mQualifyingScaled > 0n) {
         activeMemberCountInLeg++;
       }
-      const memberRank = Math.min(6, Math.max(0, Number(m.achieved_rank_level || 0)));
+      const memberRank = rankByMemberId.get(memberId) || 0;
       if (memberRank > highestRankInLeg) {
         highestRankInLeg = memberRank;
       }
-      for (let r = 1; r <= 6; r++) {
-        if (memberRank >= r) {
-          rankCountsInLeg[r] = (rankCountsInLeg[r] || 0) + 1;
-        }
+      for (let r = 1; r <= memberRank; r++) {
+        rankCountsInLeg[r] = (rankCountsInLeg[r] || 0) + 1;
       }
     }
     const downlineSubtreeActiveScaled = rawLegVolumeScaled > rootPersonalActiveScaled ? rawLegVolumeScaled - rootPersonalActiveScaled : 0n;
@@ -4298,6 +5298,7 @@ async function decomposeUserDirectLegs(client, userId, referenceTeamVolumeUsd = 
       rootPersonalActiveScaled,
       downlineSubtreeActiveScaled,
       rawLegVolumeScaled,
+      tradingPoolVolumeScaled,
       highestRankInLeg,
       memberCountInLeg: legMemberIds.length,
       activeMemberCountInLeg,
@@ -4348,6 +5349,7 @@ async function decomposeUserDirectLegs(client, userId, referenceTeamVolumeUsd = 
       downlineSubtreeActiveUsd: formatScaledBigInt(leg.downlineSubtreeActiveScaled),
       rawLegVolumeUsd: formatScaledBigInt(leg.rawLegVolumeScaled),
       rawLegVolumeScaled: leg.rawLegVolumeScaled,
+      tradingPoolVolumeUsd: formatScaledBigInt(leg.tradingPoolVolumeScaled),
       cappedLegVolumeUsd: formatScaledBigInt(cappedScaled),
       cappedLegVolumeScaled: cappedScaled,
       perLegCapUsd: capEval.perLegCapUsd,
@@ -4377,21 +5379,133 @@ async function decomposeUserDirectLegs(client, userId, referenceTeamVolumeUsd = 
     activeDirectLegsCount
   };
 }
+async function computeUserBinaryLegVolumes(client, userId, fallbackDirectLegs) {
+  const qsPolicy = await getQualifyingStakePolicy(client);
+  const directChildrenRes = await client.query(
+    `
+    SELECT user_id, UPPER(side) AS side
+    FROM binary_placements
+    WHERE parent_user_id = $1
+      AND UPPER(side) IN ('LEFT', 'RIGHT')
+    `,
+    [userId]
+  );
+  if (directChildrenRes.rows.length === 0) {
+    const legs = fallbackDirectLegs || [];
+    let leftScaled2 = 0n;
+    let rightScaled2 = 0n;
+    let leftTrading2 = 0n;
+    let rightTrading2 = 0n;
+    let leftMembers2 = 0;
+    let rightMembers2 = 0;
+    legs.forEach((leg, idx) => {
+      const tradingScaled = parseAmountToScaledBigInt(leg.tradingPoolVolumeUsd || "0");
+      if (idx === 0) {
+        leftScaled2 += leg.rawLegVolumeScaled;
+        leftTrading2 += tradingScaled;
+        leftMembers2 += leg.memberCountInLeg;
+      } else {
+        rightScaled2 += leg.rawLegVolumeScaled;
+        rightTrading2 += tradingScaled;
+        rightMembers2 += leg.memberCountInLeg;
+      }
+    });
+    return {
+      leftLegQualifyingUsd: formatScaledBigInt(leftScaled2),
+      leftLegQualifyingScaled: leftScaled2,
+      rightLegQualifyingUsd: formatScaledBigInt(rightScaled2),
+      rightLegQualifyingScaled: rightScaled2,
+      leftTradingPoolUsd: formatScaledBigInt(leftTrading2),
+      rightTradingPoolUsd: formatScaledBigInt(rightTrading2),
+      leftMemberCount: leftMembers2,
+      rightMemberCount: rightMembers2,
+      source: "REFERRAL_FALLBACK",
+      binaryMatchingEnabled: false,
+      binaryMatchingUsd: "0.00000000"
+    };
+  }
+  const collectSideMembers = async (roots) => {
+    const visited = /* @__PURE__ */ new Set([userId]);
+    const members = [];
+    let frontier = [];
+    for (const r of roots) {
+      if (!visited.has(r)) {
+        visited.add(r);
+        members.push(r);
+        frontier.push(r);
+      }
+    }
+    while (frontier.length > 0) {
+      const nextRes = await client.query(
+        `SELECT user_id FROM binary_placements WHERE parent_user_id = ANY($1::uuid[])`,
+        [frontier]
+      );
+      const nextFrontier = [];
+      for (const row of nextRes.rows) {
+        if (!visited.has(row.user_id)) {
+          visited.add(row.user_id);
+          members.push(row.user_id);
+          nextFrontier.push(row.user_id);
+        }
+      }
+      frontier = nextFrontier;
+    }
+    return members;
+  };
+  const leftRoots = directChildrenRes.rows.filter((r) => r.side === "LEFT").map((r) => r.user_id);
+  const rightRoots = directChildrenRes.rows.filter((r) => r.side === "RIGHT").map((r) => r.user_id);
+  const leftMembers = await collectSideMembers(leftRoots);
+  const rightMembers = await collectSideMembers(rightRoots);
+  const allMembers = Array.from(/* @__PURE__ */ new Set([...leftMembers, ...rightMembers]));
+  const stakeMap = await getBatchQualifyingStakeBreakdowns(client, allMembers, qsPolicy);
+  let leftScaled = 0n;
+  let leftTrading = 0n;
+  for (const id of leftMembers) {
+    const s = stakeMap.get(id);
+    leftScaled += s?.qualifyingStakeScaled ?? 0n;
+    leftTrading += s?.tradingPoolActiveScaled ?? 0n;
+  }
+  let rightScaled = 0n;
+  let rightTrading = 0n;
+  for (const id of rightMembers) {
+    const s = stakeMap.get(id);
+    rightScaled += s?.qualifyingStakeScaled ?? 0n;
+    rightTrading += s?.tradingPoolActiveScaled ?? 0n;
+  }
+  return {
+    leftLegQualifyingUsd: formatScaledBigInt(leftScaled),
+    leftLegQualifyingScaled: leftScaled,
+    rightLegQualifyingUsd: formatScaledBigInt(rightScaled),
+    rightLegQualifyingScaled: rightScaled,
+    leftTradingPoolUsd: formatScaledBigInt(leftTrading),
+    rightTradingPoolUsd: formatScaledBigInt(rightTrading),
+    leftMemberCount: leftMembers.length,
+    rightMemberCount: rightMembers.length,
+    source: "BINARY_PLACEMENTS",
+    binaryMatchingEnabled: false,
+    binaryMatchingUsd: "0.00000000"
+  };
+}
+async function evaluateAndPromoteSingleUserInTx(trx, userId) {
+  return runEvaluateAndPromoteSingleUser(trx, userId);
+}
 async function evaluateAndPromoteSingleUserInternal(userId) {
   const db = await getDb();
-  return db.transaction(async (trx) => {
-    const userCheck = await trx.query(
-      `SELECT id FROM users WHERE id = $1`,
-      [userId]
-    );
-    if (userCheck.rowCount === 0) {
-      const err = new Error(`USER_NOT_FOUND: User '${userId}' does not exist.`);
-      err.code = "USER_NOT_FOUND";
-      err.statusCode = 404;
-      throw err;
-    }
-    await trx.query(
-      `
+  return db.transaction(async (trx) => runEvaluateAndPromoteSingleUser(trx, userId));
+}
+async function runEvaluateAndPromoteSingleUser(trx, userId) {
+  const userCheck = await trx.query(
+    `SELECT id FROM users WHERE id = $1`,
+    [userId]
+  );
+  if (userCheck.rowCount === 0) {
+    const err = new Error(`USER_NOT_FOUND: User '${userId}' does not exist.`);
+    err.code = "USER_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
+  }
+  await trx.query(
+    `
       INSERT INTO user_unilevel_ranks (
         user_id,
         current_rank_level,
@@ -4408,66 +5522,76 @@ async function evaluateAndPromoteSingleUserInternal(userId) {
       VALUES ($1, 0, 'INITIATE_MEMBER', 0, 0, 0, 0, 0, NOW(), NOW(), NOW())
       ON CONFLICT (user_id) DO NOTHING
       `,
-      [userId]
-    );
-    const rankRowRes = await trx.query(
-      `
+    [userId]
+  );
+  const rankRowRes = await trx.query(
+    `
       SELECT user_id, current_rank_level, current_rank_code
       FROM user_unilevel_ranks
       WHERE user_id = $1
       FOR UPDATE
       `,
-      [userId]
-    );
-    const previousRankLevel = Number(rankRowRes.rows[0]?.current_rank_level || 0);
-    const previousRankCode = rankRowRes.rows[0]?.current_rank_code || "INITIATE_MEMBER";
-    const rankConfigs = await getLeadershipRanksConfig(trx);
-    const personalBreakdown = await getUserActiveInvestmentBreakdownUsd(trx, userId);
-    const initialLegDecomp = await decomposeUserDirectLegs(
-      trx,
-      userId,
-      "25000.00000000",
-      "40.00000000"
-    );
-    const rankByLevel = /* @__PURE__ */ new Map();
-    for (const r of rankConfigs) {
-      rankByLevel.set(r.rankLevel, r);
+    [userId]
+  );
+  const previousRankLevel = Number(rankRowRes.rows[0]?.current_rank_level || 0);
+  const previousRankCode = rankRowRes.rows[0]?.current_rank_code || "INITIATE_MEMBER";
+  const rankConfigs = await getLeadershipRanksConfig(trx);
+  const personalBreakdown = await getUserActiveInvestmentBreakdownUsd(trx, userId);
+  const firstActiveVolRank = rankConfigs.find((r) => r.isActive && r.requiredTeamVolumeScaled > 0n);
+  const initialLegDecomp = await decomposeUserDirectLegs(
+    trx,
+    userId,
+    firstActiveVolRank?.requiredTeamVolumeUsd || "0.00000000",
+    firstActiveVolRank?.maxSingleLegCapPct || "40.00000000"
+  );
+  const binaryLegs = await computeUserBinaryLegVolumes(trx, userId, initialLegDecomp.directLegs);
+  const rankByLevel = /* @__PURE__ */ new Map();
+  for (const r of rankConfigs) {
+    rankByLevel.set(r.rankLevel, r);
+  }
+  let currentRankLevel = previousRankLevel;
+  let currentRankCode = previousRankCode;
+  const newlyPromotedRanks = [];
+  let totalBonusCreditedScaled = 0n;
+  const rankEngineEnabled = await isFeatureSwitchEnabled("leadership_rank_engine_enabled", trx);
+  const maxRankLevel = rankConfigs.reduce(
+    (max, r) => r.isActive && r.rankLevel > max ? r.rankLevel : max,
+    0
+  );
+  for (let targetLevel = currentRankLevel + 1; rankEngineEnabled && targetLevel <= maxRankLevel; targetLevel++) {
+    const targetRank = rankByLevel.get(targetLevel);
+    if (!targetRank || !targetRank.isActive) {
+      break;
     }
-    let currentRankLevel = previousRankLevel;
-    let currentRankCode = previousRankCode;
-    const newlyPromotedRanks = [];
-    let totalBonusCreditedScaled = 0n;
-    const rankEngineEnabled = await isFeatureSwitchEnabled("leadership_rank_engine_enabled", trx);
-    for (let targetLevel = currentRankLevel + 1; rankEngineEnabled && targetLevel <= 6; targetLevel++) {
-      const targetRank = rankByLevel.get(targetLevel);
-      if (!targetRank || !targetRank.isActive) {
-        break;
-      }
-      const meetsPersonalVolume = personalBreakdown.totalActiveScaled >= targetRank.requiredPersonalVolumeScaled;
-      const capEvalForTarget = computeCappedTeamVolumeForRank(
-        initialLegDecomp.directLegs,
-        targetRank.requiredTeamVolumeUsd,
-        targetRank.maxSingleLegCapPct
-      );
-      const meetsTeamVolume = targetRank.requiredTeamVolumeScaled > 0n ? capEvalForTarget.meetsTeamVolume : true;
-      let qualifyingSubRankLegsCount = 0;
-      let meetsSubRankLegs = true;
-      if (targetRank.requiredSubRankLevel !== null && targetRank.requiredSubRankLegs > 0) {
-        for (const leg of initialLegDecomp.directLegs) {
-          if (leg.highestRankInLeg >= targetRank.requiredSubRankLevel) {
-            qualifyingSubRankLegsCount++;
-          }
+    const meetsPersonalVolume = personalBreakdown.totalActiveScaled >= targetRank.requiredPersonalVolumeScaled;
+    const usesBinaryLegs = targetRank.requiredLeftLegScaled > 0n || targetRank.requiredRightLegScaled > 0n;
+    const meetsBinaryLegs = usesBinaryLegs ? binaryLegs.leftLegQualifyingScaled >= targetRank.requiredLeftLegScaled && binaryLegs.rightLegQualifyingScaled >= targetRank.requiredRightLegScaled : true;
+    const capEvalForTarget = computeCappedTeamVolumeForRank(
+      initialLegDecomp.directLegs,
+      targetRank.requiredTeamVolumeUsd,
+      targetRank.maxSingleLegCapPct
+    );
+    const meetsTeamVolume = usesBinaryLegs ? meetsBinaryLegs : targetRank.requiredTeamVolumeScaled > 0n ? capEvalForTarget.meetsTeamVolume : true;
+    const meetsDirectActiveLegs = targetRank.requiredDirectActiveLegs > 0 ? initialLegDecomp.activeDirectLegsCount >= targetRank.requiredDirectActiveLegs : true;
+    let qualifyingSubRankLegsCount = 0;
+    let meetsSubRankLegs = true;
+    if (targetRank.requiredSubRankLevel !== null && targetRank.requiredSubRankLegs > 0) {
+      for (const leg of initialLegDecomp.directLegs) {
+        if (leg.highestRankInLeg >= targetRank.requiredSubRankLevel) {
+          qualifyingSubRankLegsCount++;
         }
-        meetsSubRankLegs = qualifyingSubRankLegsCount >= targetRank.requiredSubRankLegs;
       }
-      const qualifiesForTarget = meetsPersonalVolume && meetsTeamVolume && meetsSubRankLegs;
-      if (!qualifiesForTarget) {
-        break;
-      }
-      const milestonePayoutId = uuidv45();
-      const qualifiedVolToRecordStr = targetRank.requiredTeamVolumeScaled > 0n ? capEvalForTarget.totalQualifyingVolumeUsd : initialLegDecomp.rawTeamVolumeUsd;
-      const milestoneIns = await trx.query(
-        `
+      meetsSubRankLegs = qualifyingSubRankLegsCount >= targetRank.requiredSubRankLegs;
+    }
+    const qualifiesForTarget = meetsPersonalVolume && meetsBinaryLegs && meetsTeamVolume && meetsDirectActiveLegs && meetsSubRankLegs;
+    if (!qualifiesForTarget) {
+      break;
+    }
+    const milestonePayoutId = uuidv45();
+    const balancedPairScaled = binaryLegs.leftLegQualifyingScaled < binaryLegs.rightLegQualifyingScaled ? binaryLegs.leftLegQualifyingScaled : binaryLegs.rightLegQualifyingScaled;
+    const qualifiedVolToRecordStr = usesBinaryLegs ? formatScaledBigInt(balancedPairScaled * 2n) : targetRank.requiredTeamVolumeScaled > 0n ? capEvalForTarget.totalQualifyingVolumeUsd : initialLegDecomp.rawTeamVolumeUsd;
+    const milestoneIns = await trx.query(
+      `
         INSERT INTO unilevel_rank_milestone_payouts (
           id,
           user_id,
@@ -4495,28 +5619,28 @@ async function evaluateAndPromoteSingleUserInternal(userId) {
         ON CONFLICT (user_id, rank_level) DO NOTHING
         RETURNING id
         `,
-        [
-          milestonePayoutId,
-          userId,
-          targetRank.id,
-          targetRank.rankLevel,
-          targetRank.rankCode,
-          qualifiedVolToRecordStr,
-          targetRank.milestoneBonusUsd
-        ]
-      );
-      let finalLedgerEntryId = null;
-      let finalMilestoneId = milestonePayoutId;
-      if (milestoneIns.rowCount > 0) {
-        finalMilestoneId = milestoneIns.rows[0].id;
-        if (targetRank.milestoneBonusScaled > 0n) {
-          await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
-          const ledgerEntryId = uuidv45();
-          const publicTxnId = generateLedgerTransactionPublicId();
-          const sourceRef = `RANK-L${targetRank.rankLevel}-${targetRank.rankCode}`;
-          const description = `Unilevel Leadership Rank Milestone Reward (${targetRank.rankName} - Rank ${targetRank.rankLevel})`;
-          const ledgerIns = await trx.query(
-            `
+      [
+        milestonePayoutId,
+        userId,
+        targetRank.id,
+        targetRank.rankLevel,
+        targetRank.rankCode,
+        qualifiedVolToRecordStr,
+        targetRank.milestoneBonusUsd
+      ]
+    );
+    let finalLedgerEntryId = null;
+    let finalMilestoneId = milestonePayoutId;
+    if (milestoneIns.rowCount > 0) {
+      finalMilestoneId = milestoneIns.rows[0].id;
+      if (targetRank.milestoneBonusScaled > 0n) {
+        await trx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+        const ledgerEntryId = uuidv45();
+        const publicTxnId = generateLedgerTransactionPublicId();
+        const sourceRef = `RANK-L${targetRank.rankLevel}-${targetRank.rankCode}`;
+        const description = `Unilevel Leadership Rank Milestone Reward (${targetRank.rankName} - Rank ${targetRank.rankLevel})`;
+        const ledgerIns = await trx.query(
+          `
             INSERT INTO financial_ledger_entries (
               id,
               public_txn_id,
@@ -4548,27 +5672,27 @@ async function evaluateAndPromoteSingleUserInternal(userId) {
             ON CONFLICT (source_type, source_id, entry_type) DO NOTHING
             RETURNING id
             `,
-            [
-              ledgerEntryId,
-              publicTxnId,
-              userId,
-              finalMilestoneId,
-              sourceRef,
-              description,
-              targetRank.milestoneBonusUsd
-            ]
+          [
+            ledgerEntryId,
+            publicTxnId,
+            userId,
+            finalMilestoneId,
+            sourceRef,
+            description,
+            targetRank.milestoneBonusUsd
+          ]
+        );
+        if (ledgerIns.rowCount > 0) {
+          finalLedgerEntryId = ledgerIns.rows[0].id;
+          totalBonusCreditedScaled += targetRank.milestoneBonusScaled;
+          await trx.query(
+            `UPDATE unilevel_rank_milestone_payouts SET ledger_entry_id = $1 WHERE id = $2`,
+            [finalLedgerEntryId, finalMilestoneId]
           );
-          if (ledgerIns.rowCount > 0) {
-            finalLedgerEntryId = ledgerIns.rows[0].id;
-            totalBonusCreditedScaled += targetRank.milestoneBonusScaled;
-            await trx.query(
-              `UPDATE unilevel_rank_milestone_payouts SET ledger_entry_id = $1 WHERE id = $2`,
-              [finalLedgerEntryId, finalMilestoneId]
-            );
-          }
         }
-        await trx.query(
-          `
+      }
+      await trx.query(
+        `
           UPDATE user_unilevel_ranks
           SET
             current_rank_level = $2,
@@ -4577,44 +5701,44 @@ async function evaluateAndPromoteSingleUserInternal(userId) {
             updated_at = NOW()
           WHERE user_id = $1
           `,
-          [userId, targetRank.rankLevel, targetRank.rankCode]
-        );
-        await trx.query(
-          `
+        [userId, targetRank.rankLevel, targetRank.rankCode]
+      );
+      await trx.query(
+        `
           INSERT INTO security_audit_logs (
             trace_id, actor_user_id, action_type, severity, payload, created_at
           )
           VALUES ($1, $2, 'UNILEVEL_RANK_PROMOTION', 'INFO', $3::jsonb, NOW())
           `,
-          [
-            `TRACE-RANK-${Date.now()}-${crypto5.randomBytes(3).toString("hex")}`,
+        [
+          `TRACE-RANK-${Date.now()}-${crypto5.randomBytes(3).toString("hex")}`,
+          userId,
+          JSON.stringify({
             userId,
-            JSON.stringify({
-              userId,
-              previousRankLevel: currentRankLevel,
-              newRankLevel: targetRank.rankLevel,
-              newRankCode: targetRank.rankCode,
-              newRankName: targetRank.rankName,
-              personalActiveInvestmentUsd: personalBreakdown.totalActiveUsd,
-              qualifiedTeamVolumeUsd: qualifiedVolToRecordStr,
-              bonusAmountUsd: targetRank.milestoneBonusUsd,
-              milestonePayoutId: finalMilestoneId,
-              ledgerEntryId: finalLedgerEntryId
-            })
-          ]
-        );
-        newlyPromotedRanks.push({
-          rankLevel: targetRank.rankLevel,
-          rankCode: targetRank.rankCode,
-          rankName: targetRank.rankName,
-          qualifiedTeamVolumeUsd: qualifiedVolToRecordStr,
-          bonusAmountUsd: targetRank.milestoneBonusUsd,
-          milestonePayoutId: finalMilestoneId,
-          ledgerEntryId: finalLedgerEntryId
-        });
-      } else {
-        await trx.query(
-          `
+            previousRankLevel: currentRankLevel,
+            newRankLevel: targetRank.rankLevel,
+            newRankCode: targetRank.rankCode,
+            newRankName: targetRank.rankName,
+            personalActiveInvestmentUsd: personalBreakdown.totalActiveUsd,
+            qualifiedTeamVolumeUsd: qualifiedVolToRecordStr,
+            bonusAmountUsd: targetRank.milestoneBonusUsd,
+            milestonePayoutId: finalMilestoneId,
+            ledgerEntryId: finalLedgerEntryId
+          })
+        ]
+      );
+      newlyPromotedRanks.push({
+        rankLevel: targetRank.rankLevel,
+        rankCode: targetRank.rankCode,
+        rankName: targetRank.rankName,
+        qualifiedTeamVolumeUsd: qualifiedVolToRecordStr,
+        bonusAmountUsd: targetRank.milestoneBonusUsd,
+        milestonePayoutId: finalMilestoneId,
+        ledgerEntryId: finalLedgerEntryId
+      });
+    } else {
+      await trx.query(
+        `
           UPDATE user_unilevel_ranks
           SET
             current_rank_level = GREATEST(current_rank_level, $2),
@@ -4622,24 +5746,27 @@ async function evaluateAndPromoteSingleUserInternal(userId) {
             updated_at = NOW()
           WHERE user_id = $1
           `,
-          [userId, targetRank.rankLevel, targetRank.rankCode]
-        );
-      }
-      currentRankLevel = targetRank.rankLevel;
-      currentRankCode = targetRank.rankCode;
+        [userId, targetRank.rankLevel, targetRank.rankCode]
+      );
     }
-    const referenceVolumeRankLevel = currentRankLevel === 0 ? 1 : currentRankLevel <= 3 ? currentRankLevel : 3;
-    const referenceVolumeRank = rankByLevel.get(referenceVolumeRankLevel);
-    const refTeamVolStr = referenceVolumeRank?.requiredTeamVolumeUsd || "25000.00000000";
-    const refCapPctStr = referenceVolumeRank?.maxSingleLegCapPct || "40.00000000";
-    const finalLegDecomp = await decomposeUserDirectLegs(
-      trx,
-      userId,
-      refTeamVolStr,
-      refCapPctStr
-    );
-    await trx.query(
-      `
+    currentRankLevel = targetRank.rankLevel;
+    currentRankCode = targetRank.rankCode;
+  }
+  const activeVolumeRanks = rankConfigs.filter((r) => r.isActive && r.requiredTeamVolumeScaled > 0n);
+  const highestVolumeRank = activeVolumeRanks[activeVolumeRanks.length - 1];
+  const firstVolumeRank = activeVolumeRanks[0];
+  const currentRankCfg = currentRankLevel > 0 ? rankByLevel.get(currentRankLevel) : void 0;
+  const referenceVolumeRank = currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n ? currentRankCfg : currentRankLevel === 0 ? firstVolumeRank : highestVolumeRank;
+  const refTeamVolStr = referenceVolumeRank?.requiredTeamVolumeUsd || "0.00000000";
+  const refCapPctStr = referenceVolumeRank?.maxSingleLegCapPct || "40.00000000";
+  const finalLegDecomp = await decomposeUserDirectLegs(
+    trx,
+    userId,
+    refTeamVolStr,
+    refCapPctStr
+  );
+  await trx.query(
+    `
       UPDATE user_unilevel_ranks
       SET
         current_rank_level = $2,
@@ -4653,44 +5780,55 @@ async function evaluateAndPromoteSingleUserInternal(userId) {
         updated_at = NOW()
       WHERE user_id = $1
       `,
-      [
-        userId,
-        currentRankLevel,
-        currentRankCode,
-        personalBreakdown.totalActiveUsd,
-        finalLegDecomp.rawTeamVolumeUsd,
-        finalLegDecomp.qualifiedTeamVolumeUsd,
-        finalLegDecomp.strongestLegVolumeUsd,
-        finalLegDecomp.otherLegsVolumeUsd
-      ]
-    );
-    const currentRankMeta = rankByLevel.get(currentRankLevel)?.rankName || RANK_NAME_BY_LEVEL[currentRankLevel]?.name || "Initiate Member";
-    return {
+    [
       userId,
-      previousRankLevel,
-      previousRankCode,
       currentRankLevel,
       currentRankCode,
-      currentRankName: currentRankMeta,
-      promoted: newlyPromotedRanks.length > 0 || currentRankLevel > previousRankLevel,
-      newlyPromotedRanks,
-      totalBonusCreditedUsd: formatScaledBigInt(totalBonusCreditedScaled),
-      personalActiveInvestmentUsd: personalBreakdown.totalActiveUsd,
-      rawTeamVolumeUsd: finalLegDecomp.rawTeamVolumeUsd,
-      qualifiedTeamVolumeUsd: finalLegDecomp.qualifiedTeamVolumeUsd,
-      strongestLegVolumeUsd: finalLegDecomp.strongestLegVolumeUsd,
-      otherLegsVolumeUsd: finalLegDecomp.otherLegsVolumeUsd,
-      perLegCapUsd: finalLegDecomp.perLegCapUsd,
-      referenceVolumeRankLevel,
-      directLegsCount: finalLegDecomp.directLegsCount,
-      activeDirectLegsCount: finalLegDecomp.activeDirectLegsCount,
-      directLegs: finalLegDecomp.directLegs.map(
-        ({ rawLegVolumeScaled: _r, cappedLegVolumeScaled: _c, ...rest }) => rest
-      ),
-      cascadedAncestorPromotions: [],
-      evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-  });
+      personalBreakdown.totalActiveUsd,
+      finalLegDecomp.rawTeamVolumeUsd,
+      finalLegDecomp.qualifiedTeamVolumeUsd,
+      finalLegDecomp.strongestLegVolumeUsd,
+      finalLegDecomp.otherLegsVolumeUsd
+    ]
+  );
+  const currentRankMeta = rankByLevel.get(currentRankLevel)?.rankName || RANK_NAME_BY_LEVEL[currentRankLevel]?.name || "Initiate Member";
+  return {
+    userId,
+    previousRankLevel,
+    previousRankCode,
+    currentRankLevel,
+    currentRankCode,
+    currentRankName: currentRankMeta,
+    promoted: newlyPromotedRanks.length > 0 || currentRankLevel > previousRankLevel,
+    newlyPromotedRanks,
+    totalBonusCreditedUsd: formatScaledBigInt(totalBonusCreditedScaled),
+    personalActiveInvestmentUsd: personalBreakdown.totalActiveUsd,
+    rawTeamVolumeUsd: finalLegDecomp.rawTeamVolumeUsd,
+    qualifiedTeamVolumeUsd: finalLegDecomp.qualifiedTeamVolumeUsd,
+    strongestLegVolumeUsd: finalLegDecomp.strongestLegVolumeUsd,
+    otherLegsVolumeUsd: finalLegDecomp.otherLegsVolumeUsd,
+    perLegCapUsd: finalLegDecomp.perLegCapUsd,
+    referenceVolumeRankLevel: referenceVolumeRank?.rankLevel ?? 0,
+    directLegsCount: finalLegDecomp.directLegsCount,
+    activeDirectLegsCount: finalLegDecomp.activeDirectLegsCount,
+    directLegs: finalLegDecomp.directLegs.map(
+      ({ rawLegVolumeScaled: _r, cappedLegVolumeScaled: _c, ...rest }) => rest
+    ),
+    binaryLegs: {
+      leftLegQualifyingUsd: binaryLegs.leftLegQualifyingUsd,
+      rightLegQualifyingUsd: binaryLegs.rightLegQualifyingUsd,
+      leftTradingPoolUsd: binaryLegs.leftTradingPoolUsd,
+      rightTradingPoolUsd: binaryLegs.rightTradingPoolUsd,
+      leftMemberCount: binaryLegs.leftMemberCount,
+      rightMemberCount: binaryLegs.rightMemberCount,
+      source: binaryLegs.source,
+      binaryMatchingEnabled: false,
+      binaryMatchingUsd: "0.00000000"
+    },
+    binaryMatchingUsd: "0.00000000",
+    cascadedAncestorPromotions: [],
+    evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
 }
 async function evaluateAndPromoteUserRank(userId, options) {
   const cascade = options?.cascadeToAncestors !== false;
@@ -4727,40 +5865,51 @@ async function evaluateAndPromoteUserRank(userId, options) {
   return userResult;
 }
 async function evaluateAndPromoteUserAndAncestors(userId) {
-  const db = await getDb();
-  const userEvaluation = await evaluateAndPromoteSingleUserInternal(userId);
-  const ancestorEvaluations = [];
-  const visited = /* @__PURE__ */ new Set([userId]);
-  let currentChildId = userId;
-  while (true) {
-    const refRes = await db.query(
-      `SELECT sponsor_user_id FROM user_referrals WHERE user_id = $1 LIMIT 1`,
-      [currentChildId]
-    );
-    const sponsorId = refRes.rows[0]?.sponsor_user_id || null;
-    if (!sponsorId || visited.has(sponsorId)) {
-      break;
-    }
-    visited.add(sponsorId);
-    currentChildId = sponsorId;
-    const ancestorEval = await evaluateAndPromoteSingleUserInternal(sponsorId);
-    ancestorEvaluations.push(ancestorEval);
-    if (ancestorEval.promoted) {
-      userEvaluation.cascadedAncestorPromotions.push({
-        ancestorUserId: sponsorId,
-        previousRankLevel: ancestorEval.previousRankLevel,
-        previousRankCode: ancestorEval.previousRankCode,
-        newRankLevel: ancestorEval.currentRankLevel,
-        newRankCode: ancestorEval.currentRankCode,
-        newlyPromotedRanks: ancestorEval.newlyPromotedRanks,
-        totalBonusCreditedUsd: ancestorEval.totalBonusCreditedUsd
-      });
-    }
+  const { acquired, result } = await withDistributedAdvisoryLock(
+    RANK_CASCADE_ADVISORY_LOCK_KEY,
+    async () => {
+      const db = await getDb();
+      const userEvaluation = await evaluateAndPromoteSingleUserInternal(userId);
+      const ancestorEvaluations = [];
+      const visited = /* @__PURE__ */ new Set([userId]);
+      let currentChildId = userId;
+      while (true) {
+        const refRes = await db.query(
+          `SELECT sponsor_user_id FROM user_referrals WHERE user_id = $1 LIMIT 1`,
+          [currentChildId]
+        );
+        const sponsorId = refRes.rows[0]?.sponsor_user_id || null;
+        if (!sponsorId || visited.has(sponsorId)) {
+          break;
+        }
+        visited.add(sponsorId);
+        currentChildId = sponsorId;
+        const ancestorEval = await evaluateAndPromoteSingleUserInternal(sponsorId);
+        ancestorEvaluations.push(ancestorEval);
+        if (ancestorEval.promoted) {
+          userEvaluation.cascadedAncestorPromotions.push({
+            ancestorUserId: sponsorId,
+            previousRankLevel: ancestorEval.previousRankLevel,
+            previousRankCode: ancestorEval.previousRankCode,
+            newRankLevel: ancestorEval.currentRankLevel,
+            newRankCode: ancestorEval.currentRankCode,
+            newlyPromotedRanks: ancestorEval.newlyPromotedRanks,
+            totalBonusCreditedUsd: ancestorEval.totalBonusCreditedUsd
+          });
+        }
+      }
+      return {
+        userEvaluation,
+        ancestorEvaluations
+      };
+    },
+    { waitTimeoutMs: 12e3 }
+  );
+  if (!acquired || !result) {
+    const userEvaluation = await evaluateAndPromoteSingleUserInternal(userId);
+    return { userEvaluation, ancestorEvaluations: [] };
   }
-  return {
-    userEvaluation,
-    ancestorEvaluations
-  };
+  return result;
 }
 async function evaluateAllUsersUnilevelRanks(limit = 500) {
   const db = await getDb();
@@ -4857,24 +6006,27 @@ async function getUserUnilevelRankOverview(userId) {
     rankByLevel.set(r.rankLevel, r);
   }
   const currentRankCfg = rankByLevel.get(currentRankLevel) || rankConfigs[0];
-  const nextRankLevel = currentRankLevel < 6 ? currentRankLevel + 1 : null;
+  const maxActiveRankLevel = rankConfigs.reduce(
+    (max, r) => r.isActive && r.rankLevel > max ? r.rankLevel : max,
+    0
+  );
+  const nextRankLevel = currentRankLevel < maxActiveRankLevel ? currentRankLevel + 1 : null;
   const nextRankCfg = nextRankLevel !== null ? rankByLevel.get(nextRankLevel) || null : null;
-  const activeVolumeRankForGauge = nextRankCfg && nextRankCfg.requiredTeamVolumeScaled > 0n ? nextRankCfg : currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n ? currentRankCfg : rankByLevel.get(3) || rankByLevel.get(1);
-  const currentOrFirstVolumeRank = currentRankLevel === 0 ? rankByLevel.get(1) : currentRankLevel <= 3 ? rankByLevel.get(currentRankLevel) : rankByLevel.get(3);
-  const [gaugeLegDecomp, currentVolLegDecomp] = await Promise.all([
-    decomposeUserDirectLegs(
-      db,
-      userId,
-      activeVolumeRankForGauge.requiredTeamVolumeUsd,
-      activeVolumeRankForGauge.maxSingleLegCapPct
-    ),
-    decomposeUserDirectLegs(
-      db,
-      userId,
-      currentOrFirstVolumeRank.requiredTeamVolumeUsd,
-      currentOrFirstVolumeRank.maxSingleLegCapPct
-    )
-  ]);
+  const activeVolumeRankForGauge = nextRankCfg && nextRankCfg.requiredTeamVolumeScaled > 0n ? nextRankCfg : currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n ? currentRankCfg : rankConfigs.find((r) => r.isActive && r.requiredTeamVolumeScaled > 0n) || rankConfigs[0];
+  const currentOrFirstVolumeRank = currentRankCfg && currentRankCfg.requiredTeamVolumeScaled > 0n ? currentRankCfg : rankConfigs.find((r) => r.isActive && r.requiredTeamVolumeScaled > 0n) || rankConfigs[0];
+  const gaugeLegDecomp = await decomposeUserDirectLegs(
+    db,
+    userId,
+    activeVolumeRankForGauge.requiredTeamVolumeUsd,
+    activeVolumeRankForGauge.maxSingleLegCapPct
+  );
+  const currentVolLegDecomp = await decomposeUserDirectLegs(
+    db,
+    userId,
+    currentOrFirstVolumeRank.requiredTeamVolumeUsd,
+    currentOrFirstVolumeRank.maxSingleLegCapPct
+  );
+  const binaryLegs = await computeUserBinaryLegVolumes(db, userId, gaugeLegDecomp.directLegs);
   const milestoneByLevel = /* @__PURE__ */ new Map();
   let totalMilestoneBonusScaled = 0n;
   const milestonePayouts = milestonesRes.rows.map((m) => {
@@ -4915,7 +6067,7 @@ async function getUserUnilevelRankOverview(userId) {
       cfg.maxSingleLegCapPct
     );
     const meetsTeamVolume = cfg.requiredTeamVolumeScaled > 0n ? capEval.meetsTeamVolume : true;
-    const meetsDirectActiveLegs = gaugeLegDecomp.activeDirectLegsCount >= cfg.requiredDirectActiveLegs;
+    const meetsDirectActiveLegs = cfg.requiredDirectActiveLegs > 0 ? gaugeLegDecomp.activeDirectLegsCount >= cfg.requiredDirectActiveLegs : true;
     let qualifyingSubRankDistinctLegsCount = 0;
     let meetsSubRankLegs = true;
     let missingSubRankLegs = 0;
@@ -4928,10 +6080,19 @@ async function getUserUnilevelRankOverview(userId) {
       meetsSubRankLegs = qualifyingSubRankDistinctLegsCount >= cfg.requiredSubRankLegs;
       missingSubRankLegs = cfg.requiredSubRankLegs > qualifyingSubRankDistinctLegsCount ? cfg.requiredSubRankLegs - qualifyingSubRankDistinctLegsCount : 0;
     }
-    const qualifiesNow = cfg.isActive && meetsPersonalVolume && meetsTeamVolume && meetsSubRankLegs;
+    const usesBinaryLegs = cfg.requiredLeftLegScaled > 0n || cfg.requiredRightLegScaled > 0n;
+    const meetsBinaryLegs = usesBinaryLegs ? binaryLegs.leftLegQualifyingScaled >= cfg.requiredLeftLegScaled && binaryLegs.rightLegQualifyingScaled >= cfg.requiredRightLegScaled : true;
+    const missingLeftScaled = cfg.requiredLeftLegScaled > binaryLegs.leftLegQualifyingScaled ? cfg.requiredLeftLegScaled - binaryLegs.leftLegQualifyingScaled : 0n;
+    const missingRightScaled = cfg.requiredRightLegScaled > binaryLegs.rightLegQualifyingScaled ? cfg.requiredRightLegScaled - binaryLegs.rightLegQualifyingScaled : 0n;
+    const qualifiesNow = cfg.isActive && meetsPersonalVolume && meetsBinaryLegs && (usesBinaryLegs ? true : meetsTeamVolume) && meetsDirectActiveLegs && meetsSubRankLegs;
     let progressPct = isAchieved ? "100.0000" : "0.0000";
     if (!isAchieved) {
-      if (cfg.requiredTeamVolumeScaled > 0n) {
+      if (usesBinaryLegs) {
+        const leftRatio = cfg.requiredLeftLegScaled > 0n ? Math.min(1, Number(binaryLegs.leftLegQualifyingScaled) / Number(cfg.requiredLeftLegScaled)) : 1;
+        const rightRatio = cfg.requiredRightLegScaled > 0n ? Math.min(1, Number(binaryLegs.rightLegQualifyingScaled) / Number(cfg.requiredRightLegScaled)) : 1;
+        const persRatio = cfg.requiredPersonalVolumeScaled > 0n ? Math.min(1, Number(personalBreakdown.totalActiveScaled) / Number(cfg.requiredPersonalVolumeScaled)) : 1;
+        progressPct = ((leftRatio * 0.4 + rightRatio * 0.4 + persRatio * 0.2) * 100).toFixed(4);
+      } else if (cfg.requiredTeamVolumeScaled > 0n) {
         const volRatio = Math.min(
           1,
           Number(capEval.totalQualifyingVolumeScaled) / Number(cfg.requiredTeamVolumeScaled)
@@ -4961,6 +6122,8 @@ async function getUserUnilevelRankOverview(userId) {
       rankName: cfg.rankName,
       requiredPersonalVolumeUsd: cfg.requiredPersonalVolumeUsd,
       requiredTeamVolumeUsd: cfg.requiredTeamVolumeUsd,
+      requiredLeftLegUsd: cfg.requiredLeftLegUsd,
+      requiredRightLegUsd: cfg.requiredRightLegUsd,
       maxSingleLegCapPct: cfg.maxSingleLegCapPct,
       perLegCapUsd: cfg.perLegCapUsd,
       requiredDirectActiveLegs: cfg.requiredDirectActiveLegs,
@@ -4968,19 +6131,25 @@ async function getUserUnilevelRankOverview(userId) {
       requiredSubRankLevel: cfg.requiredSubRankLevel,
       requiredSubRankLegs: cfg.requiredSubRankLegs,
       milestoneBonusUsd: cfg.milestoneBonusUsd,
+      monthlySalaryUsd: cfg.monthlySalaryUsd,
       globalPoolSharePct: cfg.globalPoolSharePct,
       rewardDescription: cfg.rewardDescription,
       isAchieved,
       isCurrentRank,
       isNextTargetRank,
       meetsPersonalVolume,
-      meetsTeamVolume,
+      meetsTeamVolume: usesBinaryLegs ? meetsBinaryLegs : meetsTeamVolume,
+      meetsBinaryLegs,
       meetsDirectActiveLegs,
       meetsSubRankLegs,
       qualifiesNow,
-      qualifiedTeamVolumeUsd: capEval.totalQualifyingVolumeUsd,
+      qualifiedTeamVolumeUsd: usesBinaryLegs ? formatScaledBigInt(
+        (binaryLegs.leftLegQualifyingScaled < binaryLegs.rightLegQualifyingScaled ? binaryLegs.leftLegQualifyingScaled : binaryLegs.rightLegQualifyingScaled) * 2n
+      ) : capEval.totalQualifyingVolumeUsd,
       missingPersonalVolumeUsd: formatScaledBigInt(missingPersonalScaled),
       missingTeamVolumeUsd: capEval.missingTeamVolumeUsd,
+      missingLeftLegUsd: formatScaledBigInt(missingLeftScaled),
+      missingRightLegUsd: formatScaledBigInt(missingRightScaled),
       qualifyingSubRankDistinctLegsCount,
       missingSubRankLegs,
       progressPct,
@@ -4997,6 +6166,7 @@ async function getUserUnilevelRankOverview(userId) {
       rankCode: currentRankCfg.rankCode,
       rankName: currentRankCfg.rankName,
       milestoneBonusUsd: currentRankCfg.milestoneBonusUsd,
+      monthlySalaryUsd: currentRankCfg.monthlySalaryUsd,
       globalPoolSharePct: currentRankCfg.globalPoolSharePct,
       rewardDescription: currentRankCfg.rewardDescription,
       promotedAt: userRankRes.rows[0]?.promoted_at ? new Date(userRankRes.rows[0].promoted_at).toISOString() : null,
@@ -5010,6 +6180,19 @@ async function getUserUnilevelRankOverview(userId) {
       genesisNodeActiveUsd: personalBreakdown.genesisNodeActiveUsd,
       activeNodesCount: personalBreakdown.activeNodesCount
     },
+    binaryLegs: {
+      leftLegQualifyingUsd: binaryLegs.leftLegQualifyingUsd,
+      rightLegQualifyingUsd: binaryLegs.rightLegQualifyingUsd,
+      leftTradingPoolUsd: binaryLegs.leftTradingPoolUsd,
+      rightTradingPoolUsd: binaryLegs.rightTradingPoolUsd,
+      leftMemberCount: binaryLegs.leftMemberCount,
+      rightMemberCount: binaryLegs.rightMemberCount,
+      source: binaryLegs.source,
+      binaryMatchingEnabled: false,
+      binaryMatchingUsd: "0.00000000"
+    },
+    binaryMatchingEnabled: false,
+    binaryMatchingUsd: "0.00000000",
     teamVolumeSummary: {
       rawTeamVolumeUsd: gaugeLegDecomp.rawTeamVolumeUsd,
       qualifiedTeamVolumeUsd: currentVolLegDecomp.qualifiedTeamVolumeUsd,
@@ -5031,24 +6214,26 @@ async function getUserUnilevelRankOverview(userId) {
     mainUsdtWalletBalance: walletBal.availableBalanceStr
   };
 }
-var RANK_NAME_BY_LEVEL;
+var RANK_NAME_BY_LEVEL, RANK_CASCADE_ADVISORY_LOCK_KEY;
 var init_unilevelRankService = __esm({
   "src/server/services/unilevelRankService.ts"() {
     init_db();
     init_idGenerator();
     init_tradingPoolService();
     init_roiGenerationService();
+    init_qualifyingStakeService();
     init_economicService();
     init_unilevelConfigService();
     RANK_NAME_BY_LEVEL = {
       0: { code: "INITIATE_MEMBER", name: "Initiate Member" },
-      1: { code: "QUANTUM_ARCHITECT", name: "Quantum Architect" },
+      1: { code: "QUANTUM_ARCHITECT", name: "Quantum Builder" },
       2: { code: "APEX_STRATEGIST", name: "Apex Strategist" },
       3: { code: "VANGUARD_COMMANDER", name: "Vanguard Commander" },
       4: { code: "SOVEREIGN_MARSHAL", name: "Sovereign Marshal" },
       5: { code: "GLOBAL_AMBASSADOR", name: "Global Ambassador" },
       6: { code: "TITAN_APEX_SOVEREIGN", name: "Titan Apex Sovereign" }
     };
+    RANK_CASCADE_ADVISORY_LOCK_KEY = 71001004;
   }
 });
 
@@ -10696,7 +11881,7 @@ async function getUserMainUsdtBalanceExact(userId, dbClient) {
     FROM financial_ledger_entries
     WHERE user_id = $1
       AND (status = 'SETTLED' OR status IS NULL)
-      AND (UPPER(currency) IN ('USDT', 'USD') OR currency IS NULL OR currency = '')
+      AND UPPER(currency) IN ('USDT', 'USD')
     `,
     [userId]
   );
@@ -14158,13 +15343,13 @@ async function ensureUnilevelMultiProductSchema(client) {
       awarded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       CONSTRAINT uq_unilevel_rank_milestone_user_rank UNIQUE (user_id, rank_level),
-      CONSTRAINT chk_urmp_rank_level CHECK (rank_level BETWEEN 0 AND 6),
+      CONSTRAINT chk_urmp_rank_level CHECK (rank_level >= 0),
       CONSTRAINT chk_urmp_qualified_vol CHECK (qualified_team_volume_usd >= 0),
       CONSTRAINT chk_urmp_bonus_amt CHECK (bonus_amount_usd >= 0)
     );
 
     ALTER TABLE unilevel_rank_milestone_payouts DROP CONSTRAINT IF EXISTS chk_urmp_rank_level;
-    ALTER TABLE unilevel_rank_milestone_payouts ADD CONSTRAINT chk_urmp_rank_level CHECK (rank_level BETWEEN 0 AND 6);
+    ALTER TABLE unilevel_rank_milestone_payouts ADD CONSTRAINT chk_urmp_rank_level CHECK (rank_level >= 0);
 
     CREATE INDEX IF NOT EXISTS idx_urmp_user_id
       ON unilevel_rank_milestone_payouts (user_id, rank_level);
@@ -14428,27 +15613,25 @@ async function seedTask03CanonicalMasterConfigs(client) {
     ) VALUES
       (1,  10.00000000,  1,  200.00000000, TRUE, CURRENT_TIMESTAMP),
       (2,   6.00000000,  2,  200.00000000, TRUE, CURRENT_TIMESTAMP),
-      (3,   4.00000000,  3,  500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (4,   3.00000000,  4,  500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (5,   2.50000000,  5, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (6,   2.00000000,  6, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (7,   2.00000000,  7, 1500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (8,   1.50000000,  8, 1500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (9,   1.50000000,  9, 2000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (10,  1.50000000, 10, 2500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (11,  1.00000000, 11, 3000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (12,  1.00000000, 12, 3500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (13,  1.00000000, 13, 4000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (14,  1.00000000, 14, 4500.00000000, TRUE, CURRENT_TIMESTAMP),
-      (15,  1.00000000, 15, 5000.00000000, TRUE, CURRENT_TIMESTAMP),
-      (16,  1.00000000, 16, 5000.00000000, TRUE, CURRENT_TIMESTAMP)
+      (3,   4.00000000,  3,  300.00000000, TRUE, CURRENT_TIMESTAMP),
+      (4,   3.00000000,  4,  400.00000000, TRUE, CURRENT_TIMESTAMP),
+      (5,   2.50000000,  5,  500.00000000, TRUE, CURRENT_TIMESTAMP),
+      (6,   2.00000000,  6,  600.00000000, TRUE, CURRENT_TIMESTAMP),
+      (7,   2.00000000,  7,  600.00000000, TRUE, CURRENT_TIMESTAMP),
+      (8,   1.50000000,  8,  800.00000000, TRUE, CURRENT_TIMESTAMP),
+      (9,   1.50000000,  9,  800.00000000, TRUE, CURRENT_TIMESTAMP),
+      (10,  1.50000000, 10,  800.00000000, TRUE, CURRENT_TIMESTAMP),
+      (11,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (12,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (13,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (14,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (15,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP),
+      (16,  1.00000000, 10, 1000.00000000, TRUE, CURRENT_TIMESTAMP)
     ON CONFLICT (generation_level) DO NOTHING;
   `);
   await client.exec(`
-    DELETE FROM unilevel_leadership_ranks WHERE rank_level NOT BETWEEN 0 AND 6;
-
     ALTER TABLE unilevel_leadership_ranks DROP CONSTRAINT IF EXISTS chk_ulr_rank_level;
-    ALTER TABLE unilevel_leadership_ranks ADD CONSTRAINT chk_ulr_rank_level CHECK (rank_level BETWEEN 0 AND 6);
+    ALTER TABLE unilevel_leadership_ranks ADD CONSTRAINT chk_ulr_rank_level CHECK (rank_level >= 0);
 
     INSERT INTO unilevel_leadership_ranks (
       id, rank_level, rank_code, rank_name,
@@ -15270,6 +16453,8 @@ async function initSchema(client) {
         const nodeCountRes = await client.query(`SELECT COUNT(*)::int AS count FROM nodes`);
         if (Number(nodeCountRes.rows[0]?.count || 0) >= GENESIS_NODE_CAP) {
           await ensureChronoPromoSchema(client);
+          const { ensureMarketingV2DynamicConfigSchema: ensureMarketingV2DynamicConfigSchema2 } = await Promise.resolve().then(() => (init_marketingV2DynamicConfigMigration(), marketingV2DynamicConfigMigration_exports));
+          await ensureMarketingV2DynamicConfigSchema2(client);
           console.log("[DB] Fast-path schema verification passed (PostgreSQL already initialized).");
           return;
         }
@@ -16473,21 +17658,21 @@ async function initSchema(client) {
         -- Seed default templates with rich cyber-luxe digital transformation HTML
         INSERT INTO email_templates (id, event_name, subject, body_html, enabled)
         VALUES 
-          ('e0011111-1111-1111-1111-111111111111', 'WELCOME', 'Welcome to PHIVONEX Digital Infrastructure Engine', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(0, 207, 255, 0.2); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #00CFFF; margin-top: 6px; text-transform: uppercase;">DECENTRALIZED AUTONOMOUS NODE INFRASTRUCTURE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(0, 207, 255, 0.12); border: 1px solid rgba(0, 207, 255, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #00CFFF; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">OPERATOR INITIALIZATION</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Welcome to PHIVONEX Matrix, {{displayName}}!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your decentralized operator profile has been successfully provisioned. You are now connected to the PHIVONEX high-throughput validator node network with cryptographically secured real-time settlement capability.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Public Operator ID</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #00CFFF; font-weight: 700; font-family: monospace; text-align: right;">{{publicId}}</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Status</td><td style="padding: 14px 18px; color: #10B981; font-weight: 700; text-align: right;">ACTIVE OPERATOR</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/dashboard" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #00CFFF 0%, #0077FF 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(0, 207, 255, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Access Console</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 256-bit Encrypted Channel</p><p style="margin: 0;">Automated Operational Transmission.</p></td></tr></table></div>', TRUE),
+          ('e0011111-1111-1111-1111-111111111111', 'WELCOME', 'Welcome to PHIVONEX Digital Infrastructure Engine', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(0, 207, 255, 0.2); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #00CFFF; margin-top: 6px; text-transform: uppercase;">DECENTRALIZED AUTONOMOUS NODE INFRASTRUCTURE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(0, 207, 255, 0.12); border: 1px solid rgba(0, 207, 255, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #00CFFF; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">OPERATOR INITIALIZATION</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Welcome to PHIVONEX Matrix, {{displayName}}!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your decentralized operator profile has been successfully provisioned. You are now connected to the PHIVONEX high-throughput validator node network with cryptographically secured real-time settlement capability.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Public Operator ID</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #00CFFF; font-weight: 700; font-family: monospace; text-align: right;">{{publicId}}</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Status</td><td style="padding: 14px 18px; color: #10B981; font-weight: 700; text-align: right;">ACTIVE OPERATOR</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/dashboard" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #00CFFF 0%, #0077FF 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(0, 207, 255, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Access Console</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 256-bit Encrypted Channel</p><p style="margin: 0;">Automated Operational Transmission.</p></td></tr></table></div>', TRUE),
 
-          ('e0022222-2222-2222-2222-222222222222', 'REFERRAL_SIGNUP', 'New Network Referral Registered', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(50, 213, 131, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #32D583; margin-top: 6px; text-transform: uppercase;">REFERRAL NETWORK GROWTH ENGINE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(50, 213, 131, 0.12); border: 1px solid rgba(50, 213, 131, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #32D583; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">NEW REFERRAL REGISTERED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">New Operator Registered!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">A new operator registered using your referral code. When they activate a Genesis Node, you will earn direct referral commissions and binary matching points.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Referred Operator</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #ffffff; font-weight: 700; text-align: right;">{{displayName}}</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Operator ID</td><td style="padding: 14px 18px; color: #32D583; font-weight: 700; font-family: monospace; text-align: right;">{{publicId}}</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/referrals" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #32D583 0%, #10B981 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(50, 213, 131, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Referral Tree</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Network Growth Audit</p><p style="margin: 0;">Automated Referral Tracking System.</p></td></tr></table></div>', TRUE),
+          ('e0022222-2222-2222-2222-222222222222', 'REFERRAL_SIGNUP', 'New Network Referral Registered', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(50, 213, 131, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #32D583; margin-top: 6px; text-transform: uppercase;">REFERRAL NETWORK GROWTH ENGINE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(50, 213, 131, 0.12); border: 1px solid rgba(50, 213, 131, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #32D583; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">NEW REFERRAL REGISTERED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">New Operator Registered!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">A new operator registered using your referral code. When they activate a Genesis Node, you will earn direct referral commissions and binary matching points.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Referred Operator</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #ffffff; font-weight: 700; text-align: right;">{{displayName}}</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Operator ID</td><td style="padding: 14px 18px; color: #32D583; font-weight: 700; font-family: monospace; text-align: right;">{{publicId}}</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/referrals" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #32D583 0%, #10B981 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(50, 213, 131, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Referral Tree</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Network Growth Audit</p><p style="margin: 0;">Automated Referral Tracking System.</p></td></tr></table></div>', TRUE),
 
-          ('e0033333-3333-3333-3333-333333333333', 'NODE_ACTIVATION', 'Genesis Node Activated and Operational', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(0, 207, 255, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #00CFFF; margin-top: 6px; text-transform: uppercase;">GENESIS VALIDATOR NODE INFRASTRUCTURE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(0, 207, 255, 0.12); border: 1px solid rgba(0, 207, 255, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #00CFFF; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">NODE ACTIVE & OPERATIONAL</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Genesis Node Activated!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your Genesis Node has been provisioned and is actively mining daily PHIVO coin rewards in the PHIVONEX ecosystem.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Node ID</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #00CFFF; font-weight: 800; font-family: monospace; text-align: right;">PHX-NODE-{{nodeNumber}}</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Daily Mining Status</td><td style="padding: 14px 18px; color: #10B981; font-weight: 700; text-align: right;">ACTIVE (24/7 MINING)</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/nodes" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #00CFFF 0%, #0077FF 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(0, 207, 255, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Manage Genesis Nodes</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Autonomous Digital Infrastructure \u2022 Telemetry Sync</p><p style="margin: 0;">Real-Time Block Validation Active.</p></td></tr></table></div>', TRUE),
+          ('e0033333-3333-3333-3333-333333333333', 'NODE_ACTIVATION', 'Genesis Node Activated and Operational', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(0, 207, 255, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #00CFFF; margin-top: 6px; text-transform: uppercase;">GENESIS VALIDATOR NODE INFRASTRUCTURE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(0, 207, 255, 0.12); border: 1px solid rgba(0, 207, 255, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #00CFFF; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">NODE ACTIVE & OPERATIONAL</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Genesis Node Activated!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your Genesis Node has been provisioned and is actively mining daily PHIVO coin rewards in the PHIVONEX ecosystem.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Node ID</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #00CFFF; font-weight: 800; font-family: monospace; text-align: right;">PHX-NODE-{{nodeNumber}}</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Daily Mining Status</td><td style="padding: 14px 18px; color: #10B981; font-weight: 700; text-align: right;">ACTIVE (24/7 MINING)</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/nodes" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #00CFFF 0%, #0077FF 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(0, 207, 255, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Manage Genesis Nodes</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Autonomous Digital Infrastructure \u2022 Telemetry Sync</p><p style="margin: 0;">Real-Time Block Validation Active.</p></td></tr></table></div>', TRUE),
 
-          ('e0044444-4444-4444-4444-444444444444', 'DEPOSIT_CONFIRM', 'USDT On-Chain Deposit Confirmed', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(16, 185, 129, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #10B981; margin-top: 6px; text-transform: uppercase;">ON-CHAIN FINANCIAL SETTLEMENT</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #10B981; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">DEPOSIT CONFIRMED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">USDT Deposit Confirmed!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your deposit has been verified on the BNB Smart Chain (BSC) network and credited to your available deposit balance. You can use it for node purchases, coin buys, or withdrawals.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Amount Credited</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #10B981; font-weight: 800; font-size: 16px; font-family: monospace; text-align: right;">+\${{amount}} USDT</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Network</td><td style="padding: 14px 18px; color: #e2e8f0; font-weight: 600; text-align: right;">BNB Smart Chain (BSC)</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/deposit" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(16, 185, 129, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Available Balance</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 On-Chain Telemetry</p><p style="margin: 0;">Verified 256-Bit Cryptographic Settlement Notice.</p></td></tr></table></div>', TRUE),
+          ('e0044444-4444-4444-4444-444444444444', 'DEPOSIT_CONFIRM', 'USDT On-Chain Deposit Confirmed', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(16, 185, 129, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #10B981; margin-top: 6px; text-transform: uppercase;">ON-CHAIN FINANCIAL SETTLEMENT</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #10B981; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">DEPOSIT CONFIRMED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">USDT Deposit Confirmed!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your deposit has been verified on the BNB Smart Chain (BSC) network and credited to your available deposit balance. You can use it for node purchases, coin buys, or withdrawals.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Amount Credited</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #10B981; font-weight: 800; font-size: 16px; font-family: monospace; text-align: right;">+\${{amount}} USDT</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Network</td><td style="padding: 14px 18px; color: #e2e8f0; font-weight: 600; text-align: right;">BNB Smart Chain (BSC)</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/deposit" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(16, 185, 129, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Available Balance</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 On-Chain Telemetry</p><p style="margin: 0;">Verified 256-Bit Cryptographic Settlement Notice.</p></td></tr></table></div>', TRUE),
 
-          ('e0055555-5555-5555-5555-555555555555', 'REWARD', 'PHIVO Daily Mining Reward Accrued', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(16, 185, 129, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #10B981; margin-top: 6px; text-transform: uppercase;">DAILY MINING REWARD DISTRIBUTION</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #10B981; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">MINING REWARD ACCRUED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">PHIVO Mining Reward Accrued!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your Genesis Nodes generated daily mining rewards for the current epoch. PHIVO coins have been credited to your reward ledger.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Reward Accrued</td><td style="padding: 14px 18px; color: #10B981; font-weight: 800; font-size: 16px; font-family: monospace; text-align: right;">+{{amount}} PHIVO</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/rewards" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(16, 185, 129, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Reward Console</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Epoch Settlement</p><p style="margin: 0;">Cryptographically Validated Distribution Notice.</p></td></tr></table></div>', TRUE),
+          ('e0055555-5555-5555-5555-555555555555', 'REWARD', 'PHIVO Daily Mining Reward Accrued', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(16, 185, 129, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #10B981; margin-top: 6px; text-transform: uppercase;">DAILY MINING REWARD DISTRIBUTION</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #10B981; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">MINING REWARD ACCRUED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">PHIVO Mining Reward Accrued!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your Genesis Nodes generated daily mining rewards for the current epoch. PHIVO coins have been credited to your reward ledger.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Reward Accrued</td><td style="padding: 14px 18px; color: #10B981; font-weight: 800; font-size: 16px; font-family: monospace; text-align: right;">+{{amount}} PHIVO</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/rewards" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(16, 185, 129, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Reward Console</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Epoch Settlement</p><p style="margin: 0;">Cryptographically Validated Distribution Notice.</p></td></tr></table></div>', TRUE),
 
-          ('e0066666-6666-6666-6666-666666666666', 'SWAP_COMPLETE', 'PHIVO to USDT Swap Completed', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(56, 189, 248, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #38BDF8; margin-top: 6px; text-transform: uppercase;">INSTANT LIQUIDITY SWAP ENGINE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #38BDF8; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">SWAP EXECUTED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">PHIVO \u2192 USDT Swap Completed!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your coin swap order executed instantly. Your PHIVO coins were converted into USDT and credited directly to your available balance.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Swapped PHIVO</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #e2e8f0; font-weight: 700; font-family: monospace; text-align: right;">{{fromAmount}} PHIVO</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Received USDT</td><td style="padding: 14px 18px; color: #38BDF8; font-weight: 800; font-size: 15px; font-family: monospace; text-align: right;">+\${{toAmount}} USDT</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/swap" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #38BDF8 0%, #0284C7 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(56, 189, 248, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Access Swap Desk</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Liquidity Pool</p><p style="margin: 0;">Automated Market Settlement Notice.</p></td></tr></table></div>', TRUE),
+          ('e0066666-6666-6666-6666-666666666666', 'SWAP_COMPLETE', 'PHIVO to USDT Swap Completed', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(56, 189, 248, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #38BDF8; margin-top: 6px; text-transform: uppercase;">INSTANT LIQUIDITY SWAP ENGINE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #38BDF8; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">SWAP EXECUTED</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">PHIVO \u2192 USDT Swap Completed!</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your coin swap order executed instantly. Your PHIVO coins were converted into USDT and credited directly to your available balance.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Swapped PHIVO</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #e2e8f0; font-weight: 700; font-family: monospace; text-align: right;">{{fromAmount}} PHIVO</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Received USDT</td><td style="padding: 14px 18px; color: #38BDF8; font-weight: 800; font-size: 15px; font-family: monospace; text-align: right;">+\${{toAmount}} USDT</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/swap" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #38BDF8 0%, #0284C7 100%); color: #05070c; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(56, 189, 248, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Access Swap Desk</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Liquidity Pool</p><p style="margin: 0;">Automated Market Settlement Notice.</p></td></tr></table></div>', TRUE),
 
-          ('e0077777-7777-7777-7777-777777777777', 'WITHDRAWAL_STATUS', 'Withdrawal Request Update', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(245, 158, 11, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #F59E0B; margin-top: 6px; text-transform: uppercase;">WITHDRAWAL DISBURSEMENT ENGINE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #F59E0B; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">WITHDRAWAL STATUS: {{status}}</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Withdrawal Request Update</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your withdrawal request of \${{amount}} USDT has been updated. Check details below.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Amount</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #F59E0B; font-weight: 800; font-size: 15px; font-family: monospace; text-align: right;">\${{amount}} USDT</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Status</td><td style="padding: 14px 18px; color: #ffffff; font-weight: 700; text-align: right;">{{status}}</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/withdrawals" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(245, 158, 11, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Withdrawals</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 On-Chain Disbursement</p><p style="margin: 0;">Real-Time Financial Settlement Notice.</p></td></tr></table></div>', TRUE),
+          ('e0077777-7777-7777-7777-777777777777', 'WITHDRAWAL_STATUS', 'Withdrawal Request Update', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(245, 158, 11, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #F59E0B; margin-top: 6px; text-transform: uppercase;">WITHDRAWAL DISBURSEMENT ENGINE</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #F59E0B; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">WITHDRAWAL STATUS: {{status}}</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Withdrawal Request Update</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your withdrawal request of \${{amount}} USDT has been updated. Check details below.</p><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; margin-bottom: 25px; font-size: 13px;"><tr><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #64748b; font-weight: 600;">Amount</td><td style="padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #F59E0B; font-weight: 800; font-size: 15px; font-family: monospace; text-align: right;">\${{amount}} USDT</td></tr><tr><td style="padding: 14px 18px; color: #64748b; font-weight: 600;">Status</td><td style="padding: 14px 18px; color: #ffffff; font-weight: 700; text-align: right;">{{status}}</td></tr></table><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/withdrawals" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(245, 158, 11, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">View Withdrawals</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 On-Chain Disbursement</p><p style="margin: 0;">Real-Time Financial Settlement Notice.</p></td></tr></table></div>', TRUE),
 
-          ('e0088888-8888-8888-8888-888888888888', 'SECURITY_ALERT', 'PHIVONEX Security Alert: Account Modified', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(239, 68, 68, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #EF4444; margin-top: 6px; text-transform: uppercase;">SECURITY AUDIT MONITORING</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #EF4444; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">SECURITY ALERT</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Account Security Notice</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your account credentials or security parameters have been modified. If you performed this change, no action is required.</p><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.com/app/security" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #EF4444 0%, #DC2626 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(239, 68, 68, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Review Security Log</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Security Operations</p><p style="margin: 0;">If you did not perform this action, contact support immediately.</p></td></tr></table></div>', TRUE)
+          ('e0088888-8888-8888-8888-888888888888', 'SECURITY_ALERT', 'PHIVONEX Security Alert: Account Modified', '<div style="background-color: #05070c; font-family: -apple-system, BlinkMacSystemFont, ''Segoe UI'', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; padding: 40px 15px; margin: 0; width: 100%;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 620px; margin: 0 auto; background-color: #0b1329; border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 207, 255, 0.08);"><tr><td style="background: linear-gradient(135deg, #0f172a 0%, #070d1e 100%); padding: 32px 30px; border-bottom: 1px solid rgba(239, 68, 68, 0.3); text-align: center;"><div style="font-size: 26px; font-weight: 900; letter-spacing: 4px; color: #ffffff; font-family: monospace;">PHIVONEX</div><div style="font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #EF4444; margin-top: 6px; text-transform: uppercase;">SECURITY AUDIT MONITORING</div></td></tr><tr><td style="padding: 35px 30px;"><div style="display: inline-block; padding: 6px 14px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 20px; font-size: 11px; font-weight: 700; color: #EF4444; font-family: monospace; text-transform: uppercase; margin-bottom: 20px;">SECURITY ALERT</div><h1 style="font-size: 22px; font-weight: 800; color: #ffffff; margin: 0 0 14px 0; line-height: 1.3;">Account Security Notice</h1><p style="font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 25px 0;">Your account credentials or security parameters have been modified. If you performed this change, no action is required.</p><div style="text-align: center; margin: 30px 0 15px 0;"><a href="https://phivonex.online/app/security" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #EF4444 0%, #DC2626 100%); color: #ffffff; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 10px; box-shadow: 0 0 25px rgba(239, 68, 68, 0.35); text-transform: uppercase; letter-spacing: 0.5px;">Review Security Log</a></div></td></tr><tr><td style="background-color: #070c1a; padding: 25px 30px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #475569; line-height: 1.5; text-align: center;"><p style="margin: 0 0 8px 0; font-family: monospace; color: #64748b;">PHIVONEX Digital Infrastructure Engine \u2022 Security Operations</p><p style="margin: 0;">If you did not perform this action, contact support immediately.</p></td></tr></table></div>', TRUE)
         ON CONFLICT (event_name) DO UPDATE SET 
           subject = EXCLUDED.subject,
           body_html = EXCLUDED.body_html;
@@ -16504,6 +17689,8 @@ async function initSchema(client) {
     try {
       const { ensureUnilevelMultiProductSchema: ensureUnilevelMultiProductSchema2 } = await Promise.resolve().then(() => (init_unilevelMultiProductMigration(), unilevelMultiProductMigration_exports));
       await ensureUnilevelMultiProductSchema2(client);
+      const { ensureMarketingV2DynamicConfigSchema: ensureMarketingV2DynamicConfigSchema2 } = await Promise.resolve().then(() => (init_marketingV2DynamicConfigMigration(), marketingV2DynamicConfigMigration_exports));
+      await ensureMarketingV2DynamicConfigSchema2(client);
     } catch (unilevelSchemaErr) {
       console.error("[DB Migration] Task-02 Unilevel & Multi-Product schema migration error:", unilevelSchemaErr);
       throw unilevelSchemaErr;
@@ -21919,9 +23106,9 @@ router.post("/register/request-verification", registrationLimiter, async (req, r
       }
     }
     const passwordHash = await hashPassword(password);
-    const crypto19 = await import("crypto");
-    const rawCode = crypto19.randomInt(1e5, 999999).toString();
-    const codeHash = crypto19.createHash("sha256").update(rawCode).digest("hex");
+    const crypto20 = await import("crypto");
+    const rawCode = crypto20.randomInt(1e5, 999999).toString();
+    const codeHash = crypto20.createHash("sha256").update(rawCode).digest("hex");
     const existingPending = await db.query(
       `SELECT last_sent_at FROM pending_registrations WHERE email = $1`,
       [normalizedEmail]
@@ -22006,8 +23193,8 @@ router.post("/register/verify-email", registrationLimiter, async (req, res) => {
       res.status(400).json({ error: "TOKEN_EXPIRED", message: "Verification code has expired. Please request a new code." });
       return;
     }
-    const crypto19 = await import("crypto");
-    const codeHash = crypto19.createHash("sha256").update(code.trim()).digest("hex");
+    const crypto20 = await import("crypto");
+    const codeHash = crypto20.createHash("sha256").update(code.trim()).digest("hex");
     if (record.code_hash !== codeHash) {
       await db.query(
         `UPDATE pending_registrations SET failed_attempts = failed_attempts + 1 WHERE email = $1`,
@@ -23025,8 +24212,8 @@ router.post("/forgot-password", passwordResetLimiter, async (req, res) => {
     );
     if (userRes.rowCount > 0) {
       const user = userRes.rows[0];
-      const crypto19 = await import("crypto");
-      const rawOtp = crypto19.randomInt(1e5, 999999).toString();
+      const crypto20 = await import("crypto");
+      const rawOtp = crypto20.randomInt(1e5, 999999).toString();
       const otpHash = hashToken(rawOtp);
       const rawResetToken = generateRandomToken(32);
       const tokenHash = hashToken(rawResetToken);
@@ -23291,14 +24478,14 @@ router2.get("/me", requireAuth, async (req, res) => {
       }
     }
     const host = (req.get("x-forwarded-host") || req.get("host") || "").toLowerCase();
-    let baseUrl = "https://phivonex.com";
+    let baseUrl = "https://phivonex.online";
     if (process.env.APP_URL && !process.env.APP_URL.includes("MY_APP_URL") && !process.env.APP_URL.includes(".run.app")) {
       baseUrl = process.env.APP_URL;
     } else if (host.includes("ais-pre-") || host.includes("ais-dev-")) {
       const protocol = req.protocol === "https" || req.get("x-forwarded-proto") === "https" ? "https" : "http";
       baseUrl = `${protocol}://${host}`.replace("ais-dev-", "ais-pre-");
-    } else if (host.includes("phivonex.com")) {
-      baseUrl = "https://phivonex.com";
+    } else if (host.includes("phivonex.online") || host.includes("phivonex.com")) {
+      baseUrl = "https://phivonex.online";
     }
     const cleanBaseUrl = baseUrl.replace(/\/$/, "");
     const referralUrl = `${cleanBaseUrl}/register?ref=${userData.referral_code}`;
@@ -26056,9 +27243,489 @@ router7.get("/volume-history", requireAuth, async (req, res) => {
 });
 var networkRoutes_default = router7;
 
-// src/server/routes/matchingRoutes.ts
+// src/server/routes/dynamicAffiliateTreeRoutes.ts
 init_authMiddleware();
 import { Router as Router8 } from "express";
+
+// src/server/services/dynamicAffiliateTreeService.ts
+init_db();
+init_tradingPoolService();
+init_qualifyingStakeService();
+var UUID_REGEX2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var MAX_SEARCH_RESULTS = 25;
+var MAX_TRAVERSAL_DEPTH = 64;
+function maskEmail(rawEmail) {
+  const email = String(rawEmail || "").trim();
+  const atIdx = email.indexOf("@");
+  if (atIdx <= 0) return "***";
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx + 1);
+  if (local.length <= 2) return `${local[0] || "*"}***@${domain}`;
+  return `${local.slice(0, 2)}***@${domain}`;
+}
+function normalizeMode(rawMode) {
+  const cleaned = String(rawMode || "binary").trim().toLowerCase();
+  return cleaned === "unilevel" ? "unilevel" : "binary";
+}
+function normalizeMaxDepth(rawDepth) {
+  if (rawDepth === void 0 || rawDepth === null || rawDepth === "") return 4;
+  const parsed = Number(rawDepth);
+  if (!Number.isFinite(parsed)) return 4;
+  const rounded = Math.floor(parsed);
+  if (rounded < 1) return 1;
+  if (rounded > 16) return 16;
+  return rounded;
+}
+function buildSubtreeCteSql(mode) {
+  if (mode === "binary") {
+    return `
+      WITH RECURSIVE tree AS (
+        SELECT
+          $1::uuid AS user_id,
+          NULL::uuid AS parent_id,
+          0 AS depth,
+          'ROOT'::text AS binary_side,
+          'ROOT'::text AS top_leg_side,
+          ARRAY[$1::uuid] AS path
+        UNION ALL
+        SELECT
+          bp.user_id,
+          bp.parent_user_id AS parent_id,
+          t.depth + 1 AS depth,
+          UPPER(bp.side)::text AS binary_side,
+          CASE
+            WHEN t.depth = 0 THEN UPPER(bp.side)::text
+            ELSE t.top_leg_side
+          END AS top_leg_side,
+          t.path || bp.user_id
+        FROM tree t
+        INNER JOIN binary_placements bp
+          ON bp.parent_user_id = t.user_id
+         AND UPPER(bp.side) IN ('LEFT', 'RIGHT')
+         AND UPPER(bp.status) = 'PLACED'
+        WHERE t.depth < ${MAX_TRAVERSAL_DEPTH}
+          AND NOT (bp.user_id = ANY(t.path))
+      )
+      SELECT user_id, parent_id, depth, binary_side, top_leg_side
+      FROM tree
+      ORDER BY depth ASC, CASE WHEN binary_side = 'LEFT' THEN 0 WHEN binary_side = 'RIGHT' THEN 1 ELSE 2 END ASC, user_id ASC
+    `;
+  }
+  return `
+    WITH RECURSIVE tree AS (
+      SELECT
+        $1::uuid AS user_id,
+        NULL::uuid AS parent_id,
+        0 AS depth,
+        'ROOT'::text AS binary_side,
+        'ROOT'::text AS top_leg_side,
+        ARRAY[$1::uuid] AS path
+      UNION ALL
+      SELECT
+        ur.user_id,
+        ur.sponsor_user_id AS parent_id,
+        t.depth + 1 AS depth,
+        NULL::text AS binary_side,
+        NULL::text AS top_leg_side,
+        t.path || ur.user_id
+      FROM tree t
+      INNER JOIN user_referrals ur
+        ON ur.sponsor_user_id = t.user_id
+      WHERE t.depth < ${MAX_TRAVERSAL_DEPTH}
+        AND NOT (ur.user_id = ANY(t.path))
+    )
+    SELECT user_id, parent_id, depth, binary_side, top_leg_side
+    FROM tree
+    ORDER BY depth ASC, user_id ASC
+  `;
+}
+async function assertRootAuthorizedInClient(client, authenticatedUserId, requestedRootUserId, mode) {
+  if (requestedRootUserId === authenticatedUserId) return;
+  if (!UUID_REGEX2.test(requestedRootUserId)) {
+    const err = new Error(
+      `INVALID_ROOT_USER_ID: '${requestedRootUserId}' is not a valid UUID.`
+    );
+    err.code = "INVALID_ROOT_USER_ID";
+    err.statusCode = 400;
+    throw err;
+  }
+  const authSql = mode === "binary" ? `
+        WITH RECURSIVE allowed AS (
+          SELECT $1::uuid AS user_id, 0 AS depth, ARRAY[$1::uuid] AS path
+          UNION ALL
+          SELECT bp.user_id, a.depth + 1, a.path || bp.user_id
+          FROM allowed a
+          INNER JOIN binary_placements bp
+            ON bp.parent_user_id = a.user_id
+           AND UPPER(bp.side) IN ('LEFT', 'RIGHT')
+           AND UPPER(bp.status) = 'PLACED'
+          WHERE a.depth < ${MAX_TRAVERSAL_DEPTH}
+            AND NOT (bp.user_id = ANY(a.path))
+        )
+        SELECT 1 AS ok FROM allowed WHERE user_id = $2::uuid LIMIT 1
+      ` : `
+        WITH RECURSIVE allowed AS (
+          SELECT $1::uuid AS user_id, 0 AS depth, ARRAY[$1::uuid] AS path
+          UNION ALL
+          SELECT ur.user_id, a.depth + 1, a.path || ur.user_id
+          FROM allowed a
+          INNER JOIN user_referrals ur
+            ON ur.sponsor_user_id = a.user_id
+          WHERE a.depth < ${MAX_TRAVERSAL_DEPTH}
+            AND NOT (ur.user_id = ANY(a.path))
+        )
+        SELECT 1 AS ok FROM allowed WHERE user_id = $2::uuid LIMIT 1
+      `;
+  const check = await client.query(authSql, [
+    authenticatedUserId,
+    requestedRootUserId
+  ]);
+  if (check.rows.length === 0) {
+    const err = new Error(
+      `FORBIDDEN_SUBTREE_ACCESS: Requested rootUserId is outside your authorized ${mode} downline subtree.`
+    );
+    err.code = "FORBIDDEN_SUBTREE_ACCESS";
+    err.statusCode = 403;
+    throw err;
+  }
+}
+async function getDynamicAffiliateTreeOverviewInClient(client, authenticatedUserId, options) {
+  const mode = normalizeMode(options?.mode);
+  const maxDepth = normalizeMaxDepth(options?.maxDepth);
+  const effectiveRootUserId = String(options?.rootUserId || authenticatedUserId).trim();
+  const searchQuery = String(options?.search || "").trim().toLowerCase();
+  await assertRootAuthorizedInClient(client, authenticatedUserId, effectiveRootUserId, mode);
+  const rootExists = await client.query(
+    `SELECT id FROM users WHERE id = $1::uuid LIMIT 1`,
+    [effectiveRootUserId]
+  );
+  if (rootExists.rows.length === 0) {
+    const err = new Error(`USER_NOT_FOUND: User '${effectiveRootUserId}' does not exist.`);
+    err.code = "USER_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
+  }
+  const cteRes = await client.query(buildSubtreeCteSql(mode), [
+    effectiveRootUserId
+  ]);
+  const nodeMetaMap = /* @__PURE__ */ new Map();
+  const childrenByParent = /* @__PURE__ */ new Map();
+  for (const row of cteRes.rows) {
+    if (nodeMetaMap.has(row.user_id)) continue;
+    const rawSide = row.binary_side ? String(row.binary_side).toUpperCase() : null;
+    const binarySide = rawSide === "ROOT" || rawSide === "LEFT" || rawSide === "RIGHT" ? rawSide : null;
+    nodeMetaMap.set(row.user_id, {
+      userId: row.user_id,
+      parentId: row.parent_id,
+      depth: Number(row.depth),
+      binarySide,
+      topLegSide: row.top_leg_side
+    });
+    if (row.parent_id) {
+      let arr = childrenByParent.get(row.parent_id);
+      if (!arr) {
+        arr = [];
+        childrenByParent.set(row.parent_id, arr);
+      }
+      arr.push(row.user_id);
+    }
+  }
+  const subtreeUserIds = Array.from(nodeMetaMap.keys());
+  const profilesRes = await client.query(
+    `
+    SELECT
+      u.id,
+      COALESCE(u.public_id, '') AS public_id,
+      COALESCE(u.full_name, u.public_id, 'Operator') AS full_name,
+      u.email,
+      COALESCE(ur.current_rank_level, 0)::int AS rank_level,
+      COALESCE(ulr.rank_name, 'Initiate Member') AS rank_title
+    FROM users u
+    LEFT JOIN user_unilevel_ranks ur ON ur.user_id = u.id
+    LEFT JOIN unilevel_leadership_ranks ulr ON ulr.rank_level = COALESCE(ur.current_rank_level, 0)
+    WHERE u.id = ANY($1::uuid[])
+    `,
+    [subtreeUserIds]
+  );
+  const profileMap = /* @__PURE__ */ new Map();
+  for (const p of profilesRes.rows) {
+    profileMap.set(p.id, p);
+  }
+  const directEdgesRes = await client.query(
+    `
+    SELECT sponsor_user_id, user_id
+    FROM user_referrals
+    WHERE sponsor_user_id = ANY($1::uuid[])
+    `,
+    [subtreeUserIds]
+  );
+  const directChildIdsBySponsor = /* @__PURE__ */ new Map();
+  const stakeUserIdSet = new Set(subtreeUserIds);
+  for (const edge of directEdgesRes.rows) {
+    let arr = directChildIdsBySponsor.get(edge.sponsor_user_id);
+    if (!arr) {
+      arr = [];
+      directChildIdsBySponsor.set(edge.sponsor_user_id, arr);
+    }
+    arr.push(edge.user_id);
+    stakeUserIdSet.add(edge.user_id);
+  }
+  const qsPolicy = await getQualifyingStakePolicy(client);
+  const stakeMap = await getBatchQualifyingStakeBreakdowns(
+    client,
+    Array.from(stakeUserIdSet),
+    qsPolicy
+  );
+  const directActiveCountMap = /* @__PURE__ */ new Map();
+  for (const [sponsorId, childIds] of directChildIdsBySponsor.entries()) {
+    let activeCount = 0;
+    for (const cid of childIds) {
+      const s = stakeMap.get(cid);
+      if (s && s.qualifyingStakeScaled >= qsPolicy.minActiveSponsorQualifyingScaled) {
+        activeCount++;
+      }
+    }
+    directActiveCountMap.set(sponsorId, activeCount);
+  }
+  const orderedByDepthDesc = Array.from(nodeMetaMap.values()).sort((a, b) => b.depth - a.depth);
+  const subtreeQualScaledMap = /* @__PURE__ */ new Map();
+  const subtreeTradeScaledMap = /* @__PURE__ */ new Map();
+  let totalTeamMembersCount = 0;
+  let activeQualifyingMembersCount = 0;
+  for (const meta of orderedByDepthDesc) {
+    const ownStake = stakeMap.get(meta.userId);
+    const ownQual = ownStake?.qualifyingStakeScaled ?? 0n;
+    const ownTrade = ownStake?.tradingPoolActiveScaled ?? 0n;
+    if (meta.userId !== effectiveRootUserId) {
+      totalTeamMembersCount++;
+      if (ownQual > 0n) {
+        activeQualifyingMembersCount++;
+      }
+    }
+    let rollQual = ownQual;
+    let rollTrade = ownTrade;
+    const childIds = childrenByParent.get(meta.userId) || [];
+    for (const cid of childIds) {
+      rollQual += subtreeQualScaledMap.get(cid) ?? 0n;
+      rollTrade += subtreeTradeScaledMap.get(cid) ?? 0n;
+    }
+    subtreeQualScaledMap.set(meta.userId, rollQual);
+    subtreeTradeScaledMap.set(meta.userId, rollTrade);
+  }
+  const rootOwnStake = stakeMap.get(effectiveRootUserId);
+  const rootOwnQual = rootOwnStake?.qualifyingStakeScaled ?? 0n;
+  const rootOwnTrade = rootOwnStake?.tradingPoolActiveScaled ?? 0n;
+  const totalTeamQualifyingScaled = (subtreeQualScaledMap.get(effectiveRootUserId) ?? 0n) - rootOwnQual;
+  const totalTeamTradingScaled = (subtreeTradeScaledMap.get(effectiveRootUserId) ?? 0n) - rootOwnTrade;
+  let leftLegQualScaled = 0n;
+  let rightLegQualScaled = 0n;
+  if (mode === "binary") {
+    const rootChildren = childrenByParent.get(effectiveRootUserId) || [];
+    for (const cid of rootChildren) {
+      const meta = nodeMetaMap.get(cid);
+      const legVol = subtreeQualScaledMap.get(cid) ?? 0n;
+      if (meta?.binarySide === "LEFT") leftLegQualScaled += legVol;
+      else if (meta?.binarySide === "RIGHT") rightLegQualScaled += legVol;
+    }
+  } else {
+    const binLegsRes = await client.query(
+      `
+      WITH RECURSIVE btree AS (
+        SELECT
+          bp.user_id,
+          UPPER(bp.side)::text AS top_leg_side,
+          1 AS depth,
+          ARRAY[$1::uuid, bp.user_id] AS path
+        FROM binary_placements bp
+        WHERE bp.parent_user_id = $1::uuid
+          AND UPPER(bp.side) IN ('LEFT', 'RIGHT')
+          AND UPPER(bp.status) = 'PLACED'
+        UNION ALL
+        SELECT
+          bp.user_id,
+          bt.top_leg_side,
+          bt.depth + 1,
+          bt.path || bp.user_id
+        FROM btree bt
+        INNER JOIN binary_placements bp
+          ON bp.parent_user_id = bt.user_id
+         AND UPPER(bp.side) IN ('LEFT', 'RIGHT')
+         AND UPPER(bp.status) = 'PLACED'
+        WHERE bt.depth < ${MAX_TRAVERSAL_DEPTH}
+          AND NOT (bp.user_id = ANY(bt.path))
+      )
+      SELECT user_id, top_leg_side FROM btree
+      `,
+      [effectiveRootUserId]
+    );
+    const missingBinaryIds = [];
+    for (const r of binLegsRes.rows) {
+      if (!stakeMap.has(r.user_id)) missingBinaryIds.push(r.user_id);
+    }
+    if (missingBinaryIds.length > 0) {
+      const extraMap = await getBatchQualifyingStakeBreakdowns(
+        client,
+        Array.from(new Set(missingBinaryIds)),
+        qsPolicy
+      );
+      for (const [k, v] of extraMap.entries()) {
+        stakeMap.set(k, v);
+      }
+    }
+    const seenBin = /* @__PURE__ */ new Set();
+    for (const r of binLegsRes.rows) {
+      if (seenBin.has(r.user_id)) continue;
+      seenBin.add(r.user_id);
+      const q = stakeMap.get(r.user_id)?.qualifyingStakeScaled ?? 0n;
+      if (r.top_leg_side === "LEFT") leftLegQualScaled += q;
+      else if (r.top_leg_side === "RIGHT") rightLegQualScaled += q;
+    }
+  }
+  const getQualificationStatus = (qualScaled, tradeScaled) => {
+    if (qualScaled > 0n) return "QUALIFIED";
+    if (tradeScaled > 0n) return "TRADING_ONLY";
+    return "INACTIVE";
+  };
+  const buildNode = (userId) => {
+    const meta = nodeMetaMap.get(userId);
+    const profile = profileMap.get(userId);
+    const ownStake = stakeMap.get(userId);
+    const ownQual = ownStake?.qualifyingStakeScaled ?? 0n;
+    const ownTrade = ownStake?.tradingPoolActiveScaled ?? 0n;
+    const subQual = subtreeQualScaledMap.get(userId) ?? ownQual;
+    const subTrade = subtreeTradeScaledMap.get(userId) ?? ownTrade;
+    const directChildIds = [...childrenByParent.get(userId) || []];
+    if (mode === "binary") {
+      directChildIds.sort((a, b) => {
+        const sa = nodeMetaMap.get(a)?.binarySide === "LEFT" ? 0 : 1;
+        const sb = nodeMetaMap.get(b)?.binarySide === "LEFT" ? 0 : 1;
+        return sa - sb;
+      });
+    } else {
+      directChildIds.sort((a, b) => {
+        const va = subtreeQualScaledMap.get(a) ?? 0n;
+        const vb = subtreeQualScaledMap.get(b) ?? 0n;
+        if (vb !== va) return vb > va ? 1 : -1;
+        const ca = profileMap.get(a)?.public_id || "";
+        const cb = profileMap.get(b)?.public_id || "";
+        return ca.localeCompare(cb);
+      });
+    }
+    const canExpand = meta.depth < maxDepth;
+    const children = canExpand ? directChildIds.map((cid) => buildNode(cid)) : [];
+    return {
+      userId,
+      userCode: profile?.public_id || "",
+      displayName: profile?.full_name || profile?.public_id || "Operator",
+      maskedEmail: maskEmail(profile?.email),
+      rankLevel: Number(profile?.rank_level || 0),
+      rankTitle: profile?.rank_title || "Initiate Member",
+      qualificationStatus: getQualificationStatus(ownQual, ownTrade),
+      personalQualifyingUsd: formatScaledBigInt(ownQual),
+      personalTradingPoolUsd: formatScaledBigInt(ownTrade),
+      subtreeTotalQualifyingUsd: formatScaledBigInt(subQual),
+      subtreeTradingPoolUsd: formatScaledBigInt(subTrade),
+      directActiveCount: directActiveCountMap.get(userId) ?? 0,
+      depth: meta.depth,
+      binarySide: meta.binarySide,
+      hasMoreChildren: !canExpand && directChildIds.length > 0,
+      childrenCount: directChildIds.length,
+      children
+    };
+  };
+  const searchMatches = [];
+  if (searchQuery.length > 0) {
+    for (const meta of nodeMetaMap.values()) {
+      if (searchMatches.length >= MAX_SEARCH_RESULTS) break;
+      const profile = profileMap.get(meta.userId);
+      const userCode = profile?.public_id || "";
+      const displayName = profile?.full_name || userCode || "Operator";
+      const maskedEmail = maskEmail(profile?.email);
+      if (userCode.toLowerCase().includes(searchQuery) || displayName.toLowerCase().includes(searchQuery) || maskedEmail.toLowerCase().includes(searchQuery)) {
+        const ownStake = stakeMap.get(meta.userId);
+        const ownQual = ownStake?.qualifyingStakeScaled ?? 0n;
+        const ownTrade = ownStake?.tradingPoolActiveScaled ?? 0n;
+        const subQual = subtreeQualScaledMap.get(meta.userId) ?? ownQual;
+        searchMatches.push({
+          userId: meta.userId,
+          userCode,
+          displayName,
+          maskedEmail,
+          rankLevel: Number(profile?.rank_level || 0),
+          rankTitle: profile?.rank_title || "Initiate Member",
+          qualificationStatus: getQualificationStatus(ownQual, ownTrade),
+          personalQualifyingUsd: formatScaledBigInt(ownQual),
+          personalTradingPoolUsd: formatScaledBigInt(ownTrade),
+          subtreeTotalQualifyingUsd: formatScaledBigInt(subQual),
+          depth: meta.depth,
+          binarySide: meta.binarySide
+        });
+      }
+    }
+  }
+  return {
+    mode,
+    authenticatedUserId,
+    rootUserId: effectiveRootUserId,
+    maxDepth,
+    totalTeamQualifyingVolumeUsd: formatScaledBigInt(
+      totalTeamQualifyingScaled > 0n ? totalTeamQualifyingScaled : 0n
+    ),
+    leftLegQualifyingVolumeUsd: formatScaledBigInt(leftLegQualScaled),
+    rightLegQualifyingVolumeUsd: formatScaledBigInt(rightLegQualScaled),
+    totalTeamTradingPoolVolumeUsd: formatScaledBigInt(
+      totalTeamTradingScaled > 0n ? totalTeamTradingScaled : 0n
+    ),
+    totalTeamMembersCount,
+    activeQualifyingMembersCount,
+    binaryMatchingEnabled: false,
+    binaryMatchingUsd: "0.00000000",
+    root: buildNode(effectiveRootUserId),
+    searchMatches,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+async function getDynamicAffiliateTreeOverview(authenticatedUserId, options) {
+  const db = await getDb();
+  return getDynamicAffiliateTreeOverviewInClient(db, authenticatedUserId, options);
+}
+
+// src/server/routes/dynamicAffiliateTreeRoutes.ts
+var dynamicAffiliateTreeRouter = Router8();
+dynamicAffiliateTreeRouter.get(
+  "/dynamic-tree-overview",
+  requireAuth,
+  async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store, private");
+      const userId = req.user.id;
+      const mode = typeof req.query.mode === "string" ? req.query.mode : void 0;
+      const rootUserId = typeof req.query.rootUserId === "string" && req.query.rootUserId.trim() ? req.query.rootUserId.trim() : void 0;
+      const maxDepth = typeof req.query.maxDepth === "string" ? req.query.maxDepth : void 0;
+      const search = typeof req.query.search === "string" ? req.query.search : void 0;
+      const overview = await getDynamicAffiliateTreeOverview(userId, {
+        mode,
+        rootUserId,
+        maxDepth,
+        search
+      });
+      res.status(200).json({
+        success: true,
+        data: overview
+      });
+    } catch (err) {
+      console.error("[DynamicAffiliateTreeRoutes] Error in GET /dynamic-tree-overview:", err);
+      res.status(err.statusCode || 500).json({
+        error: err.code || "INTERNAL_SERVER_ERROR",
+        message: err.message || "Failed to retrieve dynamic affiliate tree overview."
+      });
+    }
+  }
+);
+
+// src/server/routes/matchingRoutes.ts
+init_authMiddleware();
+import { Router as Router9 } from "express";
 
 // src/server/services/binaryMatchingService.ts
 init_db();
@@ -26917,7 +28584,7 @@ async function getMatchingConfigAuditLogs() {
 }
 
 // src/server/routes/matchingRoutes.ts
-var router8 = Router8();
+var router8 = Router9();
 router8.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -26963,7 +28630,7 @@ var matchingRoutes_default = router8;
 
 // src/server/routes/promotionRoutes.ts
 init_authMiddleware();
-import { Router as Router9 } from "express";
+import { Router as Router10 } from "express";
 
 // src/server/services/promotionBonusService.ts
 init_db();
@@ -28447,7 +30114,7 @@ async function allocateChronoVaultPromoNodeInTx(trx, params) {
 
 // src/server/routes/promotionRoutes.ts
 init_systemConfigBroadcaster();
-var promotionRouter = Router9();
+var promotionRouter = Router10();
 promotionRouter.get("/active", optionalAuth, async (req, res) => {
   try {
     const data = await getActivePromotionsForPublic(req.user?.id || null);
@@ -28875,7 +30542,7 @@ promotionRouter.post("/admin/settings/popup", requireAuth, requireAdmin, async (
 init_authMiddleware();
 init_walletLedgerService();
 init_unifiedLedgerService();
-import { Router as Router10 } from "express";
+import { Router as Router11 } from "express";
 
 // src/server/services/internalCompoundingService.ts
 init_db();
@@ -30344,8 +32011,8 @@ async function getUserP2pTransferHistory(userId, limit = 25, dbClient) {
 }
 
 // src/server/routes/walletRoutes.ts
-var walletRouter = Router10();
-var adminLedgerRouter = Router10();
+var walletRouter = Router11();
+var adminLedgerRouter = Router11();
 var handleGetWalletSummary = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -30574,8 +32241,8 @@ walletRouter.get("/transfer/history", requireAuth, async (req, res) => {
 
 // src/server/routes/rewardRoutes.ts
 init_authMiddleware();
-import { Router as Router11 } from "express";
-var rewardRouter = Router11();
+import { Router as Router12 } from "express";
+var rewardRouter = Router12();
 rewardRouter.get("/me", requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -30743,8 +32410,8 @@ rewardRouter.post("/manual-distribute", requireAdmin, async (req, res) => {
 // src/server/routes/publicNetworkRoutes.ts
 init_publicNetworkService();
 init_economicService();
-import { Router as Router12 } from "express";
-var publicNetworkRouter = Router12();
+import { Router as Router13 } from "express";
+var publicNetworkRouter = Router13();
 publicNetworkRouter.get("/price-trend", async (req, res) => {
   try {
     const timeframe = req.query.timeframe || "24h";
@@ -30827,7 +32494,7 @@ data: ${JSON.stringify(evt)}
 
 // src/server/routes/withdrawalRoutes.ts
 init_authMiddleware();
-import { Router as Router13 } from "express";
+import { Router as Router14 } from "express";
 import { v4 as uuidv434 } from "uuid";
 
 // src/server/middleware/securityMiddleware.ts
@@ -30960,7 +32627,7 @@ init_withdrawalService();
 init_bscSignerService();
 init_db();
 init_systemConfigBroadcaster();
-var withdrawalRouter = Router13();
+var withdrawalRouter = Router14();
 withdrawalRouter.post("/request-otp", requireAuth, withdrawalLimiter, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -31482,7 +33149,7 @@ withdrawalRouter.post("/admin/instant-payout", requireAdmin, adminFinancialLimit
 // src/server/routes/adminRoutes.ts
 init_db();
 init_authMiddleware();
-import express, { Router as Router14 } from "express";
+import express, { Router as Router15 } from "express";
 init_adminService();
 init_withdrawalService();
 
@@ -33567,7 +35234,7 @@ async function ensureProductionSnapshotBootstrapped(dbOverride) {
 
 // src/server/routes/adminRoutes.ts
 init_systemConfigBroadcaster();
-var adminRouter = Router14();
+var adminRouter = Router15();
 adminRouter.use((_req, res, next) => {
   res.setHeader("Cache-Control", "no-store, private");
   res.setHeader("Pragma", "no-cache");
@@ -34827,7 +36494,7 @@ adminRouter.patch("/promotions/:id", async (req, res) => {
 
 // src/server/routes/depositRoutes.ts
 init_authMiddleware();
-import { Router as Router15 } from "express";
+import { Router as Router16 } from "express";
 
 // src/server/services/bscKeyService.ts
 init_bscConfig();
@@ -35306,7 +36973,7 @@ var DepositTransactionError = class extends Error {
     this.name = "DepositTransactionError";
   }
 };
-var depositRouter = Router15();
+var depositRouter = Router16();
 depositRouter.get("/address", requireAuth, depositLimiter, async (req, res) => {
   try {
     const officialAddress = BSC_CONFIG.TREASURY_WALLET_ADDRESS;
@@ -35777,10 +37444,10 @@ depositRouter.post("/submit-txhash", requireAuth, depositLimiter, async (req, re
 
 // src/server/routes/economicRoutes.ts
 init_authMiddleware();
-import { Router as Router16 } from "express";
+import { Router as Router17 } from "express";
 init_economicService();
 init_adminService();
-var publicEconomicRouter = Router16();
+var publicEconomicRouter = Router17();
 publicEconomicRouter.get("/token-price", async (_req, res) => {
   try {
     const coinConfig = await getInternalCoinPrice();
@@ -35911,7 +37578,7 @@ publicEconomicRouter.get("/platform-settings", async (_req, res) => {
     });
   }
 });
-var economicRouter = Router16();
+var economicRouter = Router17();
 economicRouter.use(requireAdmin);
 economicRouter.get("/configs", async (req, res) => {
   try {
@@ -36026,9 +37693,9 @@ economicRouter.get("/audit-logs", async (req, res) => {
 
 // src/server/routes/swapRoutes.ts
 init_authMiddleware();
-import { Router as Router17 } from "express";
+import { Router as Router18 } from "express";
 init_coinSwapService();
-var swapRouter = Router17();
+var swapRouter = Router18();
 swapRouter.get("/quote", async (req, res) => {
   try {
     const rawAmount = req.query.amount ? parseFloat(req.query.amount) : 1;
@@ -36191,8 +37858,8 @@ swapRouter.post("/usdt-to-coin", requireAuth, swapLimiter, async (req, res) => {
 // src/server/routes/notificationRoutes.ts
 init_authMiddleware();
 init_notificationService();
-import { Router as Router18 } from "express";
-var notificationRouter = Router18();
+import { Router as Router19 } from "express";
+var notificationRouter = Router19();
 var testPushTimestamps = /* @__PURE__ */ new Map();
 notificationRouter.get("/events", requireAuth, (req, res) => {
   const userId = req.user.id;
@@ -36444,9 +38111,9 @@ notificationRouter.get("/push-status", requireAuth, async (req, res) => {
 
 // src/server/routes/emailWebhookRoutes.ts
 init_emailService();
-import { Router as Router19 } from "express";
+import { Router as Router20 } from "express";
 import crypto14 from "crypto";
-var emailWebhookRouter = Router19();
+var emailWebhookRouter = Router20();
 function verifyCryptographicSignature(rawBody, headers, secret) {
   const svixId = headers["svix-id"] || headers["webhook-id"];
   const svixTimestamp = headers["svix-timestamp"] || headers["webhook-timestamp"];
@@ -36534,7 +38201,7 @@ emailWebhookRouter.post("/", async (req, res) => {
 });
 
 // src/server/routes/diagnosticRoutes.ts
-import { Router as Router20 } from "express";
+import { Router as Router21 } from "express";
 
 // src/server/utils/ledgerSyncDiagnostic.ts
 init_db();
@@ -36631,7 +38298,7 @@ async function verifyLedgerSynchronization() {
 }
 
 // src/server/routes/diagnosticRoutes.ts
-var diagnosticRouter = Router20();
+var diagnosticRouter = Router21();
 diagnosticRouter.get("/cloudsql", async (req, res) => {
   try {
     const report = await checkCloudSqlConnection({ logStatus: true });
@@ -36723,7 +38390,7 @@ diagnosticRouter.get("/health", async (req, res) => {
 
 // src/server/routes/supportRoutes.ts
 init_authMiddleware();
-import { Router as Router21 } from "express";
+import { Router as Router22 } from "express";
 
 // src/server/services/aiConciergeService.ts
 import { GoogleGenAI } from "@google/genai";
@@ -37243,7 +38910,7 @@ async function getAllSupportTickets(filters) {
 }
 
 // src/server/routes/supportRoutes.ts
-var router9 = Router21();
+var router9 = Router22();
 async function handleAiConciergeRequest(req, res) {
   try {
     const rawMessage = typeof req.body?.message === "string" ? req.body.message : typeof req.body?.prompt === "string" ? req.body.prompt : "";
@@ -37388,7 +39055,7 @@ var supportRouter = router9;
 
 // src/server/routes/kycRoutes.ts
 init_authMiddleware();
-import { Router as Router22 } from "express";
+import { Router as Router23 } from "express";
 
 // src/server/services/kycService.ts
 init_db();
@@ -37832,7 +39499,7 @@ async function reviewKYCSubmission(adminUserId, adminPublicId, submissionId, dec
 }
 
 // src/server/routes/kycRoutes.ts
-var kycRouter = Router22();
+var kycRouter = Router23();
 kycRouter.get("/me", requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -37968,11 +39635,11 @@ kycRouter.post("/admin/:id/review", requireAuth, requireAdmin, async (req, res) 
 // src/server/routes/unilevelConfigRoutes.ts
 init_authMiddleware();
 init_unilevelConfigService();
-import { Router as Router23 } from "express";
-var adminUnilevelConfigRouter = Router23();
-var publicUnilevelConfigRouter = Router23();
-var publicEcosystemPromosRouter = Router23();
-var adminEcosystemPromosRouter = Router23();
+import { Router as Router24 } from "express";
+var adminUnilevelConfigRouter = Router24();
+var publicUnilevelConfigRouter = Router24();
+var publicEcosystemPromosRouter = Router24();
+var adminEcosystemPromosRouter = Router24();
 adminUnilevelConfigRouter.use(requireAdmin);
 publicUnilevelConfigRouter.get("/", async (_req, res) => {
   try {
@@ -38391,10 +40058,10 @@ init_db();
 init_tradingPoolService();
 init_unilevelConfigService();
 init_tradingYieldEpochService();
-import { Router as Router24 } from "express";
+import { Router as Router25 } from "express";
 import crypto15 from "crypto";
-var tradingPoolRouter = Router24();
-var adminTradingPoolRouter = Router24();
+var tradingPoolRouter = Router25();
+var adminTradingPoolRouter = Router25();
 tradingPoolRouter.get("/overview", optionalAuth, async (req, res) => {
   try {
     const [overview, alphaRedemptionFeePct] = await Promise.all([
@@ -38537,7 +40204,7 @@ tradingPoolRouter.post("/admin/settle-epoch", requireAdmin, handleAdminSettleTra
 // src/server/routes/chronoVaultRoutes.ts
 init_authMiddleware();
 init_db();
-import { Router as Router25 } from "express";
+import { Router as Router26 } from "express";
 import crypto16 from "crypto";
 
 // src/server/services/chronoVaultEpochService.ts
@@ -39112,8 +40779,8 @@ function startChronoVaultScheduler() {
 }
 
 // src/server/routes/chronoVaultRoutes.ts
-var chronoVaultRouter = Router25();
-var adminChronoVaultRouter = Router25();
+var chronoVaultRouter = Router26();
+var adminChronoVaultRouter = Router26();
 chronoVaultRouter.get("/overview", optionalAuth, async (req, res) => {
   try {
     const overview = await getChronoVaultsOverview(req.user?.id || null);
@@ -39221,10 +40888,10 @@ chronoVaultRouter.post("/admin/settle-epoch", requireAdmin, handleAdminSettleChr
 init_authMiddleware();
 init_db();
 init_roiGenerationService();
-import { Router as Router26 } from "express";
+import { Router as Router27 } from "express";
 import crypto17 from "crypto";
-var unilevelRoyaltyRouter = Router26();
-var adminUnilevelRoyaltyRouter = Router26();
+var unilevelRoyaltyRouter = Router27();
+var adminUnilevelRoyaltyRouter = Router27();
 unilevelRoyaltyRouter.get(
   "/overview",
   requireAuth,
@@ -39296,10 +40963,10 @@ adminUnilevelRoyaltyRouter.post(
 init_authMiddleware();
 init_db();
 init_unilevelRankService();
-import { Router as Router27 } from "express";
+import { Router as Router28 } from "express";
 import crypto18 from "crypto";
-var unilevelRankRouter = Router27();
-var adminUnilevelRankRouter = Router27();
+var unilevelRankRouter = Router28();
+var adminUnilevelRankRouter = Router28();
 unilevelRankRouter.get(
   "/overview",
   requireAuth,
@@ -39390,9 +41057,899 @@ adminUnilevelRankRouter.post(
   }
 );
 
+// src/server/routes/rankCompensationRoutes.ts
+init_authMiddleware();
+init_db();
+init_economicService();
+import { Router as Router29 } from "express";
+
+// src/server/services/rankCompensationService.ts
+init_db();
+init_idGenerator();
+init_tradingPoolService();
+init_qualifyingStakeService();
+import crypto19 from "crypto";
+import { v4 as uuidv444 } from "uuid";
+var SALARY_SETTLEMENT_ADVISORY_LOCK_KEY = 71001005;
+var GLOBAL_POOL_ADVISORY_LOCK_KEY = 71001006;
+var PERCENT_SCALE = 1000000n;
+var HUNDRED_PERCENT_MICRO = 100n * PERCENT_SCALE;
+var PERIOD_KEY_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+function normalizeAndValidatePeriodKey(periodKey) {
+  const cleaned = String(periodKey || "").trim();
+  if (!PERIOD_KEY_REGEX.test(cleaned)) {
+    const err = new Error(
+      `INVALID_PERIOD_KEY: Expected 'YYYY-MM' format (e.g. '2027-01'), received '${cleaned}'.`
+    );
+    err.code = "INVALID_PERIOD_KEY";
+    err.statusCode = 400;
+    throw err;
+  }
+  return cleaned;
+}
+function parsePercentToMicroBigInt(raw) {
+  const str = String(raw ?? "0").trim();
+  if (!/^-?\d+(\.\d+)?$/.test(str)) {
+    throw new Error(`INVALID_PERCENT: '${str}' is not a valid decimal percentage.`);
+  }
+  const neg = str.startsWith("-");
+  const unsigned = neg ? str.slice(1) : str;
+  const [intPart, fracPart = ""] = unsigned.split(".");
+  const paddedFrac = (fracPart + "000000").slice(0, 6);
+  const val = BigInt(intPart) * PERCENT_SCALE + BigInt(paddedFrac);
+  return neg ? -val : val;
+}
+function formatMicroBigIntToPct(val) {
+  const neg = val < 0n;
+  const abs = neg ? -val : val;
+  const intPart = abs / PERCENT_SCALE;
+  const fracPart = String(abs % PERCENT_SCALE).padStart(6, "0");
+  return `${neg ? "-" : ""}${intPart}.${fracPart}`;
+}
+function computeNextPeriodKey(fromDate = /* @__PURE__ */ new Date()) {
+  const year = fromDate.getUTCFullYear();
+  const month = fromDate.getUTCMonth();
+  const next = new Date(Date.UTC(year, month + 1, 1));
+  const y = next.getUTCFullYear();
+  const m = String(next.getUTCMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+async function loadCompensationMasterConfigs(client) {
+  const res = await client.query(
+    `
+    SELECT config_key, config_value::text AS config_value
+    FROM unilevel_master_configs
+    WHERE config_key IN (
+      'global_profit_pool_cap_pct',
+      'monthly_salary_require_maintenance',
+      'monthly_salary_vesting_lock_enabled'
+    )
+    `
+  );
+  const map = /* @__PURE__ */ new Map();
+  for (const row of res.rows) {
+    map.set(row.config_key, row.config_value);
+  }
+  const rawCap = map.get("global_profit_pool_cap_pct") ?? "10.000000";
+  let capMicro = parsePercentToMicroBigInt(rawCap);
+  if (capMicro < 0n) capMicro = 0n;
+  if (capMicro > HUNDRED_PERCENT_MICRO) capMicro = HUNDRED_PERCENT_MICRO;
+  const requireMaintenance = Number(map.get("monthly_salary_require_maintenance") ?? "0") >= 1;
+  const vestingLockEnabled = Number(map.get("monthly_salary_vesting_lock_enabled") ?? "0") >= 1;
+  return {
+    globalPoolCapPctMicro: capMicro,
+    globalPoolCapPct: formatMicroBigIntToPct(capMicro),
+    requireMaintenance,
+    vestingLockEnabled
+  };
+}
+async function settleMonthlyRankSalariesInTx(trx, rawPeriodKey, options) {
+  const periodKey = normalizeAndValidatePeriodKey(rawPeriodKey);
+  const cfg = await loadCompensationMasterConfigs(trx);
+  const requireMaintenance = options?.requireMaintenance ?? cfg.requireMaintenance;
+  const vestingLockEnabled = options?.vestingLockEnabled ?? cfg.vestingLockEnabled;
+  const actorAdminUserId = options?.actorAdminUserId ?? null;
+  const rankRes = await trx.query(
+    `
+    SELECT
+      rank_level,
+      rank_code,
+      rank_name,
+      ROUND(monthly_salary_usd, 8)::text AS monthly_salary_usd,
+      ROUND(required_personal_volume_usd, 8)::text AS required_personal_volume_usd
+    FROM unilevel_leadership_ranks
+    WHERE is_active = TRUE
+      AND rank_level >= 1
+      AND monthly_salary_usd > 0
+    ORDER BY rank_level ASC
+    `
+  );
+  const rankMap = /* @__PURE__ */ new Map();
+  for (const r of rankRes.rows) {
+    const salaryScaled = parseAmountToScaledBigInt(r.monthly_salary_usd);
+    if (salaryScaled > 0n) {
+      rankMap.set(Number(r.rank_level), {
+        rankLevel: Number(r.rank_level),
+        rankCode: r.rank_code,
+        rankName: r.rank_name,
+        salaryScaled,
+        salaryUsd: formatScaledBigInt(salaryScaled),
+        requiredPersonalScaled: parseAmountToScaledBigInt(r.required_personal_volume_usd)
+      });
+    }
+  }
+  let newlySettledCount = 0;
+  let newlyLockedCount = 0;
+  let skippedDuplicateCount = 0;
+  let skippedMaintenanceCount = 0;
+  let totalSettledScaled = 0n;
+  let totalLockedScaled = 0n;
+  if (rankMap.size > 0) {
+    const eligibleLevels = Array.from(rankMap.keys());
+    const holdersRes = await trx.query(
+      `
+      SELECT ur.user_id, ur.current_rank_level
+      FROM user_unilevel_ranks ur
+      INNER JOIN users u ON u.id = ur.user_id
+      WHERE ur.current_rank_level = ANY($1::int[])
+        AND UPPER(u.status) = 'ACTIVE'
+      ORDER BY ur.current_rank_level DESC, ur.user_id ASC
+      FOR UPDATE OF ur, u
+      `,
+      [eligibleLevels]
+    );
+    const eligibleHoldersCount = holdersRes.rows.length;
+    for (const holder of holdersRes.rows) {
+      const rankCfg = rankMap.get(Number(holder.current_rank_level));
+      if (!rankCfg) continue;
+      let maintenanceMet = true;
+      if (requireMaintenance && rankCfg.requiredPersonalScaled > 0n) {
+        const stake = await getUserQualifyingStakeBreakdown(trx, holder.user_id);
+        maintenanceMet = stake.qualifyingStakeScaled >= rankCfg.requiredPersonalScaled;
+        if (!maintenanceMet) {
+          skippedMaintenanceCount++;
+          continue;
+        }
+      }
+      const payoutId = uuidv444();
+      const targetStatus = vestingLockEnabled ? "VESTING_LOCKED" : "SETTLED";
+      const insRes = await trx.query(
+        `
+        INSERT INTO monthly_salary_payouts (
+          id, user_id, period_key, rank_level, rank_code,
+          salary_amount_usd, status, maintenance_met, ledger_entry_id, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6::numeric(20,8), $7, $8, NULL, NOW())
+        ON CONFLICT (user_id, period_key) DO NOTHING
+        RETURNING id
+        `,
+        [
+          payoutId,
+          holder.user_id,
+          periodKey,
+          rankCfg.rankLevel,
+          rankCfg.rankCode,
+          rankCfg.salaryUsd,
+          targetStatus,
+          maintenanceMet
+        ]
+      );
+      if ((insRes.rowCount ?? 0) === 0) {
+        skippedDuplicateCount++;
+        continue;
+      }
+      const finalPayoutId = insRes.rows[0].id;
+      if (targetStatus === "VESTING_LOCKED") {
+        newlyLockedCount++;
+        totalLockedScaled += rankCfg.salaryScaled;
+      } else {
+        const ledgerEntryId = uuidv444();
+        const publicTxnId = generateLedgerTransactionPublicId();
+        const sourceRef = `MONTHLY-SALARY-${periodKey}-R${rankCfg.rankLevel}`;
+        const description = `Monthly Leadership Rank Salary (${periodKey} - ${rankCfg.rankName}, Rank ${rankCfg.rankLevel})`;
+        const ledgerIns = await trx.query(
+          `
+          INSERT INTO financial_ledger_entries (
+            id, public_txn_id, user_id, entry_type, source_type, source_id,
+            source_ref, description, amount, currency, status, created_at
+          )
+          VALUES (
+            $1, $2, $3, 'CREDIT', 'LEADERSHIP_RANK_REWARD', $4,
+            $5, $6, $7::numeric(20,8), 'USDT', 'SETTLED', NOW()
+          )
+          ON CONFLICT (source_type, source_id, entry_type) DO NOTHING
+          RETURNING id
+          `,
+          [
+            ledgerEntryId,
+            publicTxnId,
+            holder.user_id,
+            finalPayoutId,
+            sourceRef,
+            description,
+            rankCfg.salaryUsd
+          ]
+        );
+        if ((ledgerIns.rowCount ?? 0) > 0) {
+          await trx.query(
+            `UPDATE monthly_salary_payouts SET ledger_entry_id = $1 WHERE id = $2`,
+            [ledgerIns.rows[0].id, finalPayoutId]
+          );
+          newlySettledCount++;
+          totalSettledScaled += rankCfg.salaryScaled;
+        }
+      }
+    }
+    const result = {
+      periodKey,
+      requireMaintenance,
+      vestingLockEnabled,
+      eligibleHoldersCount,
+      newlySettledCount,
+      newlyLockedCount,
+      skippedDuplicateCount,
+      skippedMaintenanceCount,
+      totalSettledUsd: formatScaledBigInt(totalSettledScaled),
+      totalLockedUsd: formatScaledBigInt(totalLockedScaled),
+      binaryMatchingUsd: "0.00000000",
+      settledAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    await trx.query(
+      `
+      INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+      VALUES ($1, $2, 'SETTLE_MONTHLY_RANK_SALARIES', 'INFO', $3::jsonb, NOW())
+      `,
+      [
+        `SALARY-${periodKey}-${Date.now()}-${crypto19.randomBytes(3).toString("hex")}`,
+        actorAdminUserId,
+        JSON.stringify(result)
+      ]
+    );
+    return result;
+  }
+  return {
+    periodKey,
+    requireMaintenance,
+    vestingLockEnabled,
+    eligibleHoldersCount: 0,
+    newlySettledCount: 0,
+    newlyLockedCount: 0,
+    skippedDuplicateCount: 0,
+    skippedMaintenanceCount: 0,
+    totalSettledUsd: "0.00000000",
+    totalLockedUsd: "0.00000000",
+    binaryMatchingUsd: "0.00000000",
+    settledAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+async function settleMonthlyRankSalaries(periodKey, options) {
+  const { acquired, result } = await withDistributedAdvisoryLock(
+    SALARY_SETTLEMENT_ADVISORY_LOCK_KEY,
+    async () => {
+      const db = await getDb();
+      return db.transaction(
+        async (trx) => settleMonthlyRankSalariesInTx(trx, periodKey, options)
+      );
+    }
+  );
+  if (!acquired || !result) {
+    const err = new Error(
+      "LOCK_CONTENTION: Another monthly rank salary settlement is currently running."
+    );
+    err.code = "LOCK_CONTENTION";
+    err.statusCode = 409;
+    throw err;
+  }
+  return result;
+}
+async function distributeGlobalProfitPoolInTx(trx, rawPeriodKey, sourceProfitUsdInput, options) {
+  const periodKey = normalizeAndValidatePeriodKey(rawPeriodKey);
+  const sourceProfitScaled = parseAmountToScaledBigInt(String(sourceProfitUsdInput ?? "0"));
+  if (sourceProfitScaled <= 0n) {
+    const err = new Error(
+      `INVALID_PROFIT_AMOUNT: sourceProfitUsd must be strictly positive.`
+    );
+    err.code = "INVALID_PROFIT_AMOUNT";
+    err.statusCode = 400;
+    throw err;
+  }
+  const sourceProfitUsd = formatScaledBigInt(sourceProfitScaled);
+  const actorAdminUserId = options?.actorAdminUserId ?? null;
+  const existingRes = await trx.query(
+    `
+    SELECT
+      id,
+      ROUND(pool_pct_total, 6)::text AS pool_pct_total,
+      ROUND(source_profit_usd, 8)::text AS source_profit_usd,
+      ROUND(pool_amount_usd, 8)::text AS pool_amount_usd,
+      ROUND(distributed_amount_usd, 8)::text AS distributed_amount_usd,
+      ROUND(unallocated_amount_usd, 8)::text AS unallocated_amount_usd,
+      qualifying_holders_count,
+      created_at::text AS created_at
+    FROM global_pool_distributions
+    WHERE period_key = $1
+    FOR UPDATE
+    `,
+    [periodKey]
+  );
+  const cfg = await loadCompensationMasterConfigs(trx);
+  if (existingRes.rows.length > 0) {
+    const ex = existingRes.rows[0];
+    return {
+      distributionId: ex.id,
+      periodKey,
+      alreadyDistributed: true,
+      poolCapPct: cfg.globalPoolCapPct,
+      poolPctTotal: ex.pool_pct_total,
+      sourceProfitUsd: ex.source_profit_usd,
+      poolAmountUsd: ex.pool_amount_usd,
+      distributedAmountUsd: ex.distributed_amount_usd,
+      unallocatedAmountUsd: ex.unallocated_amount_usd,
+      qualifyingHoldersCount: Number(ex.qualifying_holders_count || 0),
+      newlyCreditedCount: 0,
+      tierBreakdowns: [],
+      binaryMatchingUsd: "0.00000000",
+      distributedAt: new Date(ex.created_at).toISOString()
+    };
+  }
+  const ranksRes = await trx.query(
+    `
+    SELECT
+      rank_level,
+      rank_code,
+      rank_name,
+      ROUND(global_pool_share_pct, 6)::text AS global_pool_share_pct
+    FROM unilevel_leadership_ranks
+    WHERE is_active = TRUE
+      AND global_pool_share_pct > 0
+    ORDER BY rank_level ASC
+    `
+  );
+  let rawSumMicro = 0n;
+  const tiers = ranksRes.rows.map((r) => {
+    const shareMicro = parsePercentToMicroBigInt(r.global_pool_share_pct);
+    rawSumMicro += shareMicro;
+    return {
+      rankLevel: Number(r.rank_level),
+      rankCode: r.rank_code,
+      rankName: r.rank_name,
+      configuredMicro: shareMicro,
+      effectiveMicro: shareMicro
+    };
+  });
+  let poolPctTotalMicro = rawSumMicro;
+  if (rawSumMicro > cfg.globalPoolCapPctMicro && rawSumMicro > 0n) {
+    poolPctTotalMicro = 0n;
+    for (const t of tiers) {
+      t.effectiveMicro = t.configuredMicro * cfg.globalPoolCapPctMicro / rawSumMicro;
+      poolPctTotalMicro += t.effectiveMicro;
+    }
+  }
+  const poolAmountScaled = sourceProfitScaled * poolPctTotalMicro / HUNDRED_PERCENT_MICRO;
+  const poolPctTotalStr = formatMicroBigIntToPct(poolPctTotalMicro);
+  const poolAmountUsd = formatScaledBigInt(poolAmountScaled);
+  const distributionId = uuidv444();
+  const distIns = await trx.query(
+    `
+    INSERT INTO global_pool_distributions (
+      id, period_key, pool_pct_total, source_profit_usd, pool_amount_usd,
+      distributed_amount_usd, unallocated_amount_usd, qualifying_holders_count,
+      status, created_by_admin_id, created_at
+    )
+    VALUES ($1, $2, $3::numeric(10,6), $4::numeric(20,8), $5::numeric(20,8), 0, $5::numeric(20,8), 0, 'PENDING', $6, NOW())
+    ON CONFLICT (period_key) DO NOTHING
+    RETURNING id
+    `,
+    [
+      distributionId,
+      periodKey,
+      poolPctTotalStr,
+      sourceProfitUsd,
+      poolAmountUsd,
+      actorAdminUserId
+    ]
+  );
+  if ((distIns.rowCount ?? 0) === 0) {
+    return {
+      distributionId: "",
+      periodKey,
+      alreadyDistributed: true,
+      poolCapPct: cfg.globalPoolCapPct,
+      poolPctTotal: poolPctTotalStr,
+      sourceProfitUsd,
+      poolAmountUsd,
+      distributedAmountUsd: "0.00000000",
+      unallocatedAmountUsd: poolAmountUsd,
+      qualifyingHoldersCount: 0,
+      newlyCreditedCount: 0,
+      tierBreakdowns: [],
+      binaryMatchingUsd: "0.00000000",
+      distributedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  const activeDistributionId = distIns.rows[0].id;
+  let totalDistributedScaled = 0n;
+  let totalHoldersCount = 0;
+  let newlyCreditedCount = 0;
+  const tierBreakdowns = [];
+  for (const tier of tiers) {
+    const tierBucketScaled = sourceProfitScaled * tier.effectiveMicro / HUNDRED_PERCENT_MICRO;
+    const holdersRes = await trx.query(
+      `
+      SELECT ur.user_id
+      FROM user_unilevel_ranks ur
+      INNER JOIN users u ON u.id = ur.user_id
+      WHERE ur.current_rank_level = $1
+        AND UPPER(u.status) = 'ACTIVE'
+      ORDER BY ur.user_id ASC
+      FOR UPDATE OF ur, u
+      `,
+      [tier.rankLevel]
+    );
+    const holdersCount = holdersRes.rows.length;
+    totalHoldersCount += holdersCount;
+    let tierDistributedScaled = 0n;
+    let perHolderScaled = 0n;
+    let allocationWeightMicro = 0n;
+    if (holdersCount > 0 && tierBucketScaled > 0n) {
+      perHolderScaled = tierBucketScaled / BigInt(holdersCount);
+      allocationWeightMicro = tier.effectiveMicro / BigInt(holdersCount);
+      const perHolderUsd = formatScaledBigInt(perHolderScaled);
+      const weightPctStr = formatMicroBigIntToPct(allocationWeightMicro);
+      const rankSharePctStr = formatMicroBigIntToPct(tier.effectiveMicro);
+      if (perHolderScaled > 0n) {
+        for (const holder of holdersRes.rows) {
+          const payoutId = uuidv444();
+          const payoutIns = await trx.query(
+            `
+            INSERT INTO global_pool_payouts (
+              id, distribution_id, user_id, rank_level, rank_code,
+              rank_pool_share_pct, allocation_weight_pct, payout_amount_usd,
+              status, ledger_entry_id, created_at
+            )
+            VALUES (
+              $1, $2, $3, $4, $5,
+              $6::numeric(10,6), $7::numeric(10,6), $8::numeric(20,8),
+              'SETTLED', NULL, NOW()
+            )
+            ON CONFLICT (distribution_id, user_id) DO NOTHING
+            RETURNING id
+            `,
+            [
+              payoutId,
+              activeDistributionId,
+              holder.user_id,
+              tier.rankLevel,
+              tier.rankCode,
+              rankSharePctStr,
+              weightPctStr,
+              perHolderUsd
+            ]
+          );
+          if ((payoutIns.rowCount ?? 0) === 0) continue;
+          const finalPayoutId = payoutIns.rows[0].id;
+          const ledgerEntryId = uuidv444();
+          const publicTxnId = generateLedgerTransactionPublicId();
+          const sourceRef = `GLOBAL-POOL-${periodKey}-R${tier.rankLevel}`;
+          const description = `Global Profit Pool Distribution (${periodKey} - ${tier.rankName}, ${rankSharePctStr}% tier share)`;
+          const ledgerIns = await trx.query(
+            `
+            INSERT INTO financial_ledger_entries (
+              id, public_txn_id, user_id, entry_type, source_type, source_id,
+              source_ref, description, amount, currency, status, created_at
+            )
+            VALUES (
+              $1, $2, $3, 'CREDIT', 'GLOBAL_TURNOVER_POOL', $4,
+              $5, $6, $7::numeric(20,8), 'USDT', 'SETTLED', NOW()
+            )
+            ON CONFLICT (source_type, source_id, entry_type) DO NOTHING
+            RETURNING id
+            `,
+            [
+              ledgerEntryId,
+              publicTxnId,
+              holder.user_id,
+              finalPayoutId,
+              sourceRef,
+              description,
+              perHolderUsd
+            ]
+          );
+          if ((ledgerIns.rowCount ?? 0) > 0) {
+            await trx.query(
+              `UPDATE global_pool_payouts SET ledger_entry_id = $1 WHERE id = $2`,
+              [ledgerIns.rows[0].id, finalPayoutId]
+            );
+            tierDistributedScaled += perHolderScaled;
+            newlyCreditedCount++;
+          }
+        }
+      }
+    }
+    totalDistributedScaled += tierDistributedScaled;
+    const tierUnallocatedScaled = tierBucketScaled - tierDistributedScaled;
+    tierBreakdowns.push({
+      rankLevel: tier.rankLevel,
+      rankCode: tier.rankCode,
+      rankName: tier.rankName,
+      configuredSharePct: formatMicroBigIntToPct(tier.configuredMicro),
+      effectiveSharePct: formatMicroBigIntToPct(tier.effectiveMicro),
+      tierBucketUsd: formatScaledBigInt(tierBucketScaled),
+      holdersCount,
+      perHolderUsd: formatScaledBigInt(perHolderScaled),
+      distributedUsd: formatScaledBigInt(tierDistributedScaled),
+      unallocatedUsd: formatScaledBigInt(tierUnallocatedScaled)
+    });
+  }
+  if (totalDistributedScaled > poolAmountScaled) {
+    throw new Error(
+      `GLOBAL_POOL_OVERFLOW: Distributed ${formatScaledBigInt(totalDistributedScaled)} exceeds pool cap ${poolAmountUsd}.`
+    );
+  }
+  const unallocatedScaled = poolAmountScaled - totalDistributedScaled;
+  const distributedAmountUsd = formatScaledBigInt(totalDistributedScaled);
+  const unallocatedAmountUsd = formatScaledBigInt(unallocatedScaled);
+  await trx.query(
+    `
+    UPDATE global_pool_distributions
+    SET
+      distributed_amount_usd = $2::numeric(20,8),
+      unallocated_amount_usd = $3::numeric(20,8),
+      qualifying_holders_count = $4,
+      status = 'SETTLED'
+    WHERE id = $1
+    `,
+    [activeDistributionId, distributedAmountUsd, unallocatedAmountUsd, totalHoldersCount]
+  );
+  const result = {
+    distributionId: activeDistributionId,
+    periodKey,
+    alreadyDistributed: false,
+    poolCapPct: cfg.globalPoolCapPct,
+    poolPctTotal: poolPctTotalStr,
+    sourceProfitUsd,
+    poolAmountUsd,
+    distributedAmountUsd,
+    unallocatedAmountUsd,
+    qualifyingHoldersCount: totalHoldersCount,
+    newlyCreditedCount,
+    tierBreakdowns,
+    binaryMatchingUsd: "0.00000000",
+    distributedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  await trx.query(
+    `
+    INSERT INTO security_audit_logs (trace_id, actor_user_id, action_type, severity, payload, created_at)
+    VALUES ($1, $2, 'DISTRIBUTE_GLOBAL_PROFIT_POOL', 'INFO', $3::jsonb, NOW())
+    `,
+    [
+      `GPOOL-${periodKey}-${Date.now()}-${crypto19.randomBytes(3).toString("hex")}`,
+      actorAdminUserId,
+      JSON.stringify(result)
+    ]
+  );
+  return result;
+}
+async function distributeGlobalProfitPool(periodKey, sourceProfitUsd, options) {
+  const { acquired, result } = await withDistributedAdvisoryLock(
+    GLOBAL_POOL_ADVISORY_LOCK_KEY,
+    async () => {
+      const db = await getDb();
+      return db.transaction(
+        async (trx) => distributeGlobalProfitPoolInTx(trx, periodKey, sourceProfitUsd, options)
+      );
+    }
+  );
+  if (!acquired || !result) {
+    const err = new Error(
+      "LOCK_CONTENTION: Another global profit pool distribution is currently running."
+    );
+    err.code = "LOCK_CONTENTION";
+    err.statusCode = 409;
+    throw err;
+  }
+  return result;
+}
+async function getUserCompensationOverview(userId) {
+  const db = await getDb();
+  const cfg = await loadCompensationMasterConfigs(db);
+  const rankRes = await db.query(
+    `
+    SELECT
+      COALESCE(ur.current_rank_level, 0) AS current_rank_level,
+      COALESCE(ur.current_rank_code, 'INITIATE_MEMBER') AS current_rank_code,
+      r.rank_name,
+      ROUND(COALESCE(r.monthly_salary_usd, 0), 8)::text AS monthly_salary_usd,
+      ROUND(COALESCE(r.global_pool_share_pct, 0), 6)::text AS global_pool_share_pct,
+      ROUND(COALESCE(r.required_personal_volume_usd, 0), 8)::text AS required_personal_volume_usd
+    FROM users u
+    LEFT JOIN user_unilevel_ranks ur ON ur.user_id = u.id
+    LEFT JOIN unilevel_leadership_ranks r ON r.rank_level = COALESCE(ur.current_rank_level, 0)
+    WHERE u.id = $1
+    LIMIT 1
+    `,
+    [userId]
+  );
+  if (rankRes.rows.length === 0) {
+    const err = new Error(`USER_NOT_FOUND: User '${userId}' does not exist.`);
+    err.code = "USER_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
+  }
+  const rk = rankRes.rows[0];
+  const stake = await getUserQualifyingStakeBreakdown(db, userId);
+  const reqPersonalScaled = parseAmountToScaledBigInt(rk.required_personal_volume_usd || "0");
+  const maintenanceMet = !cfg.requireMaintenance || stake.qualifyingStakeScaled >= reqPersonalScaled;
+  const salaryRowsRes = await db.query(
+    `
+    SELECT
+      id, period_key, rank_level, rank_code,
+      ROUND(salary_amount_usd, 8)::text AS salary_amount_usd,
+      status, maintenance_met, ledger_entry_id, created_at::text AS created_at
+    FROM monthly_salary_payouts
+    WHERE user_id = $1
+    ORDER BY created_at DESC
+    LIMIT 60
+    `,
+    [userId]
+  );
+  const poolRowsRes = await db.query(
+    `
+    SELECT
+      p.id, p.distribution_id, d.period_key, p.rank_level, p.rank_code,
+      ROUND(p.rank_pool_share_pct, 6)::text AS rank_pool_share_pct,
+      ROUND(p.allocation_weight_pct, 6)::text AS allocation_weight_pct,
+      ROUND(p.payout_amount_usd, 8)::text AS payout_amount_usd,
+      p.status, p.ledger_entry_id, p.created_at::text AS created_at
+    FROM global_pool_payouts p
+    INNER JOIN global_pool_distributions d ON d.id = p.distribution_id
+    WHERE p.user_id = $1
+    ORDER BY p.created_at DESC
+    LIMIT 60
+    `,
+    [userId]
+  );
+  let totalSalarySettledScaled = 0n;
+  let totalSalaryLockedScaled = 0n;
+  for (const s of salaryRowsRes.rows) {
+    const amt = parseAmountToScaledBigInt(s.salary_amount_usd);
+    if (s.status === "SETTLED") totalSalarySettledScaled += amt;
+    else if (s.status === "VESTING_LOCKED") totalSalaryLockedScaled += amt;
+  }
+  let totalPoolSettledScaled = 0n;
+  for (const p of poolRowsRes.rows) {
+    if (p.status === "SETTLED") {
+      totalPoolSettledScaled += parseAmountToScaledBigInt(p.payout_amount_usd);
+    }
+  }
+  return {
+    userId,
+    currentRankLevel: Number(rk.current_rank_level || 0),
+    currentRankCode: rk.current_rank_code || "INITIATE_MEMBER",
+    currentRankName: rk.rank_name || "Initiate Member",
+    monthlySalaryTargetUsd: rk.monthly_salary_usd || "0.00000000",
+    globalPoolSharePct: rk.global_pool_share_pct || "0.000000",
+    globalPoolCapPct: cfg.globalPoolCapPct,
+    requireMaintenance: cfg.requireMaintenance,
+    vestingLockEnabled: cfg.vestingLockEnabled,
+    maintenanceMet,
+    personalQualifyingStakeUsd: stake.qualifyingStakeUsd,
+    requiredPersonalStakeUsd: rk.required_personal_volume_usd || "0.00000000",
+    nextPayoutPeriodKey: computeNextPeriodKey(/* @__PURE__ */ new Date()),
+    totalSalarySettledUsd: formatScaledBigInt(totalSalarySettledScaled),
+    totalSalaryLockedUsd: formatScaledBigInt(totalSalaryLockedScaled),
+    totalGlobalPoolSettledUsd: formatScaledBigInt(totalPoolSettledScaled),
+    binaryMatchingEnabled: false,
+    binaryMatchingUsd: "0.00000000",
+    salaryPayouts: salaryRowsRes.rows.map((s) => ({
+      id: s.id,
+      periodKey: s.period_key,
+      rankLevel: Number(s.rank_level),
+      rankCode: s.rank_code,
+      salaryAmountUsd: s.salary_amount_usd,
+      status: s.status,
+      maintenanceMet: Boolean(s.maintenance_met),
+      ledgerEntryId: s.ledger_entry_id,
+      createdAt: new Date(s.created_at).toISOString()
+    })),
+    globalPoolPayouts: poolRowsRes.rows.map((p) => ({
+      id: p.id,
+      distributionId: p.distribution_id,
+      periodKey: p.period_key,
+      rankLevel: Number(p.rank_level),
+      rankCode: p.rank_code,
+      rankPoolSharePct: p.rank_pool_share_pct,
+      allocationWeightPct: p.allocation_weight_pct,
+      payoutAmountUsd: p.payout_amount_usd,
+      status: p.status,
+      ledgerEntryId: p.ledger_entry_id,
+      createdAt: new Date(p.created_at).toISOString()
+    }))
+  };
+}
+
+// src/server/routes/rankCompensationRoutes.ts
+var unilevelCompensationRouter = Router29();
+var adminUnilevelCompensationRouter = Router29();
+unilevelCompensationRouter.get(
+  "/overview",
+  requireAuth,
+  async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store, private");
+      const overview = await getUserCompensationOverview(req.user.id);
+      res.status(200).json({
+        success: true,
+        data: overview
+      });
+    } catch (err) {
+      console.error("[RankCompensationRoutes] Error in GET /overview:", err);
+      res.status(err.statusCode || 500).json({
+        error: err.code || "INTERNAL_SERVER_ERROR",
+        message: err.message || "Failed to retrieve compensation overview."
+      });
+    }
+  }
+);
+adminUnilevelCompensationRouter.post(
+  "/salaries/settle",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store, private");
+      const periodKey = String(req.body?.periodKey || "").trim();
+      const requireMaintenance = typeof req.body?.requireMaintenance === "boolean" ? req.body.requireMaintenance : void 0;
+      const vestingLockEnabled = typeof req.body?.vestingLockEnabled === "boolean" ? req.body.vestingLockEnabled : void 0;
+      const result = await settleMonthlyRankSalaries(periodKey, {
+        actorAdminUserId: req.user?.id || null,
+        requireMaintenance,
+        vestingLockEnabled
+      });
+      res.status(200).json({
+        success: true,
+        message: `Processed monthly rank salaries for ${result.periodKey}: ${result.newlySettledCount} settled, ${result.newlyLockedCount} locked, ${result.skippedDuplicateCount} duplicates skipped.`,
+        data: result
+      });
+    } catch (err) {
+      console.error("[RankCompensationRoutes] Error in POST /salaries/settle:", err);
+      res.status(err.statusCode || 500).json({
+        error: err.code || "INTERNAL_SERVER_ERROR",
+        message: err.message || "Failed to settle monthly rank salaries."
+      });
+    }
+  }
+);
+adminUnilevelCompensationRouter.post(
+  "/global-pool/distribute",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store, private");
+      const periodKey = String(req.body?.periodKey || "").trim();
+      const sourceProfitUsd = req.body?.sourceProfitUsd;
+      const result = await distributeGlobalProfitPool(periodKey, sourceProfitUsd, {
+        actorAdminUserId: req.user?.id || null
+      });
+      res.status(200).json({
+        success: true,
+        message: result.alreadyDistributed ? `Global Profit Pool for ${result.periodKey} was already distributed (idempotent skip).` : `Distributed $${result.distributedAmountUsd} across ${result.newlyCreditedCount} qualifying rank holders for ${result.periodKey}.`,
+        data: result
+      });
+    } catch (err) {
+      console.error("[RankCompensationRoutes] Error in POST /global-pool/distribute:", err);
+      res.status(err.statusCode || 500).json({
+        error: err.code || "INTERNAL_SERVER_ERROR",
+        message: err.message || "Failed to distribute global profit pool."
+      });
+    }
+  }
+);
+adminUnilevelCompensationRouter.get(
+  "/cutover-audit",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store, private");
+      const db = await getDb();
+      const rawCohort = String(req.query.cohort || "ALL").trim().toUpperCase();
+      const cohortFilter = rawCohort === "PRODUCTION" || rawCohort === "SYNTHETIC_TEST" ? rawCohort : "ALL";
+      const cohortCountsRes = await db.query(`
+        SELECT cohort_tag, is_synthetic_test, COUNT(*)::int AS cnt
+        FROM users
+        GROUP BY cohort_tag, is_synthetic_test
+        ORDER BY cohort_tag ASC
+      `);
+      const rankDistSql = cohortFilter === "ALL" ? `
+            SELECT ur.current_rank_level, ur.current_rank_code, COUNT(*)::int AS cnt
+            FROM user_unilevel_ranks ur
+            INNER JOIN users u ON u.id = ur.user_id
+            GROUP BY ur.current_rank_level, ur.current_rank_code
+            ORDER BY ur.current_rank_level ASC
+          ` : `
+            SELECT ur.current_rank_level, ur.current_rank_code, COUNT(*)::int AS cnt
+            FROM user_unilevel_ranks ur
+            INNER JOIN users u ON u.id = ur.user_id
+            WHERE u.cohort_tag = $1
+            GROUP BY ur.current_rank_level, ur.current_rank_code
+            ORDER BY ur.current_rank_level ASC
+          `;
+      const rankDistRes = cohortFilter === "ALL" ? await db.query(rankDistSql) : await db.query(rankDistSql, [cohortFilter]);
+      const snapshotsRes = await db.query(`
+        SELECT id, config_type, config_version, effective_from, payload, changed_by_user_id, created_at
+        FROM marketing_plan_config_snapshots
+        ORDER BY created_at DESC
+        LIMIT 25
+      `);
+      const salarySummaryRes = await db.query(`
+        SELECT
+          status,
+          COUNT(*)::int AS cnt,
+          ROUND(COALESCE(SUM(salary_amount_usd), 0), 8)::text AS total_usd
+        FROM monthly_salary_payouts
+        GROUP BY status
+        ORDER BY status ASC
+      `);
+      const poolDistRes = await db.query(`
+        SELECT
+          id, period_key,
+          ROUND(pool_pct_total, 6)::text AS pool_pct_total,
+          ROUND(source_profit_usd, 8)::text AS source_profit_usd,
+          ROUND(pool_amount_usd, 8)::text AS pool_amount_usd,
+          ROUND(distributed_amount_usd, 8)::text AS distributed_amount_usd,
+          ROUND(unallocated_amount_usd, 8)::text AS unallocated_amount_usd,
+          qualifying_holders_count, status, created_at
+        FROM global_pool_distributions
+        ORDER BY created_at DESC
+        LIMIT 24
+      `);
+      const yieldEventsRes = await db.query(`
+        SELECT processing_status, COUNT(*)::int AS cnt
+        FROM unilevel_yield_events
+        GROUP BY processing_status
+        ORDER BY processing_status ASC
+      `);
+      const bmsAuditRes = await db.query(`
+        SELECT action_type, severity, payload, created_at
+        FROM security_audit_logs
+        WHERE action_type = 'LEGACY_BMS_CUTOVER_AUDIT_NOTE'
+           OR payload::text LIKE '%BMS-X8KSKS%'
+        ORDER BY created_at DESC
+        LIMIT 5
+      `);
+      const nodeRewardRatePerEpoch = await getNodeRewardRatePerEpoch();
+      res.status(200).json({
+        success: true,
+        data: {
+          cohortFilter,
+          cohortCounts: cohortCountsRes.rows,
+          rankDistribution: rankDistRes.rows,
+          nodeRewardRatePerEpoch: {
+            key: "NODE_REWARD_RATE_PER_EPOCH",
+            liveValue: nodeRewardRatePerEpoch,
+            readOnlyStatus: "PRESERVED_NO_OVERWRITE"
+          },
+          binaryMatchingEnabled: false,
+          binaryMatchingUsd: "0.00000000",
+          configSnapshots: snapshotsRes.rows,
+          monthlySalarySummary: salarySummaryRes.rows,
+          globalPoolDistributions: poolDistRes.rows,
+          unilevelYieldEventsSummary: yieldEventsRes.rows,
+          legacyBmsAuditNotes: bmsAuditRes.rows
+        }
+      });
+    } catch (err) {
+      console.error("[RankCompensationRoutes] Error in GET /cutover-audit:", err);
+      res.status(err.statusCode || 500).json({
+        error: err.code || "INTERNAL_SERVER_ERROR",
+        message: err.message || "Failed to retrieve v2.0 cutover audit summary."
+      });
+    }
+  }
+);
+
 // src/server/routes/healthRoutes.ts
 init_db();
-import { Router as Router28 } from "express";
+import { Router as Router30 } from "express";
 
 // src/server/services/observabilityService.ts
 init_db();
@@ -39475,7 +42032,7 @@ async function checkEpochFreshness() {
 
 // src/server/routes/healthRoutes.ts
 init_databaseConfig();
-var healthRouter = Router28();
+var healthRouter = Router30();
 healthRouter.get("/", async (_req, res) => {
   const startedAt = Date.now();
   try {
@@ -39610,7 +42167,7 @@ healthRouter.get("/ready", async (_req, res) => {
 
 // src/server/routes/legacyRoutes.ts
 init_authMiddleware();
-import { Router as Router29 } from "express";
+import { Router as Router31 } from "express";
 
 // src/server/services/legacyPortfolioService.ts
 init_db();
@@ -39705,7 +42262,7 @@ async function adminApplyLegacyAdjustment(adminUserId, targetUserId, adjustmentT
 
 // src/server/routes/legacyRoutes.ts
 init_db();
-var router10 = Router29();
+var router10 = Router31();
 router10.get("/status", requireAuth, async (req, res) => {
   try {
     const userId = req.user?.id;
@@ -39941,6 +42498,7 @@ async function startServer() {
   app.use("/api/node-orders", orderRoutes_default);
   app.use("/api/referral-commissions", commissionRoutes_default);
   app.use("/api/network", networkRoutes_default);
+  app.use("/api/network", dynamicAffiliateTreeRouter);
   app.use("/api/matching", matchingRoutes_default);
   app.use("/api/promotions", promotionRouter);
   app.use("/api/wallet", walletRouter);
@@ -39965,6 +42523,8 @@ async function startServer() {
   app.use("/api/unilevel/royalties", unilevelRoyaltyRouter);
   app.use("/api/admin/unilevel/ranks", adminUnilevelRankRouter);
   app.use("/api/unilevel/ranks", unilevelRankRouter);
+  app.use("/api/admin/unilevel", adminUnilevelCompensationRouter);
+  app.use("/api/unilevel/compensation", unilevelCompensationRouter);
   app.use("/api/admin/ledger", adminLedgerRouter);
   app.use("/api/economic", publicEconomicRouter);
   app.use("/api/webhooks/email", emailWebhookRouter);

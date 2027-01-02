@@ -1,6 +1,6 @@
 /**
  * Protocol Referral URL Utility
- * Ensures generated referral URLs always use the official custom domain (phivonex.com)
+ * Ensures generated referral URLs always use the official custom domain (phivonex.online)
  * or public-facing endpoint (ais-pre-) so that invited guests never hit Google Cloud Run IAP "403 Forbidden" errors
  * or ugly internal cloud run URLs.
  */
@@ -11,9 +11,16 @@ export function getPublicBaseUrl(inputUrl?: string): string {
     const origin = window.location.origin || '';
     const hostname = window.location.hostname || '';
 
-    // If already on custom domain or any phivonex domain, strictly return https://phivonex.com
-    if (hostname === 'phivonex.com' || hostname.endsWith('.phivonex.com') || origin.includes('phivonex.com')) {
-      return 'https://phivonex.com';
+    // If already on custom domain or any phivonex domain, strictly return https://phivonex.online
+    if (
+      hostname === 'phivonex.online' ||
+      hostname.endsWith('.phivonex.online') ||
+      origin.includes('phivonex.online') ||
+      hostname === 'phivonex.com' ||
+      hostname.endsWith('.phivonex.com') ||
+      origin.includes('phivonex.com')
+    ) {
+      return 'https://phivonex.online';
     }
 
     // If on Google AI Studio shared preview
@@ -26,9 +33,9 @@ export function getPublicBaseUrl(inputUrl?: string): string {
       return origin.replace('ais-dev-', 'ais-pre-').replace(/\/$/, '');
     }
 
-    // If on internal raw Cloud Run cluster (*.run.app) without custom domain, default to production domain phivonex.com
+    // If on internal raw Cloud Run cluster (*.run.app) without custom domain, default to production domain phivonex.online
     if (origin.includes('.run.app') && !origin.includes('ais-pre-')) {
-      return 'https://phivonex.com';
+      return 'https://phivonex.online';
     }
 
     // For localhost or custom test environment
@@ -49,26 +56,26 @@ export function getPublicBaseUrl(inputUrl?: string): string {
 
     try {
       const parsed = new URL(clean.startsWith('http') ? clean : `https://${clean}`);
-      if (parsed.hostname.includes('phivonex.com')) {
-        return 'https://phivonex.com';
+      if (parsed.hostname.includes('phivonex.online') || parsed.hostname.includes('phivonex.com')) {
+        return 'https://phivonex.online';
       }
       if (parsed.hostname.includes('ais-dev-')) {
         return `${parsed.protocol}//${parsed.host.replace('ais-dev-', 'ais-pre-')}`;
       }
       if (parsed.hostname.includes('.run.app')) {
-        return 'https://phivonex.com';
+        return 'https://phivonex.online';
       }
       return `${parsed.protocol}//${parsed.host}`;
     } catch {
-      if (clean.includes('phivonex.com')) return 'https://phivonex.com';
+      if (clean.includes('phivonex.online') || clean.includes('phivonex.com')) return 'https://phivonex.online';
       if (clean.includes('ais-dev-')) return clean.replace('ais-dev-', 'ais-pre-');
-      if (clean.includes('.run.app')) return 'https://phivonex.com';
+      if (clean.includes('.run.app')) return 'https://phivonex.online';
       if (clean) return clean;
     }
   }
 
   // 3. Fallback to production custom domain
-  return 'https://phivonex.com';
+  return 'https://phivonex.online';
 }
 
 export function buildPublicReferralUrl(referralCode: string, customBaseUrl?: string): string {

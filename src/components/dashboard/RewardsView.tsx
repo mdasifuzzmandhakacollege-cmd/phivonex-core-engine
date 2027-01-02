@@ -23,6 +23,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { UserProfile } from '../../context/AuthContext';
+import { MilestoneVestingTracker } from '../network/MilestoneVestingTracker';
 
 interface RewardsViewProps {
   user: UserProfile;
@@ -942,6 +943,21 @@ export const RewardsView: React.FC<RewardsViewProps> = ({ user: _user, onNavigat
             </div>
           </div>
         )}
+      </div>
+
+      {/* 5b. Rank Milestone Vesting, 16-Gen Unlock Radar & Compensation Cycle Tracker */}
+      <div className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-bold text-white">
+              Rank Milestone Vesting &amp; Live Compensation Tracker
+            </h3>
+            <p className="text-xs text-[#98A2B3]">
+              Preview-only locked milestones are strictly separated from your settled withdrawable Main USDT Wallet.
+            </p>
+          </div>
+        </div>
+        <MilestoneVestingTracker />
       </div>
 
       {/* 6. Quick Actions Footer Card */}

@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { UnilevelRoyaltyMatrixHub } from '../unilevel/UnilevelRoyaltyMatrixHub';
 import { LeadershipRankHub } from '../unilevel/LeadershipRankHub';
+import { DynamicAffiliateTree } from '../network/DynamicAffiliateTree';
+import { MilestoneVestingTracker } from '../network/MilestoneVestingTracker';
 import { PhxGlassCard } from '../ui/phivonex';
 import {
   Globe,
@@ -27,7 +29,7 @@ interface NetworkViewProps {
 }
 
 export const NetworkView: React.FC<NetworkViewProps> = ({ user }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'matrix' | 'ranks' | 'frontline'>('matrix');
+  const [activeSubTab, setActiveSubTab] = useState<'matrix' | 'tree' | 'vesting' | 'ranks' | 'frontline'>('matrix');
   const [directReferrals, setDirectReferrals] = useState<any[]>([]);
   const [networkSummary, setNetworkSummary] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -36,7 +38,7 @@ export const NetworkView: React.FC<NetworkViewProps> = ({ user }) => {
   const [copiedMsgIdx, setCopiedMsgIdx] = useState<number | null>(null);
 
   const referralCode = user?.referralCode || user?.publicId || 'PHX10088';
-  const referralLink = typeof window !== 'undefined' ? `${window.location.origin}/register?ref=${referralCode}` : `https://phivonex.com/register?ref=${referralCode}`;
+  const referralLink = typeof window !== 'undefined' ? `${window.location.origin}/register?ref=${referralCode}` : `https://phivonex.online/register?ref=${referralCode}`;
 
   const handleCopyLink = () => {
     navigator.clipboard.writeText(referralLink);
@@ -210,6 +212,32 @@ export const NetworkView: React.FC<NetworkViewProps> = ({ user }) => {
 
           <button
             type="button"
+            onClick={() => setActiveSubTab('tree')}
+            className={`py-2.5 px-3.5 sm:px-4 rounded-2xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 active:scale-95 ${
+              activeSubTab === 'tree'
+                ? 'bg-[#00E5FF] text-[#050807] shadow-md shadow-[#00E5FF]/20'
+                : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1] hover:text-white border border-white/[0.08]'
+            }`}
+          >
+            <Globe className="w-4 h-4" />
+            <span>Dynamic Tree</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('vesting')}
+            className={`py-2.5 px-3.5 sm:px-4 rounded-2xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 active:scale-95 ${
+              activeSubTab === 'vesting'
+                ? 'bg-[#F5B800] text-[#050807] shadow-md shadow-[#F5B800]/20'
+                : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1] hover:text-white border border-white/[0.08]'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Vesting &amp; Unlock Radar</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveSubTab('ranks')}
             className={`py-2.5 px-3.5 sm:px-4 rounded-2xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 active:scale-95 ${
               activeSubTab === 'ranks'
@@ -277,6 +305,14 @@ export const NetworkView: React.FC<NetworkViewProps> = ({ user }) => {
       {/* RENDER ACTIVE SUB-TAB CONTENT */}
       {activeSubTab === 'matrix' && (
         <UnilevelRoyaltyMatrixHub user={user} onNavigateTab={() => {}} />
+      )}
+
+      {activeSubTab === 'tree' && (
+        <DynamicAffiliateTree />
+      )}
+
+      {activeSubTab === 'vesting' && (
+        <MilestoneVestingTracker />
       )}
 
       {activeSubTab === 'ranks' && (
